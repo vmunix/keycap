@@ -15,7 +15,7 @@ working Vulkan driver and the development packages below (Debian 12).
 ```sh
 sudo apt install build-essential pkg-config libclang-dev libxkbcommon-x11-dev \
   libwayland-dev libfontconfig-dev libxcb1-dev libx11-xcb-dev libvulkan-dev \
-  libasound2-dev fonts-dejavu-core
+  libasound2-dev fonts-dejavu-core ca-certificates cmake
 ```
 
 If you already run Keybase, you can skip Go and the bundled service with

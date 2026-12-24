@@ -289,7 +289,7 @@ pub fn decode(request: &Request, bytes: &[u8]) -> Result<Page, &'static str> {
         Timestamp::from_millisecond(ms)
             .map_err(|_| INVALID)
             .map(|t| {
-                t.to_zoned(zone.clone())
+                t.to_zoned_datetime(zone.clone())
                     .strftime("%b %d · %H:%M")
                     .to_string()
             })
@@ -370,7 +370,7 @@ pub fn decode(request: &Request, bytes: &[u8]) -> Result<Page, &'static str> {
                         let timestamp = msg.server_header.ctime;
                         let local = Timestamp::from_millisecond(timestamp)
                             .map_err(|_| INVALID)?
-                            .to_zoned(zone.clone());
+                            .to_zoned_datetime(zone.clone());
                         messages.push(Message {
                             id: msg.server_header.id,
                             author,
@@ -387,7 +387,7 @@ pub fn decode(request: &Request, bytes: &[u8]) -> Result<Page, &'static str> {
                         newest = newest.max(error.id);
                         let local = Timestamp::from_millisecond(error.ctime)
                             .map_err(|_| INVALID)?
-                            .to_zoned(zone.clone());
+                            .to_zoned_datetime(zone.clone());
                         messages.push(Message {
                             id: error.id,
                             timestamp: error.ctime,
