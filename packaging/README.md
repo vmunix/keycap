@@ -13,7 +13,9 @@ On Linux, extract the archive and run `keycap/bin/keycap`. To use the
 desktop launcher, install both binaries in the same directory on your
 desktop session's PATH and copy `keycap/share/applications/keycap.desktop`
 to `~/.local/share/applications/`. The binaries use the system libraries
-and Vulkan driver on the target machine.
+and Vulkan driver on the target machine. HTTPS previews and remote avatars
+use the system certificate store. On Debian and Ubuntu, install
+`ca-certificates`.
 
 Check the extracted package without logging in.
 
