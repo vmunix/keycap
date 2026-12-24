@@ -7,7 +7,10 @@ import (
 	"io"
 	"net"
 	"os"
+	"sort"
+	"strings"
 
+	"github.com/keybase/client/go/chat/storage"
 	"github.com/keybase/client/go/chat/types"
 	"github.com/keybase/client/go/client"
 	"github.com/keybase/client/go/engine"
@@ -16,6 +19,7 @@ import (
 	"github.com/keybase/client/go/protocol/keybase1"
 	"github.com/keybase/client/go/service"
 	"github.com/keybase/client/go/uidmap"
+	"github.com/kyokomi/emoji/v2"
 )
 
 // Use a separate file store on both platforms. Keybase's OS keychain name
@@ -100,7 +104,25 @@ func run(mode, socket string) (err error) {
 	return svc.ListenLoop(listener)
 }
 
+// Cargo embeds the service's supported shortcodes, glyphs and search aliases.
+// This build step needs no profile or connection.
+func writeEmojiCatalog() {
+	var rows []string
+	for code, glyph := range emoji.CodeMap() {
+		if storage.EmojiExists(code) && storage.NormalizeShortCode(code) == code {
+			rows = append(rows, code+"\t"+glyph+"\t"+strings.Join(emoji.AliasList(code), " "))
+		}
+	}
+	sort.Strings(rows)
+	fmt.Println(strings.Join(rows, "\n"))
+}
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "emoji-catalog" {
+		writeEmojiCatalog()
+		return
+	}
+
 	if len(os.Args) != 3 || (os.Args[1] != "check" && os.Args[1] != "serve" && os.Args[1] != "login") {
 		os.Exit(2)
 	}

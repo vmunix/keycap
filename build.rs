@@ -23,9 +23,15 @@ fn main() {
             "-trimpath",
             "-o",
         ])
-        .arg(out)
+        .arg(&out)
         .arg(".")
         .status()
         .expect("install Go to build the managed Keybase service");
     assert!(status.success(), "could not build keycap-service");
+    let catalog = Command::new(&out)
+        .arg("emoji-catalog")
+        .output()
+        .expect("run keycap-service");
+    assert!(catalog.status.success(), "could not export emoji catalog");
+    std::fs::write(out.with_file_name("emoji.tsv"), catalog.stdout).unwrap();
 }

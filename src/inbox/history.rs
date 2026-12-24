@@ -373,7 +373,21 @@ impl Inbox {
             body.child(self.gallery(chat, &chat.messages[range.clone()], cx))
         } else {
             body.child(self.message_context(chat, msg, cx))
-                .child(self.message_content(msg, cx))
+                .child(
+                    div()
+                        .id("reaction-target")
+                        .test_support()
+                        .when(msg.can_react() && self.has_composer(), |area| {
+                            let chat = chat.id.clone();
+                            let target = msg.id;
+                            area.on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
+                                if e.click_count() == 2 {
+                                    s.pick_reaction(&chat, target, e.position(), window, cx);
+                                }
+                            }))
+                        })
+                        .child(self.message_content(msg, cx)),
+                )
                 .child(self.media_row(chat, msg, cx))
         };
         div()

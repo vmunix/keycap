@@ -18,11 +18,16 @@ use gpui_kit::{
     *,
 };
 
+pub(super) struct Sending {
+    _task: Pending,
+    pub(super) reaction: Option<(u32, String)>,
+}
+
 pub(super) struct Draft {
     pub(super) input: Entity<TextareaState>,
     _submit: Subscription,
     enter_sends: bool,
-    pub(super) sending: Option<Pending>,
+    pub(super) sending: Option<Sending>,
     pub(super) target: Option<Target>,
     failure: Option<&'static str>,
     action_failure: Option<&'static str>,
@@ -245,6 +250,13 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let reaction = match &request {
+            Request::Action {
+                action: crate::actions::Action::React(message, code),
+                ..
+            } => Some((*message, code.clone())),
+            _ => None,
+        };
         let uploading = matches!(request, Request::Upload { .. });
         let sample = Sample::start(&request);
         let draft = self.drafts.get_mut(id).unwrap();
@@ -256,7 +268,7 @@ impl Inbox {
             draft.action_failure = None;
         }
         let backend = self.backend.clone().expect("live composer");
-        draft.sending = Some(Pending::start(
+        let task = Pending::start(
             cx,
             |tx| async move {
                 let _ = tx.try_send(backend.request(request, sample).await);
@@ -267,6 +279,12 @@ impl Inbox {
                         let _ = this.update_in(cx, |inbox, window, cx| {
                             inbox.samples.extend(sample);
                             let draft = inbox.drafts.get_mut(&id).unwrap();
+                            if matches!(result, Ok(Page::Sent))
+                                && let Some((_, code)) =
+                                    draft.sending.as_mut().unwrap().reaction.take()
+                            {
+                                super::reactions::remember(&mut inbox.recent_reactions, &code);
+                            }
                             let confirmed = uploading && matches!(result, Ok(Page::Sent));
                             draft.finish(body.as_deref(), result, window, cx);
                             if confirmed && draft.files.confirm_first(cx) {
@@ -282,7 +300,11 @@ impl Inbox {
                     }
                 })
             },
-        ));
+        );
+        draft.sending = Some(Sending {
+            _task: task,
+            reaction,
+        });
         cx.notify();
     }
 
@@ -414,7 +436,12 @@ impl Inbox {
                             .child(
                                 Textarea::new(&draft.input)
                                     .aria_label("Message")
-                                    .readonly(sending)
+                                    .readonly(
+                                        draft
+                                            .sending
+                                            .as_ref()
+                                            .is_some_and(|s| s.reaction.is_none()),
+                                    )
                                     .on_paste(move |item, _, cx| {
                                         let Some(files) = files::pasted(item) else {
                                             return false;

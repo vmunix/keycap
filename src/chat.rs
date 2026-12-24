@@ -143,6 +143,10 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn can_react(&self) -> bool {
+        self.id != 0 && (self.meta.text || self.meta.attachment)
+    }
+
     pub fn grouped_with(&self, previous: &Self) -> bool {
         self.day == previous.day
             && self.author == previous.author
