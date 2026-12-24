@@ -196,6 +196,7 @@ impl Inbox {
             .role(Role::Button)
             .aria_label(chat.name.clone())
             .test_support()
+            .w_full()
             .cursor_pointer()
             .flex()
             .flex_col()
@@ -314,7 +315,12 @@ impl Inbox {
                     rows[range]
                         .iter()
                         .map(|row| match *row {
-                            Row::Heading(name) => Self::heading(name, cx).into_any_element(),
+                            Row::Heading(name) => div()
+                                .size_full()
+                                .flex()
+                                .items_end()
+                                .child(Self::heading(name, cx))
+                                .into_any_element(),
                             Row::Chat(i) => inbox
                                 .row(&inbox.chats[i], Some(i) == active, cx)
                                 .into_any_element(),
@@ -647,6 +653,10 @@ mod tests {
             window.render_frame(cx);
             assert!(window.find("Pinned").visible());
             assert!(window.find("Conversations").visible());
+            assert_eq!(
+                window.find("Pinned").bounds().bottom(),
+                window.find("chat-100").bounds().top()
+            );
             assert!(window.try_find("chat-499").is_none());
             window.press("ctrl-shift-tab", cx);
             assert_eq!(window.find("thread").label(), Some("Room 499"));
@@ -736,6 +746,10 @@ mod tests {
             window.render_frame(cx);
             assert!(window.find("Channels").visible());
             assert!(window.find("Direct messages").visible());
+            let pane = window.find(("chat-list", 2usize)).bounds();
+            for id in ["dm-1", "dm-2"] {
+                assert_eq!(window.find(id).bounds().size.width, pane.size.width);
+            }
             window.click("pin-dm-2", cx);
             assert_eq!(window.find("thread").label(), Some("forge #api"));
             assert!(window.find("Pinned").visible());
