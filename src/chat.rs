@@ -161,6 +161,7 @@ pub enum Change {
     Resync,
     Inbox,
     Thread(String),
+    Posted(String),
 }
 
 impl Change {
@@ -168,7 +169,7 @@ impl Change {
         match self {
             Self::Resync => true,
             Self::Inbox => false,
-            Self::Thread(thread) => thread == id,
+            Self::Thread(thread) | Self::Posted(thread) => thread == id,
         }
     }
 }

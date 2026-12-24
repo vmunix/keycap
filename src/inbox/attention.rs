@@ -20,6 +20,8 @@ struct Hit {
     time: i64,
     #[serde(skip)]
     summary: String,
+    #[serde(skip)]
+    author: String,
 }
 
 impl Hit {
@@ -44,6 +46,7 @@ impl Hit {
         };
         Some(Self {
             reason,
+            author: msg.author.clone(),
             time: msg.timestamp,
             summary: crate::actions::excerpt(&msg.author, &msg.body),
         })
@@ -57,6 +60,8 @@ struct Progress {
     quiet: bool,
     pending: BTreeMap<u32, Hit>,
     dismissed: BTreeSet<u32>,
+    #[serde(skip)]
+    walk: Option<Scan>,
 }
 
 impl Progress {
@@ -67,10 +72,11 @@ impl Progress {
         }
         if quiet != self.quiet {
             self.quiet = quiet;
-            self.through = self.through.min(read);
+            self.walk = None;
             if !quiet {
-                self.pending.retain(|_, hit| hit.reason != Reason::Feed);
+                self.pending.retain(|_, h| h.reason != Reason::Feed);
             }
+            self.through = self.through.min(read);
         }
         self.target = self.target.max(latest).max(self.through);
         self.dismissed.retain(|id| *id > read || *id > self.through);
@@ -85,50 +91,83 @@ impl Progress {
         self.through = through;
     }
 
+    fn exclude_bots(&mut self, bots: &BTreeSet<String>) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|_, hit| {
+            hit.reason != Reason::Feed || !bots.contains(&hit.author.to_ascii_lowercase())
+        });
+        self.pending.len() != before
+    }
+
     fn done(&mut self, id: u32) {
         self.pending.remove(&id);
         self.dismissed.insert(id);
     }
 }
 
+#[derive(PartialEq, Debug)]
+enum Step {
+    More,
+    Complete(u32),
+    Failed,
+}
+
 struct Scan {
-    id: String,
+    pages: crate::backend::Pages,
     start: u32,
     end: u32,
     quiet: bool,
-    uid: Vec<u8>,
-    me: String,
-    bots: BTreeSet<String>,
+    hits: Vec<(u32, Hit)>,
 }
 
 impl Scan {
-    async fn run(self, backend: Backend) -> Option<Vec<(u32, Hit)>> {
+    fn new(id: String, start: u32, end: u32, quiet: bool) -> Self {
         let request = Request::Thread(
-            self.id,
+            id,
             HistoryQuery {
                 next: None,
                 count: 160,
-                goal: Some(Goal::Through(self.start + 1)),
+                goal: Some(Goal::Through(start + 1)),
             },
         );
-        let mut hits = Vec::new();
-        let page = backend
-            .request_pages(request, &mut None, |messages| {
-                for msg in messages.drain(..) {
-                    if msg.id > self.start
-                        && msg.id <= self.end
-                        && let Some(hit) =
-                            Hit::from_message(&msg, &self.me, &self.uid, self.quiet, &self.bots)
-                    {
-                        hits.push((msg.id, hit));
-                    }
-                }
-            })
-            .await;
-        match page {
-            Ok(Page::Thread(p)) if !p.offline && p.newest >= self.end => Some(hits),
-            _ => None,
+        Self {
+            pages: crate::backend::Pages::new(request),
+            start,
+            end,
+            quiet,
+            hits: Vec::new(),
         }
+    }
+
+    async fn step(
+        &mut self,
+        backend: &Backend,
+        me: &str,
+        uid: &[u8],
+        bots: &BTreeSet<String>,
+    ) -> Step {
+        let Ok((Page::Thread(page), finished)) = self.pages.next(backend, &mut None).await else {
+            return Step::Failed;
+        };
+        if page.offline {
+            return Step::Failed;
+        }
+        for msg in page.messages {
+            if msg.id > self.start
+                && msg.id <= self.end
+                && let Some(hit) = Hit::from_message(&msg, me, uid, self.quiet, bots)
+            {
+                self.hits.push((msg.id, hit));
+            }
+        }
+        if !finished {
+            return Step::More;
+        }
+        // Preserve hits below a deleted head, without advancing past what we saw.
+        if page.newest <= self.start {
+            return Step::Failed;
+        }
+        Step::Complete(self.end.min(page.newest))
     }
 }
 
@@ -139,13 +178,46 @@ pub(super) struct Attention {
     before_login: HashMap<String, u32>,
     queue: VecDeque<String>,
     active: Option<Pending>,
-    pub(super) summaries: Option<Pending>,
+    summaries: Option<Pending>,
+    dirty_summaries: BTreeSet<String>,
     failed: BTreeSet<String>,
     read_only: bool,
     save_failed: bool,
 }
 
 impl Attention {
+    fn apply_page(&mut self, id: String, walk: Scan, result: Step) {
+        self.active = None;
+        let p = self.index.get_mut(&id).unwrap();
+        if p.quiet != walk.quiet || p.through != walk.start {
+            return;
+        }
+        match result {
+            Step::More => {
+                p.walk = Some(walk);
+                if !self.queue.contains(&id) {
+                    self.queue.push_back(id);
+                }
+            }
+            Step::Complete(through) => {
+                p.finish(through, walk.hits);
+                self.failed.remove(&id);
+                if p.target > walk.end && !self.queue.contains(&id) {
+                    self.queue.push_back(id);
+                }
+                self.save();
+            }
+            Step::Failed => {
+                self.failed.insert(id);
+            }
+        }
+    }
+
+    pub(super) fn close_summaries(&mut self) {
+        self.summaries = None;
+        self.dirty_summaries.clear();
+    }
+
     fn file(&self) -> String {
         format!("attention-{}.json", hex::encode(&self.uid))
     }
@@ -231,9 +303,9 @@ impl Inbox {
                 quiet,
                 ..Default::default()
             });
-            let before = (p.through, p.target, p.quiet, p.dismissed.len());
+            let before = (p.through, p.through < p.target, p.quiet, p.dismissed.len());
             p.observe(read, c.latest, quiet);
-            changed |= before != (p.through, p.target, p.quiet, p.dismissed.len());
+            changed |= before != (p.through, p.through < p.target, p.quiet, p.dismissed.len());
             if p.through < p.target && !state.queue.contains(&c.id) {
                 state.queue.push_back(c.id.clone());
             }
@@ -244,49 +316,41 @@ impl Inbox {
         self.next_scan(cx);
     }
 
-    // Only one background history walk at a time. A busy feed goes to the back
-    // of the queue when its head advances during a scan.
+    // Process one page per chat, round-robin. The cursor stays in memory.
     fn next_scan(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.attention;
         if state.active.is_some() || self.inbox_offline {
             return;
         }
         while let Some(id) = state.queue.pop_front() {
-            let p = &state.index[&id];
+            let p = state.index.get_mut(&id).unwrap();
             if p.through >= p.target || !self.chats.iter().any(|c| c.id == id) {
                 continue;
             }
-            let (start, end, quiet) = (p.through, p.target, p.quiet);
-            let walk = Scan {
-                id: id.clone(),
-                start,
-                end,
-                quiet,
-                uid: state.uid.clone(),
-                me: self.username.clone().expect("identified account"),
-                bots: self.settings.bots.clone(),
-            };
+            let mut walk = p
+                .walk
+                .take()
+                .unwrap_or_else(|| Scan::new(id.clone(), p.through, p.target, p.quiet));
+            let uid = state.uid.clone();
+            let me = self.username.clone().expect("identified account");
+            let bots = self.settings.bots.clone();
             let backend = self.backend.clone().expect("live inbox");
             state.active = Some(Pending::start(
                 cx,
                 |tx| async move {
-                    let _ = tx.try_send(walk.run(backend).await);
+                    let result = walk.step(&backend, &me, &uid, &bots).await;
+                    let _ = tx.try_send((walk, result));
                 },
                 |rx, cx| {
                     cx.spawn(async move |this, cx| {
-                        if let Ok(result) = rx.recv().await {
+                        if let Ok((walk, result)) = rx.recv().await {
                             let _ = this.update(cx, |inbox, cx| {
-                                let state = &mut inbox.attention;
-                                state.active = None;
-                                let p = state.index.get_mut(&id).unwrap();
-                                if p.quiet == quiet && p.through == start {
-                                    if let Some(hits) = result {
-                                        p.finish(end, hits);
-                                        state.failed.remove(&id);
-                                        state.save();
-                                    } else {
-                                        state.failed.insert(id);
-                                    }
+                                let refresh = inbox.panel == Some(Panel::Attention)
+                                    && !walk.hits.is_empty()
+                                    && matches!(result, Step::Complete(_));
+                                inbox.attention.apply_page(id.clone(), walk, result);
+                                if refresh {
+                                    inbox.refresh_summaries(&crate::chat::Change::Thread(id), cx);
                                 }
                                 inbox.next_scan(cx);
                                 cx.notify();
@@ -319,9 +383,9 @@ impl Inbox {
             if let Some(p) = self.attention.index.get_mut(&c.id)
                 && p.quiet
             {
+                p.walk = None;
                 p.through = p.through.min(c.read);
-                p.pending
-                    .retain(|id, hit| *id <= c.read || hit.reason != Reason::Feed);
+                p.exclude_bots(&self.settings.bots);
             }
         }
         self.attention.save();
@@ -331,16 +395,48 @@ impl Inbox {
 
 impl Inbox {
     pub(super) fn load_summaries(&mut self, cx: &mut Context<Self>) {
+        self.refresh_summaries(&crate::chat::Change::Resync, cx);
+    }
+
+    pub(super) fn refresh_summaries(
+        &mut self,
+        change: &crate::chat::Change,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel != Some(Panel::Attention) || !self.has_composer() {
+            return;
+        }
+        for c in &self.chats {
+            if change.affects(&c.id)
+                && let Some(p) = self.attention.index.get_mut(&c.id)
+                && !p.pending.is_empty()
+            {
+                for hit in p.pending.values_mut() {
+                    hit.summary.clear();
+                }
+                self.attention.dirty_summaries.insert(c.id.clone());
+            }
+        }
+        self.fetch_summaries(cx);
+        cx.notify();
+    }
+
+    fn fetch_summaries(&mut self, cx: &mut Context<Self>) {
+        if self.attention.summaries.is_some() {
+            return;
+        }
         let Some(Backend(path)) = self.backend.clone() else {
             return;
         };
         let mut batches = Vec::new();
-        for c in &self.chats {
-            if let Some(p) = self.attention.index.get_mut(&c.id) {
-                let ids = p.pending.keys().copied().collect::<Vec<_>>();
-                for chunk in ids.chunks(100) {
-                    batches.push((c.id.clone(), chunk.to_vec()));
-                }
+        for id in std::mem::take(&mut self.attention.dirty_summaries) {
+            let ids = self.attention.index[&id]
+                .pending
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            for chunk in ids.chunks(100) {
+                batches.push((id.clone(), chunk.to_vec()));
             }
         }
         if batches.is_empty() {
@@ -351,7 +447,7 @@ impl Inbox {
             |tx| async move {
                 for (id, ids) in batches {
                     if let Ok(rows) = crate::rpc::summaries(&path, &id, &ids).await
-                        && tx.send((id, ids, rows)).await.is_err()
+                        && tx.send((id, rows)).await.is_err()
                     {
                         break;
                     }
@@ -359,23 +455,28 @@ impl Inbox {
             },
             |rx, cx| {
                 cx.spawn(async move |this, cx| {
-                    while let Ok((id, ids, rows)) = rx.recv().await {
+                    while let Ok((id, rows)) = rx.recv().await {
                         let _ = this.update(cx, |inbox, cx| {
-                            if let Some(p) = inbox.attention.index.get_mut(&id) {
-                                for key in ids {
-                                    if let Some(hit) = p.pending.get_mut(&key) {
-                                        hit.summary.clear();
-                                    }
-                                }
-                                for (key, text) in rows {
+                            if !inbox.attention.dirty_summaries.contains(&id)
+                                && let Some(p) = inbox.attention.index.get_mut(&id)
+                            {
+                                for (key, author, text) in rows {
                                     if let Some(hit) = p.pending.get_mut(&key) {
                                         hit.summary = text;
+                                        hit.author = author;
                                     }
+                                }
+                                if p.exclude_bots(&inbox.settings.bots) {
+                                    inbox.attention.save();
                                 }
                                 cx.notify();
                             }
                         });
                     }
+                    let _ = this.update(cx, |inbox, cx| {
+                        inbox.attention.summaries = None;
+                        inbox.fetch_summaries(cx);
+                    });
                 })
             },
         ));
@@ -475,7 +576,7 @@ impl Inbox {
             Some("Waiting for account details")
         } else if state.active.is_some() {
             Some("Checking unread messages…")
-        } else if !state.failed.is_empty() {
+        } else if self.chats.iter().any(|c| state.failed.contains(&c.id)) {
             Some("Some chats could not be checked. Refresh to try again.")
         } else if items.is_empty() {
             Some("All caught up")

@@ -1,4 +1,4 @@
-use super::{Backend, Hit, Inbox, Progress, Reason, Scan};
+use super::{Backend, Hit, Inbox, Progress, Reason, Scan, Step};
 use crate::{init, preview};
 use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 use serde_json::json;
@@ -43,6 +43,7 @@ fn read_receipts_and_restart_preserve_work_without_persisting_text() {
         reason: Reason::Reply,
         time: 50,
         summary: "private".into(),
+        author: "private username".into(),
     };
     p.finish(5, vec![(4, hit())]);
     p.observe(chat.read, chat.latest, true);
@@ -118,16 +119,13 @@ fn scan(last: LastPage) -> Option<Vec<(u32, Hit)>> {
             peer.write_all(&data).unwrap();
         }
     });
-    let scan = Scan {
-        id: "dead".into(),
-        uid: vec![1],
-        me: "you".into(),
-        bots: Default::default(),
-        start: 4,
-        end: 105,
-        quiet: true,
+    let mut scan = Scan::new("dead".into(), 4, 105, true);
+    let backend = Backend(path.clone());
+    let step = |walk: &mut Scan| {
+        futures_lite::future::block_on(walk.step(&backend, "you", &[1], &Default::default()))
     };
-    let result = futures_lite::future::block_on(scan.run(Backend(path.clone())));
+    assert_eq!(step(&mut scan), Step::More);
+    let result = matches!(step(&mut scan), Step::Complete(105)).then_some(scan.hits);
     drop(std::os::unix::net::UnixStream::connect(path));
     server.join().unwrap();
     result
@@ -191,4 +189,69 @@ fn slow_identity_keeps_initial_unread_position(cx: &mut TestAppContext) {
         });
         Root::new(view, window, cx)
     });
+}
+
+#[test]
+fn large_backlogs_yield_and_stale_pages_cannot_overwrite_current_rules() {
+    let mut state = super::Attention::default();
+    state.index.insert(
+        "feed".into(),
+        Progress {
+            target: 105,
+            quiet: true,
+            ..Default::default()
+        },
+    );
+    state.queue.push_back("other".into());
+    let scan = Scan::new("feed".into(), 0, 105, true);
+    state.apply_page("feed".into(), scan, Step::More);
+    assert_eq!(state.queue.pop_front().as_deref(), Some("other"));
+    let p = state.index.get_mut("feed").unwrap();
+    let walk = p.walk.take().unwrap();
+    p.observe(0, 108, false);
+    state.apply_page("feed".into(), walk, Step::Complete(105));
+    assert_eq!(state.index["feed"].through, 0);
+    assert_eq!(state.index["feed"].target, 108);
+}
+
+#[test]
+fn extra_bot_names_hide_routine_posts_but_keep_explicit_requests() {
+    let mut p = Progress::default();
+    for (id, reason) in [(1, Reason::Mention), (2, Reason::Reply), (3, Reason::Feed)] {
+        p.pending.insert(
+            id,
+            Hit {
+                reason,
+                time: 0,
+                summary: "sample".into(),
+                author: "buildbot".into(),
+            },
+        );
+    }
+    assert!(p.exclude_bots(&["buildbot".into()].into()));
+    assert_eq!(p.pending.keys().copied().collect::<Vec<_>>(), [1, 2]);
+}
+
+#[test]
+fn new_activity_while_a_walk_is_queued_gets_its_own_scan() {
+    let mut state = super::Attention::default();
+    state.index.insert(
+        "busy".into(),
+        Progress {
+            target: 105,
+            ..Default::default()
+        },
+    );
+    let scan = Scan::new("busy".into(), 0, 105, false);
+    state.apply_page("busy".into(), scan, Step::More);
+    let p = state.index.get_mut("busy").unwrap();
+    p.observe(0, 106, false);
+    let scan = p.walk.take().unwrap();
+    let id = state.queue.pop_front().unwrap();
+    state.apply_page(id, scan, Step::Complete(105));
+    assert_eq!(state.index["busy"].through, 105);
+    assert_eq!(state.queue.pop_front().as_deref(), Some("busy"));
+    let scan = Scan::new("busy".into(), 105, 106, false);
+    state.apply_page("busy".into(), scan, Step::Complete(106));
+    assert!(state.queue.is_empty());
 }

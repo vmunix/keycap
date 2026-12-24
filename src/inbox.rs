@@ -463,7 +463,7 @@ impl Render for Inbox {
         self.finish_prepend(window, cx);
         self.check_dwell(window, cx);
         if self.panel != Some(Panel::Attention) {
-            self.attention.summaries = None;
+            self.attention.close_summaries();
         }
         if self.has_composer()
             && let Some(id) = self.selected.clone()

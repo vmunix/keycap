@@ -23,7 +23,7 @@ impl Backend {
         request: Request,
         mut sample: Option<Sample>,
     ) -> (Result<Page, &'static str>, Option<Sample>) {
-        let page = self.request_pages(request, &mut sample, |_| {}).await;
+        let page = self.request_pages(request, &mut sample).await;
         if let Some(sample) = &mut sample {
             sample.decoded(&page);
         }
@@ -32,67 +32,97 @@ impl Backend {
 
     // Reconstruct a contiguous window through the saved message. The service
     // paginates before resolving edits and deletes, so row counts are not cursors.
-    pub(crate) async fn request_pages(
+    async fn request_pages(
         &self,
-        mut request: Request,
+        request: Request,
         sample: &mut Option<Sample>,
-        mut visit: impl FnMut(&mut Vec<crate::chat::Message>),
     ) -> Result<Page, &'static str> {
+        let mut pages = Pages::new(request);
         let mut newer = Vec::new();
-        let mut newest = 0;
-        let mut visited = std::collections::HashSet::new();
         loop {
-            let start = Instant::now();
-            let bytes = rpc::fetch(&self.0, &request).await;
-            let elapsed = start.elapsed();
-            let decode_start = Instant::now();
-            let page = bytes
-                .as_deref()
-                .map_err(|e| *e)
-                .and_then(|data| rpc::decode(&request, data));
-            if let Some(sample) = sample {
-                sample.transport += elapsed;
-                sample.decode += decode_start.elapsed();
-                sample.bytes += bytes.as_ref().map_or(0, Vec::len);
-            }
-            let page = page?;
-            let Request::Thread(_, q) = &mut request else {
-                return Ok(page);
-            };
+            let (page, finished) = pages.next(self, sample).await?;
             let Page::Thread(mut part) = page else {
-                unreachable!()
+                return Ok(page);
             };
             if part.offline && part.events == 0 {
                 return Ok(Page::Thread(part));
             }
-            if let Some(cursor) = &part.next
-                && (Some(cursor) == q.next.as_ref() || !visited.insert(cursor.clone()))
-            {
-                return Err("Keybase returned a repeated history cursor.");
-            }
-            newest = newest.max(part.newest);
-            let finished = part.next.is_none()
-                || part.offline
-                || match &q.goal {
-                    Some(goal) => part.messages.iter().any(|m| goal.reached(m)),
-                    None => !part.messages.is_empty(),
-                };
-            // A background scan consumes each page after the cursor decision.
-            // It need not accumulate an entire high-volume thread.
-            visit(&mut part.messages);
             if finished {
-                part.newest = newest;
                 for mut page in newer.into_iter().rev() {
                     part.messages.append(&mut page);
                 }
                 return Ok(Page::Thread(part));
             }
-            if !part.messages.is_empty() {
-                newer.push(part.messages);
-            }
-            q.next = part.next;
+            newer.push(part.messages);
+        }
+    }
+}
+
+// The thread view gathers the whole requested range. Background scans yield
+// after each page so one large backlog cannot block other conversations.
+pub(crate) struct Pages {
+    request: Request,
+    newest: u32,
+    visited: std::collections::HashSet<Vec<u8>>,
+}
+
+impl Pages {
+    pub(crate) fn new(request: Request) -> Self {
+        Self {
+            request,
+            newest: 0,
+            visited: Default::default(),
+        }
+    }
+
+    pub(crate) async fn next(
+        &mut self,
+        backend: &Backend,
+        sample: &mut Option<Sample>,
+    ) -> Result<(Page, bool), &'static str> {
+        let request = &mut self.request;
+        let visited = &mut self.visited;
+        let start = Instant::now();
+        let bytes = rpc::fetch(&backend.0, request).await;
+        let elapsed = start.elapsed();
+        let decode_start = Instant::now();
+        let page = bytes
+            .as_deref()
+            .map_err(|e| *e)
+            .and_then(|data| rpc::decode(request, data));
+        if let Some(sample) = sample {
+            sample.transport += elapsed;
+            sample.decode += decode_start.elapsed();
+            sample.bytes += bytes.as_ref().map_or(0, Vec::len);
+        }
+        let page = page?;
+        let Request::Thread(_, q) = request else {
+            return Ok((page, true));
+        };
+        let Page::Thread(mut part) = page else {
+            unreachable!()
+        };
+        if part.offline && part.events == 0 {
+            return Ok((Page::Thread(part), true));
+        }
+        if let Some(cursor) = &part.next
+            && (Some(cursor) == q.next.as_ref() || !visited.insert(cursor.clone()))
+        {
+            return Err("Keybase returned a repeated history cursor.");
+        }
+        self.newest = self.newest.max(part.newest);
+        part.newest = self.newest;
+        let finished = part.next.is_none()
+            || part.offline
+            || match &q.goal {
+                Some(goal) => part.messages.iter().any(|m| goal.reached(m)),
+                None => !part.messages.is_empty(),
+            };
+        if !finished {
+            q.next = part.next.take();
             q.count = 160;
         }
+        Ok((Page::Thread(part), finished))
     }
 }
 

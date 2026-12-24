@@ -82,6 +82,9 @@ impl Inbox {
                                 inbox.updates.registered = true;
                                 let selected =
                                     inbox.selected.as_ref().is_some_and(|id| change.affects(id));
+                                if !matches!(change, crate::chat::Change::Posted(_)) {
+                                    inbox.refresh_summaries(&change, cx);
+                                }
                                 inbox.reload(selected, cx);
                             });
                         }

@@ -437,7 +437,7 @@ pub async fn summaries(
     path: &Path,
     id: &str,
     ids: &[u32],
-) -> Result<Vec<(u32, String)>, &'static str> {
+) -> Result<Vec<(u32, String, String)>, &'static str> {
     #[derive(Serialize)]
     struct Args<'a> {
         #[serde(rename = "conversationID", with = "serde_bytes")]
@@ -489,6 +489,7 @@ pub async fn summaries(
             };
             Some((
                 msg.server_header.id,
+                msg.sender_username.clone(),
                 crate::actions::excerpt(&msg.sender_username, &body),
             ))
         })
@@ -500,6 +501,50 @@ mod tests {
     use super::*;
     use futures_lite::future::block_on;
     use std::io::{Read, Write};
+
+    #[test]
+    fn pending_previews_fetch_only_requested_ids_and_hide_restricted_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let n: usize = rmp_serde::from_read(&mut peer).unwrap();
+            let mut bytes = vec![0; n];
+            peer.read_exact(&mut bytes).unwrap();
+            #[derive(Deserialize)]
+            struct Args {
+                #[serde(rename = "conversationID")]
+                id: serde_bytes::ByteBuf,
+                #[serde(rename = "messageIDs")]
+                ids: Vec<u32>,
+            }
+            let (_, seq, method, [args]): (u8, u32, String, [Args; 1]) =
+                rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(method, "chat.1.local.GetMessagesLocal");
+            assert_eq!(args.id.as_ref(), [0xde, 0xad]);
+            assert_eq!(args.ids, [5, 101, 103]);
+            let msg = |id: u32, header: serde_json::Value, revoked: serde_json::Value| {
+                json!({"state":1,"valid":{
+                "senderUsername":"sam","clientHeader":header,"senderDeviceRevokedAt":revoked,
+                "serverHeader":{"messageID":id,"ctime":500},
+                "messageBody":{"messageType":1,"text":{"body":"hello"}}}})
+            };
+            let rows = [
+                msg(5, json!({}), json!(null)),
+                msg(101, json!({"em":{}}), json!(null)),
+                msg(103, json!({}), json!(1)),
+            ];
+            let data =
+                rmp_serde::to_vec(&json!([1,seq,null,{"offline":false,"messages":rows}])).unwrap();
+            peer.write_all(&rmp_serde::to_vec(&data.len()).unwrap())
+                .unwrap();
+            peer.write_all(&data).unwrap();
+        });
+        let result = block_on(summaries(&path, "dead", &[5, 101, 103]));
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), [(5, "sam".into(), "sam  hello".into())]);
+    }
 
     #[test]
     fn cancelling_a_read_closes_the_socket() {

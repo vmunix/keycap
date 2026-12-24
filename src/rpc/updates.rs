@@ -16,6 +16,22 @@ struct Activity {
 struct Incoming {
     #[serde(rename = "convID", with = "serde_bytes")]
     id: Vec<u8>,
+    message: Option<EventMessage>,
+}
+
+#[derive(Deserialize)]
+struct EventMessage {
+    valid: Option<EventValid>,
+}
+#[derive(Deserialize)]
+struct EventValid {
+    #[serde(rename = "messageBody")]
+    body: Option<EventBody>,
+}
+#[derive(Deserialize)]
+struct EventBody {
+    #[serde(rename = "messageType")]
+    kind: Option<u32>,
 }
 
 // Notifications can include a fourth field with tracing tags.
@@ -31,7 +47,19 @@ fn notification(frame: &[u8]) -> Result<Option<Change>, &'static str> {
     Ok(match method.as_str() {
         "chat.1.NotifyChat.NewChatActivity" => {
             Some(match event.activity.and_then(|a| a.incoming) {
-                Some(msg) => Change::Thread(hex::encode(msg.id)),
+                Some(msg) => {
+                    let id = hex::encode(msg.id);
+                    // Appends and reactions do not invalidate old excerpts.
+                    match msg
+                        .message
+                        .and_then(|m| m.valid)
+                        .and_then(|v| v.body)
+                        .and_then(|b| b.kind)
+                    {
+                        Some(1 | 2 | 13) => Change::Posted(id),
+                        _ => Change::Thread(id),
+                    }
+                }
                 None => Change::Resync,
             })
         }
@@ -172,6 +200,22 @@ mod tests {
         ))
         .unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn appends_keep_excerpts_but_edits_and_deletes_invalidate_them() {
+        let event = |kind: u32| {
+            let frame = json!([2,"chat.1.NotifyChat.NewChatActivity",[{"activity":{"incomingMessage":{
+                "convID":[5],"message":{"valid":{"messageBody":{"messageType":kind}}}
+            }}}]]);
+            notification(&rmp_serde::to_vec(&frame).unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        assert!(matches!(event(1), Change::Posted(_)));
+        assert!(event(1).affects("05"));
+        assert!(matches!(event(3), Change::Thread(_)));
+        assert!(matches!(event(4), Change::Thread(_)));
     }
 
     #[test]
