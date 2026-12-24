@@ -291,7 +291,11 @@ impl Inbox {
             }
             for &i in group {
                 if self.reveal_active && Some(i) == active {
-                    self.list_scroll[pane].scroll_to_item(rows.len(), ScrollStrategy::Nearest);
+                    self.list_scroll[pane].scroll_to_item_with_offset(
+                        rows.len(),
+                        ScrollStrategy::Nearest,
+                        usize::from(combined && i == first),
+                    );
                 }
                 rows.push(Row::Chat(i));
             }
@@ -648,6 +652,9 @@ mod tests {
             assert_eq!(window.find("thread").label(), Some("Room 499"));
             assert!(window.find("chat-499").visible());
             assert!(window.try_find("chat-100").is_none());
+            window.press("ctrl-tab", cx);
+            assert!(window.find("chat-100").visible());
+            assert!(window.find("Pinned").visible());
 
             window.click("search", cx);
             window.input("253", cx);
