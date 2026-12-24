@@ -1,7 +1,12 @@
 # Keycap
 
+[![CI](https://github.com/vmunix/keycap/actions/workflows/ci.yml/badge.svg)](https://github.com/vmunix/keycap/actions/workflows/ci.yml)
+
 A keyboard-first Keybase chat client for macOS and Linux. Keycap talks
 directly to the Keybase service over a Unix socket.
+
+Keycap is an unofficial client under active development. Try
+[`--preview`](#run) with fictional chats before connecting your account.
 
 For a relocatable build with the Go helper, see [Local release builds](packaging/README.md).
 
@@ -305,3 +310,14 @@ With FFmpeg and FFplay installed, run
 `cargo test --locked video -- --ignored` for video and audio playback.
 See [service verification](STANDALONE.md#verification) for the optional
 signed-in, read-only timing test.
+
+## Contributing
+
+See the [contribution guide](CONTRIBUTING.md) for local checks and pull
+requests. [Report security issues privately](SECURITY.md).
+
+## License
+
+You can use Keycap under either the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE). Dependencies, including the
+Keybase service, retain their own licenses.
