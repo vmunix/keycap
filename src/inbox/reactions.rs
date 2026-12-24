@@ -280,8 +280,9 @@ impl Inbox {
             .rounded_lg()
             .shadow_lg()
             .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                // Let the clicked control take focus.
                 s.picker = None;
-                cx.notify()
+                cx.notify();
             }))
             .child(
                 Input::new(&p.input)
@@ -520,6 +521,8 @@ mod tests {
             window.click("more-reactions", cx);
             assert!(window.find("emoji-picker").visible());
             window.click("search", cx);
+            window.input("api", cx);
+            assert_eq!(view.read(cx).search.read(cx).value(), "api");
             assert!(window.try_find("emoji-picker").is_none());
             window.click("more-reactions", cx);
             view.update(cx, |s, _| s.chats[0].messages[0].id = 32);
