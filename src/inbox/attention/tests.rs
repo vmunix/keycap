@@ -255,3 +255,28 @@ fn new_activity_while_a_walk_is_queued_gets_its_own_scan() {
     state.apply_page("busy".into(), scan, Step::Complete(106));
     assert!(state.queue.is_empty());
 }
+
+#[test]
+fn changing_bot_accounts_rescans_unread_feed_hits_after_restart() {
+    let mut p = Progress {
+        through: 12,
+        target: 12,
+        quiet: true,
+        ..Default::default()
+    };
+    for (id, reason) in [(3, Reason::Feed), (10, Reason::Mention), (12, Reason::Feed)] {
+        p.pending.insert(
+            id,
+            Hit {
+                reason,
+                time: 0,
+                summary: "sample".into(),
+                author: "reporter".into(),
+            },
+        );
+    }
+    let mut p: Progress = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+    p.reclassify(4, &["reporter".into()].into());
+    assert_eq!(p.pending.keys().copied().collect::<Vec<_>>(), [3, 10]);
+    assert_eq!((p.through, p.target), (4, 12));
+}

@@ -91,6 +91,16 @@ impl Progress {
         self.through = through;
     }
 
+    fn reclassify(&mut self, read: u32, bots: &BTreeSet<String>) {
+        self.walk = None;
+        self.through = self.through.min(read);
+        // Sender names live in memory only. Rebuild restored unread feed hits
+        // from the service with the new list.
+        self.pending
+            .retain(|id, h| *id <= read || h.reason != Reason::Feed || !h.author.is_empty());
+        self.exclude_bots(bots);
+    }
+
     fn exclude_bots(&mut self, bots: &BTreeSet<String>) -> bool {
         let before = self.pending.len();
         self.pending.retain(|_, hit| {
@@ -383,9 +393,7 @@ impl Inbox {
             if let Some(p) = self.attention.index.get_mut(&c.id)
                 && p.quiet
             {
-                p.walk = None;
-                p.through = p.through.min(c.read);
-                p.exclude_bots(&self.settings.bots);
+                p.reclassify(c.read, &self.settings.bots);
             }
         }
         self.attention.save();
