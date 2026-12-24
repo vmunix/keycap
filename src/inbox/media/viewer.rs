@@ -68,11 +68,7 @@ impl Picture {
                 }
             })
             .detach();
-            let job = cx.background_executor().spawn(media::original(
-                key.0.clone(),
-                key.1.clone(),
-                key.2,
-            ));
+            let job = cx.background_spawn(media::original(key.0.clone(), key.1.clone(), key.2));
             let task = cx.spawn(async move |picture, cx| {
                 let result = job.await;
                 let _ = picture.update(cx, |picture, cx| {
