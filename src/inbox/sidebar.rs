@@ -385,6 +385,35 @@ impl Inbox {
             "dms-top"
         };
         let split = v_resizable(id)
+            .with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
+                let engaged = handle.state() != gpui_kit::base::ResizeHandleState::Idle;
+                let color = cx.theme().muted_foreground;
+                Some(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .w_full()
+                        .h(px(1.))
+                        .bg(color.opacity(if engaged { 0.8 } else { 0.45 }))
+                        .child(
+                            div()
+                                .id("sidebar-grip")
+                                .test_support()
+                                .flex_none()
+                                .mt(px(-2.))
+                                .w(px(if engaged { 52. } else { 36. }))
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(if engaged {
+                                    cx.theme().foreground
+                                } else {
+                                    color
+                                }),
+                        )
+                        .into_any_element(),
+                )
+            }))
             .child(panel(1, top, top_share))
             .child(panel(2, bottom, 1. - top_share))
             .on_resize(move |state, _, cx| {
@@ -562,7 +591,9 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             let bounds = window.find("Direct messages").bounds();
-            let start = point(bounds.center().x, bounds.top());
+            let grip = window.find("sidebar-grip").bounds();
+            assert!(grip.size.width >= px(32.) && grip.size.height >= px(4.));
+            let start = grip.center();
             window.drag(start, start - point(px(0.), px(60.)), cx);
             window.render_frame(cx);
             let height = window.find("Direct messages").bounds().top()
