@@ -145,9 +145,7 @@ impl Inbox {
         {
             return;
         }
-        let job = cx
-            .background_executor()
-            .spawn(crate::media::avatar::load(path.clone(), name.clone()));
+        let job = cx.background_spawn(crate::media::avatar::load(path.clone(), name.clone()));
         let key = name.clone();
         let task = cx.spawn(async move |this, cx| {
             let picture = job.await;

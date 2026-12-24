@@ -192,7 +192,7 @@ fn release(entry: &mut Entry, cx: &mut App) {
 mod tests {
     use super::*;
     use crate::chat::Message;
-    use gpui_kit::{RenderImage, TestAppContext};
+    use gpui_kit::{AppContext, RenderImage, TestAppContext};
     use std::sync::Arc;
 
     fn link(id: u32, body: &str) -> Item {
@@ -242,7 +242,7 @@ mod tests {
             cache.sync(&Some("a".into()), &settings, cx);
             for id in 1..=3 {
                 let key = CacheKey::new("a", &poster(id), &settings, false);
-                let task = cx.background_executor().spawn(std::future::pending());
+                let task = cx.background_spawn(std::future::pending());
                 cache.set(key, State::Loading { _task: task }, cx);
             }
             assert_eq!(cache.loading(), 3);
@@ -264,7 +264,7 @@ mod tests {
             let c = link(2, "https://github.com/acme/dev/pull/8");
             let key = CacheKey::new("a", &a, &settings, false);
             cache.sync(&Some("a".into()), &settings, cx);
-            let task = cx.background_executor().spawn(async {});
+            let task = cx.background_spawn(async {});
             cache.set(key.clone(), State::Loading { _task: task }, cx);
             cache.sync(&Some("b".into()), &settings, cx);
             assert!(matches!(cache.state(&b), Some(State::Loading { .. })));

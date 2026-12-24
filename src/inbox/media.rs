@@ -165,9 +165,8 @@ impl Inbox {
         let chat = chat.to_owned();
         let request = item.clone();
         let motion = item.motion() && (!automatic || self.settings.autoplay);
-        let job = cx
-            .background_executor()
-            .spawn(async move { request.load(path, chat, motion, github_cli).await });
+        let job =
+            cx.background_spawn(async move { request.load(path, chat, motion, github_cli).await });
         let pending = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = job.await;

@@ -232,9 +232,7 @@ impl RenderOnce for Syntax {
         if state.read(cx).as_ref().is_none_or(|s| s.input != self) {
             state.update(cx, |state, cx| {
                 let input = self.clone();
-                let worker = cx
-                    .background_executor()
-                    .spawn(async move { input.highlight() });
+                let worker = cx.background_spawn(async move { input.highlight() });
                 let task = cx.spawn(async move |this, cx| {
                     let highlights = worker.await;
                     let _ = this.update(cx, |state, cx| {
