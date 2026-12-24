@@ -26,7 +26,6 @@ gofmt -l service/main.go
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked
 cargo test --locked
-cargo test --locked --no-default-features
 ```
 
 The Go formatting check should print nothing. The default tests start a

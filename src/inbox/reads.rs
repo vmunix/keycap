@@ -195,7 +195,7 @@ mod tests {
                 chats[0].id = "dead".into();
                 chats[0].read = 1;
                 let mut s = Inbox::new(chats, window, cx);
-                s.backend = Some(Backend::Live("unused".into()));
+                s.backend = Some(Backend("unused".into()));
                 s.selected = Some("dead".into());
                 s.status = Status::Ready {
                     thread_offline: false,

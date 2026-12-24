@@ -512,7 +512,7 @@ mod tests {
             let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
                 let view = cx.new(|cx| {
                     let mut inbox = Inbox::new(preview::conversations(), window, cx);
-                    inbox.backend = Some(crate::backend::Backend::Live("unused".into()));
+                    inbox.backend = Some(crate::backend::Backend("unused".into()));
                     inbox.status = super::Status::Ready {
                         thread_offline: false,
                     };

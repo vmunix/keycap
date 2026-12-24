@@ -69,42 +69,61 @@ fn init(cx: &mut App) {
 fn main() {
     if let Err(error) = run() {
         eprintln!("{error}");
+        // A desktop launcher has no terminal for login or startup diagnostics.
+        if cfg!(keycap_bundled) && std::env::args_os().len() == 1 {
+            gpui_kit::application()
+                .with_assets(assets::Assets)
+                .with_quit_mode(QuitMode::LastWindowClosed)
+                .run(move |cx| {
+                    init(cx);
+                    cx.on_action(|_: &Quit, cx| cx.quit());
+                    let bounds = Bounds::centered(None, size(px(480.), px(180.)), cx);
+                    let options = WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    };
+                    gpui_kit::open_window(options, cx, move |window, cx| {
+                        window.set_window_title("Keycap");
+                        cx.activate(true);
+                        cx.new(|_| StartupError(error))
+                    })
+                    .detach();
+                });
+        }
         std::process::exit(1);
+    }
+}
+
+struct StartupError(&'static str);
+
+impl Render for StartupError {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child("Keycap could not start")
+            .child(self.0)
     }
 }
 
 fn run() -> Result<(), &'static str> {
     use backend::Backend;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    #[cfg(feature = "managed")]
-    let mut service = None;
-    let backend = match args.as_slice() {
-        [] => Some(Backend::installed()?),
+    let mut service = match args.as_slice() {
+        [] => Some(rpc::service::Service::start()?),
         [arg] if arg == "--preview" => None,
-        [arg, socket] if arg == "--rpc" => Some(Backend::ReadOnlyRpc(socket.into())),
-        #[cfg(feature = "managed")]
         [arg] if arg == "--service-check" => return rpc::service::check(),
-        #[cfg(feature = "managed")]
         [arg] if arg == "--login" => return rpc::service::login(),
-        #[cfg(feature = "managed")]
-        [arg] if arg == "--standalone" => {
-            let helper = rpc::service::Service::start()?;
-            let path = helper.path();
-            service = Some(helper);
-            Some(Backend::Live(path))
-        }
-        _ => {
-            return Err(
-                "Usage: keycap [--preview | --rpc SOCKET | --login | --standalone | --service-check]\nThe last three modes require the managed feature.",
-            );
-        }
+        _ => return Err("Usage: keycap [--preview | --login | --service-check]"),
     };
+    let backend = service.as_ref().map(|helper| Backend(helper.path()));
     gpui_kit::application()
         .with_assets(assets::Assets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             init(cx);
-            #[cfg(feature = "managed")]
             if service.is_some() {
                 // macOS can terminate the process without unwinding run().
                 cx.on_app_quit(move |_| {

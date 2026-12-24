@@ -295,7 +295,7 @@ mod tests {
                 chats[0].latest = 5;
                 let mut s = Inbox::new(chats, window, cx);
                 s.selected = Some("api".into());
-                s.backend = Some(Backend::Live("unused".into()));
+                s.backend = Some(Backend("unused".into()));
                 s.settings.images = false;
                 s.reset_history(cx);
                 let messages = (0..5)

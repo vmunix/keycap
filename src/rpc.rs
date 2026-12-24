@@ -13,7 +13,6 @@ use std::{os::unix::net::UnixStream, path::Path};
 mod actions;
 pub(crate) mod media;
 mod send;
-#[cfg(feature = "managed")]
 pub mod service;
 mod updates;
 pub use updates::{listen, mark_read};
@@ -442,19 +441,6 @@ mod tests {
     }
 
     #[test]
-    fn read_only_transport_writes_nothing_for_sends() {
-        let backend = crate::backend::Backend::ReadOnlyRpc("unused".into());
-        let request = Request::Send {
-            id: "dead".into(),
-            body: "text".into(),
-        };
-        assert!(matches!(
-            block_on(backend.request(request, None)).0,
-            Err("Direct RPC is read-only.")
-        ));
-    }
-
-    #[test]
     fn inbox_uses_membership_and_raw_activity() {
         let row = |name, channel, members| {
             json!({
@@ -486,7 +472,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "managed")]
     #[test]
     fn isolated_service_requires_login() {
         service::check().unwrap();
@@ -570,9 +555,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an explicitly selected signed-in local Keybase socket"]
+    #[ignore = "requires a provisioned Keycap profile with the app closed"]
     fn signed_in_reads() {
-        let path = std::env::var_os("KEYCAP_TEST_SOCKET").expect("set KEYCAP_TEST_SOCKET");
+        let service = service::Service::start().unwrap();
+        let path = service.path();
         let read = |request| {
             let start = std::time::Instant::now();
             let bytes = block_on(fetch(Path::new(&path), &request)).unwrap();

@@ -1,17 +1,16 @@
 # Keycap service
 
-All modes use the same Rust chat model and MessagePack RPC client.
-The UI sends requests through [Backend](src/backend.rs). The installed
-and managed services differ only in how Keycap obtains the socket.
-The read-only mode disables subscriptions, message actions, media and previews.
+Keycap starts its own Go service for live chat. The Rust UI sends
+MessagePack RPC requests through [Backend](src/backend.rs) over a private
+Unix socket. The offline preview uses fictional data and starts no service.
 
-## Managed lifecycle
+## Lifecycle
 
-The default Cargo feature builds [the helper](service/main.go) with
+Cargo builds [the helper](service/main.go) with
 Go’s production tag. [go.mod](service/go.mod) pins the Keybase service
 to [5004df86d540](https://github.com/keybase/client/tree/5004df86d540/go).
 Cargo puts the helper in its build directory. Copying the Rust binary
-alone will break the managed modes. [Release packages](packaging/README.md)
+alone will break login and live chat. [Release packages](packaging/README.md)
 put the matching helper beside the app executable. Build on each target OS.
 
 - `--service-check` starts a development profile under a private temporary
@@ -21,7 +20,7 @@ put the matching helper beside the app executable. Build on each target OS.
 - `--login` runs Keybase’s login engine and terminal prompts in the Go
   helper. The helper checks for an active device before reporting success.
   It uses the production service and can provision a new device.
-- `--standalone` opens the persistent profile in `~/.keycap`. The Go
+- Launching Keycap without arguments opens the persistent profile in `~/.keycap`. The Go
   service takes Keybase’s profile lock and runs its normal background
   operations, including login, synchronization and account maintenance.
   Upstream also starts its local HTTP listener. Keycap exposes only chat.
@@ -72,15 +71,14 @@ show actions on your own messages. Media downloads use
 
 ## Verification
 
-The following optional test registers for notifications, lists a signed-in
-inbox, resolves the first conversation and peeks at its thread. It prints
+Quit Keycap before running this optional test. It starts the bundled
+service with your provisioned profile, registers for notifications, lists
+the inbox and reads the first thread without marking it read. It prints
 timings and sends no messages. Set `KEYCAP_TEST_CHANNEL` to a unique
-channel name without the leading # to measure that chat and one older
-page if available.
+channel name without the leading # to include an older page if available.
 
 ```sh
-KEYCAP_TEST_SOCKET="$HOME/Library/Caches/Keybase/keybased.sock" \
-  cargo test --locked signed_in_reads -- --ignored --nocapture
+cargo test --locked signed_in_reads -- --ignored --nocapture
 ```
 
 Before distribution, test provisioning and restart with a disposable

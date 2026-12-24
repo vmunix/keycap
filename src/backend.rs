@@ -4,55 +4,18 @@ use crate::{
     rpc,
     timing::Sample,
 };
-use std::{
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::{path::PathBuf, time::Instant};
 
 #[derive(Clone)]
-pub enum Backend {
-    Live(PathBuf),
-    ReadOnlyRpc(PathBuf),
-}
+pub struct Backend(pub PathBuf);
 
 impl Backend {
-    pub fn installed() -> Result<Self, &'static str> {
-        if let Some(path) = std::env::var_os("KEYBASE_SOCKET_FILE").filter(|s| !s.is_empty()) {
-            return Ok(Self::Live(path.into()));
-        }
-        let home = std::env::home_dir().ok_or("Cannot locate Keybase. Set KEYBASE_SOCKET_FILE.")?;
-        #[cfg(target_os = "macos")]
-        let dir = home.join("Library/Caches/Keybase");
-        #[cfg(not(target_os = "macos"))]
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"))
-            .join("keybase");
-        Ok(Self::Live(dir.join("keybased.sock")))
-    }
-
-    pub fn read_only(&self) -> bool {
-        matches!(self, Self::ReadOnlyRpc(_))
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        match self {
-            Self::Live(path) | Self::ReadOnlyRpc(path) => path,
-        }
-    }
-
     pub async fn mark_read(&self, id: &str, through: u32) -> Result<(), &'static str> {
-        let Self::Live(path) = self else {
-            return Err("Direct RPC is read-only.");
-        };
-        rpc::mark_read(path, id, through).await
+        rpc::mark_read(&self.0, id, through).await
     }
 
     pub async fn listen(self, events: async_channel::Sender<Change>) {
-        if let Self::Live(path) = self {
-            let _ = rpc::listen(&path, events).await;
-        }
+        let _ = rpc::listen(&self.0, events).await;
     }
 
     pub async fn request(
@@ -74,20 +37,12 @@ impl Backend {
         mut request: Request,
         sample: &mut Option<Sample>,
     ) -> Result<Page, &'static str> {
-        if self.read_only()
-            && matches!(
-                request,
-                Request::Send { .. } | Request::Upload { .. } | Request::Action { .. }
-            )
-        {
-            return Err("Direct RPC is read-only.");
-        }
         let mut newer = Vec::new();
         let mut newest = 0;
         let mut visited = std::collections::HashSet::new();
         loop {
             let start = Instant::now();
-            let bytes = rpc::fetch(self.path(), &request).await;
+            let bytes = rpc::fetch(&self.0, &request).await;
             let elapsed = start.elapsed();
             let decode_start = Instant::now();
             let page = bytes
@@ -135,7 +90,7 @@ impl Backend {
     }
 }
 
-#[cfg(all(test, feature = "managed"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::chat::{Goal, HistoryQuery, ThreadPage};
@@ -199,9 +154,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (result, _) = futures_lite::future::block_on(
-            Backend::ReadOnlyRpc(path.clone()).request(request, None),
-        );
+        let (result, _) =
+            futures_lite::future::block_on(Backend(path.clone()).request(request, None));
         // If the client stopped early, wake accept with EOF so the test fails
         // at read instead of hanging on the missing request.
         drop(std::os::unix::net::UnixStream::connect(path));

@@ -436,7 +436,7 @@ mod tests {
         let handle = cx.open_window(size(px(720.), px(440.)), |window, cx| {
             let entity = cx.new(|cx| {
                 let mut inbox = Inbox::new(preview::conversations(), window, cx);
-                inbox.backend = Some(Backend::Live("unused".into()));
+                inbox.backend = Some(Backend("unused".into()));
                 inbox.selected = Some("api".into());
                 inbox.status = Status::Ready {
                     thread_offline: false,

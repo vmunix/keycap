@@ -6,10 +6,6 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/vmunix/keycap"
 publish = false
 
-[features]
-default = ["managed"]
-managed = []
-
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 notify-rust = "4.19"

@@ -27,7 +27,7 @@ pub(super) struct Updates {
 
 impl Inbox {
     pub(super) fn identify(&mut self, cx: &mut Context<Self>) {
-        let Some(Backend::Live(path)) = self.backend.clone() else {
+        let Some(Backend(path)) = self.backend.clone() else {
             return;
         };
         self.updates.account = Some(Pending::start(
@@ -64,7 +64,7 @@ impl Inbox {
         self.timeline.seek = None;
         self.updates.list = Load::default();
         self.updates.thread = Load::default();
-        if let Some(backend @ Backend::Live(_)) = self.backend.clone()
+        if let Some(backend) = self.backend.clone()
             && self.updates.listener.is_none()
         {
             self.updates.listener = Some(Pending::start(
@@ -102,15 +102,6 @@ impl Inbox {
     pub(super) fn connection_label(&self) -> &'static str {
         if matches!(self.status, Status::Preview) {
             return "Offline preview · Sample chats";
-        }
-        if matches!(self.backend, Some(Backend::ReadOnlyRpc(_))) {
-            return if self.updates.list_error.is_some() {
-                "Inbox refresh failed"
-            } else if self.inbox_offline {
-                "RPC · Read only · Cached inbox"
-            } else {
-                "RPC · Read only · Manual refresh"
-            };
         }
         if self.updates.listener.is_none() {
             return "Updates stopped";
@@ -391,7 +382,7 @@ mod tests {
         cx.open_window(size(px(940.), px(620.)), |window, cx| {
             let view = cx.new(|cx| {
                 let mut inbox = Inbox::new(Vec::new(), window, cx);
-                inbox.backend = Some(super::Backend::ReadOnlyRpc("unused".into()));
+                inbox.backend = Some(super::Backend("unused".into()));
                 inbox.status = Status::Loading;
                 let mut chats = preview::conversations();
                 for chat in &mut chats {

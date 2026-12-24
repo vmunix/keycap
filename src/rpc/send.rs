@@ -297,11 +297,6 @@ mod tests {
         let bytes = block_on(exchange(Async::new(client).unwrap(), &request)).unwrap();
         assert!(matches!(decode(&request, &bytes), Ok(Page::Sent)));
         server.join().unwrap();
-        let backend = crate::backend::Backend::ReadOnlyRpc("unused".into());
-        assert!(matches!(
-            block_on(backend.request(request, None)).0,
-            Err("Direct RPC is read-only.")
-        ));
     }
 
     #[test]

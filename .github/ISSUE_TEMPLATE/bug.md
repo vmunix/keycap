@@ -17,4 +17,4 @@ Report security issues privately at https://github.com/vmunix/keycap/security/ad
 
 - OS and version
 - Keycap commit or version
-- Mode (installed service, standalone, preview, or read-only)
+- Mode (live or offline preview)
