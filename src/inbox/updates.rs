@@ -285,7 +285,11 @@ impl Inbox {
                 // A search started during startup stays local until the user opens a match.
                 if initial
                     && self.search.read(cx).value().trim().is_empty()
-                    && let Some(first) = self.chats.first()
+                    && let Some(first) = self
+                        .chats
+                        .iter()
+                        .find(|c| !self.settings.collapsed(c))
+                        .or_else(|| self.chats.first())
                 {
                     let id = self
                         .timeline

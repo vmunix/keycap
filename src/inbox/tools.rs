@@ -9,6 +9,7 @@ pub(super) use preferences::FontPicker;
 pub(super) enum Panel {
     Commands,
     Settings,
+    Sections,
     Find,
 }
 
@@ -17,6 +18,7 @@ enum Command {
     Switch,
     Search,
     Preferences,
+    Sections,
     Latest,
     Unread,
     Older,
@@ -37,6 +39,7 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Next, "Next conversation"),
     (Command::Previous, "Previous conversation"),
     (Command::Preferences, "Preferences and capabilities"),
+    (Command::Sections, "Organize personal sections"),
     (Command::Refresh, "Refresh inbox and thread"),
     (Command::Pin, "Pin or unpin conversation"),
     (Command::Sort(ChatOrder::Recent), "Sort by recent activity"),
@@ -83,6 +86,7 @@ impl Inbox {
                         inbox.execute(cmd, window, cx)
                     }
                 }
+                Some(Panel::Sections) => inbox.save_section(window, cx),
                 Some(Panel::Settings) => inbox.apply_repository(cx),
                 None => {}
             },
@@ -107,6 +111,7 @@ impl Inbox {
         }
         self.cancel_seek(cx);
         self.panel = Some(panel);
+        self.editing_section = None;
         self.find_hits.clear();
         self.command_index = 0;
         self.commands_scroll.scroll_to_item(0);
@@ -120,6 +125,7 @@ impl Inbox {
             Panel::Find => "Find in loaded messages",
             Panel::Commands => "Filter commands",
             Panel::Settings => "owner/repo",
+            Panel::Sections => "Section name",
         };
         self.tool_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
@@ -142,7 +148,7 @@ impl Inbox {
         cx.notify();
     }
 
-    fn close_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn close_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         Button::new("close-panel")
             .small()
             .ghost()
@@ -188,6 +194,7 @@ impl Inbox {
                 self.settings.order = order;
                 self.arrange(cx);
             }
+            Command::Sections => self.show_panel(Panel::Sections, window, cx),
             Command::Preferences => self.show_panel(Panel::Settings, window, cx),
             Command::Search => self.show_panel(Panel::Find, window, cx),
             Command::Latest => self.jump_latest(cx),

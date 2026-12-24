@@ -6,6 +6,7 @@ mod history;
 mod media;
 mod reactions;
 mod reads;
+mod sections;
 mod sidebar;
 mod tools;
 use crate::settings::{Session, Settings};
@@ -61,6 +62,7 @@ pub struct Inbox {
     settings: Settings,
     font_picker: Option<Entity<tools::FontPicker>>,
     panel: Option<Panel>,
+    editing_section: Option<usize>,
     command_index: usize,
     commands_scroll: ScrollHandle,
     preview_scroll: ScrollHandle,
@@ -152,6 +154,7 @@ impl Inbox {
             settings,
             font_picker: None,
             panel: None,
+            editing_section: None,
             command_index: 0,
             commands_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
@@ -262,6 +265,13 @@ impl Inbox {
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.focus.focus(window, cx);
+        if let Some(i) = self.settings.personal(&id)
+            && self.settings.sections[i].collapsed
+            && !self.settings.pins.contains(&id)
+        {
+            self.settings.sections[i].collapsed = false;
+            self.save_settings(cx);
+        }
         self.open(id.clone(), cx);
         if self.selected.as_ref() == Some(&id) && self.has_composer() {
             self.draft(&id, window, cx)
@@ -277,16 +287,21 @@ impl Inbox {
         if matches.is_empty() {
             return;
         }
-        let delta = if backwards { matches.len() - 1 } else { 1 };
-        let next = if self.selected.as_ref() != Some(&self.chats[matches[index]].id)
-            && !matches!(self.status, Status::Preview)
-            && !backwards
-        {
-            0
-        } else {
-            (index + delta) % matches.len()
+        let selected = self.selected.as_ref() == Some(&self.chats[matches[index]].id)
+            || matches!(self.status, Status::Preview);
+        let searching = !self.search.read(cx).value().trim().is_empty();
+        let start = usize::from(backwards || selected);
+        let Some(id) = (start..start + matches.len()).find_map(|step| {
+            let delta = if backwards {
+                matches.len() - step
+            } else {
+                step
+            };
+            let chat = &self.chats[matches[(index + delta) % matches.len()]];
+            (searching || !self.settings.collapsed(chat)).then(|| chat.id.clone())
+        }) else {
+            return;
         };
-        let id = self.chats[matches[next]].id.clone();
         if self.search.read(cx).focus_handle(cx).is_focused(window) {
             self.open(id, cx);
         } else {
@@ -478,7 +493,9 @@ impl Render for Inbox {
             }))
             .on_action(cx.listener(|inbox, _: &crate::Latest, _, cx| inbox.jump_latest(cx)))
             .on_action(cx.listener(|inbox, _: &FindChat, window, cx| {
-                inbox.close_panel(window, cx);
+                if inbox.panel != Some(Panel::Sections) {
+                    inbox.close_panel(window, cx);
+                }
                 inbox.search.read(cx).focus_handle(cx).focus(window, cx);
             }))
             .on_action(cx.listener(|inbox, _: &NextChat, window, cx| inbox.step(false, window, cx)))
@@ -489,6 +506,7 @@ impl Render for Inbox {
         self.reveal_active = false;
         let view = match self.panel {
             Some(Panel::Commands) => view.child(self.command_palette(cx)),
+            Some(Panel::Sections) => view.child(self.section_editor(cx)),
             Some(Panel::Settings) => view.child(self.preferences(cx)),
             _ => match active {
                 Some(i) => view.child(self.thread(&self.chats[i], cx)),
