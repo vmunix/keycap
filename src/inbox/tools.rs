@@ -317,9 +317,10 @@ impl Inbox {
 
     fn hit_index(&self, chat: &Conversation) -> Option<usize> {
         let id = self.find_hit?;
+        // Hits follow the thread's ascending message IDs.
         self.find_hits
-            .iter()
-            .position(|&i| chat.messages[i].id == id)
+            .binary_search_by_key(&id, |&i| chat.messages[i].id)
+            .ok()
     }
 
     fn find_next(&mut self, backwards: bool, cx: &mut Context<Self>) {
@@ -481,6 +482,14 @@ mod tests {
                 assert_eq!(inbox.find_hits, [1, 3]);
                 assert_eq!(inbox.find_hit, None);
             });
+            window.render_frame(cx);
+            assert_eq!(window.find("find-status").label(), Some("2 matches"));
+            entity.update(cx, |inbox, cx| {
+                inbox.chats[0].messages.truncate(2);
+                inbox.update_hits(cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("find-status").label(), Some("1 match"));
             window.input("xyz", cx);
         })
         .unwrap();
