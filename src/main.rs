@@ -95,6 +95,7 @@ fn main() {
                     cx.on_action(|_: &Quit, cx| cx.quit());
                     let bounds = Bounds::centered(None, size(px(520.), px(210.)), cx);
                     let options = WindowOptions {
+                        app_id: Some(APP_ID.into()),
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         ..Default::default()
                     };
