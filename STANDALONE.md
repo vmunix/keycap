@@ -9,7 +9,7 @@ The read-only mode disables subscriptions, message actions, media and previews.
 
 The default Cargo feature builds [the helper](service/main.go) with
 Go’s production tag. [go.mod](service/go.mod) pins the Keybase service
-to [f60f2ff97e35](https://github.com/keybase/client/tree/f60f2ff97e35/go).
+to [5004df86d540](https://github.com/keybase/client/tree/5004df86d540/go).
 Cargo puts the helper in its build directory. Copying the Rust binary
 alone will break the managed modes. [Release packages](packaging/README.md)
 put the matching helper beside the app executable. Build on each target OS.
@@ -28,7 +28,7 @@ put the matching helper beside the app executable. Build on each target OS.
 
 Keycap creates its profile directory with mode 0700. It clears the child
 environment and pins the home directory. A custom home alone would still
-share the [production keychain name](https://github.com/keybase/client/blob/f60f2ff97e35/go/libkb/env.go#L1744-L1772).
+share the [production keychain name](https://github.com/keybase/client/blob/5004df86d540/go/libkb/env.go#L1839-L1867).
 The helper forces Keybase’s file store on both platforms. It does not
 import your existing device or require the Keybase executable.
 
@@ -40,8 +40,8 @@ temporary directory. The device profile persists.
 
 ## Messaging
 
-The Rust client uses [framed MessagePack](https://github.com/keybase/client/blob/f60f2ff97e35/shared/docs/communication.md)
-and [Keybase’s local chat protocol](https://github.com/keybase/client/blob/f60f2ff97e35/protocol/avdl/chat1/local.avdl).
+The Rust client uses [framed MessagePack](https://github.com/keybase/client/blob/5004df86d540/shared/docs/communication.md)
+and [Keybase’s local chat protocol](https://github.com/keybase/client/blob/5004df86d540/protocol/avdl/chat1/local.avdl).
 Each request owns a connection. Cancelling a read drops that connection.
 The notification subscription has its own connection. Registration
 precedes the initial inbox read. Refresh restarts a stopped listener.
@@ -85,7 +85,7 @@ KEYCAP_TEST_SOCKET="$HOME/Library/Caches/Keybase/keybased.sock" \
 
 Before distribution, test provisioning and restart with a disposable
 account, delivery between two devices, and coexistence with the stock
-app. Check [legacy KBFS chats](https://github.com/keybase/client/blob/f60f2ff97e35/go/chat/tlf.go#L38-L46)
+app. Check [legacy KBFS chats](https://github.com/keybase/client/blob/5004df86d540/go/chat/tlf.go#L38-L46)
 separately. They can depend on the filesystem service. Public distribution still
 needs platform signing, an update path and a review of upstream licenses
 and notices.

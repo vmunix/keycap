@@ -113,7 +113,7 @@ pub(super) struct Payload {
 
 impl Payload {
     pub(super) fn text(body: &str, reply_to: Option<u32>) -> Result<Self, &'static str> {
-        // PostLocal runs built-in commands before checking skipInChatPayments.
+        // PostLocal can execute a slash command instead of posting the text.
         if body.starts_with('/') {
             return Err("Slash commands are disabled.");
         }
