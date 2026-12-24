@@ -111,6 +111,25 @@ pub struct Conversation {
     pub messages: Vec<Message>,
 }
 
+impl Conversation {
+    pub fn display_name(&self, username: Option<&str>) -> String {
+        let (ChatKind::Direct, Some(me)) = (self.kind, username) else {
+            return self.name.clone();
+        };
+        let others: Vec<_> = self
+            .name
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.eq_ignore_ascii_case(me))
+            .collect();
+        if others.is_empty() {
+            "Notes to Self".into()
+        } else {
+            others.join(", ")
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Message {
     pub id: u32,

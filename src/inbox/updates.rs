@@ -39,13 +39,21 @@ impl Inbox {
                 cx.spawn(async move |this, cx| {
                     if let Ok(name) = rx.recv().await {
                         let _ = this.update(cx, |inbox, cx| {
-                            inbox.username = name;
+                            inbox.set_username(name);
                             cx.notify();
                         });
                     }
                 })
             },
         ));
+    }
+
+    // The account and inbox requests can finish in either order.
+    fn set_username(&mut self, name: Option<String>) {
+        if self.username != name {
+            self.username = name;
+            self.sort_chats();
+        }
     }
 
     pub(super) fn connect(&mut self, cx: &mut Context<Self>) {
@@ -280,8 +288,8 @@ impl Inbox {
                         self.reset_history(cx);
                     }
                 }
-                self.settings.arrange(&mut chats);
                 self.chats = chats;
+                self.sort_chats();
                 // A search started during startup stays local until the user opens a match.
                 if initial
                     && self.search.read(cx).value().trim().is_empty()
@@ -322,7 +330,60 @@ mod tests {
         inbox::{Inbox, Status},
         init, preview,
     };
-    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size};
+    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn direct_labels_follow_the_account_and_drive_sort_and_search(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[1].name = "alex,zoe".into();
+                chats[3].name = "bea, Alex, alexa".into();
+                let mut notes = preview::conversations().remove(1);
+                notes.name = "alex".into();
+                notes.id = "notes".into();
+                chats.push(notes);
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.settings.order = crate::settings::ChatOrder::Alphabetical;
+                inbox.settings.grouping = crate::settings::Grouping::DmsFirst;
+                inbox.selected = Some("dm-1".into());
+                inbox.status = Status::Ready {
+                    thread_offline: false,
+                };
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("search", cx);
+            window.input("alex", cx);
+            assert_eq!(window.find("thread").label(), Some("alex,zoe"));
+            view.update(cx, |inbox, cx| {
+                inbox.set_username(Some("alex".into()));
+                assert_eq!(inbox.chats[0].id, "dm-2");
+                assert_eq!(inbox.chats[1].id, "notes");
+                assert_eq!(inbox.chats[2].name, "alex,zoe");
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("thread").label(), Some("bea, alexa"));
+            assert_eq!(view.read(cx).selected.as_deref(), Some("dm-1"));
+            window.press("escape", cx);
+            assert_eq!(window.find("dm-1").label(), Some("zoe"));
+            assert_eq!(window.find("thread").label(), Some("zoe"));
+            assert_eq!(window.find("dm-2").label(), Some("bea, alexa"));
+            assert_eq!(window.find("api").label(), Some("forge #api"));
+            window.click("search", cx);
+            window.input("notes", cx);
+            assert_eq!(window.find("thread").label(), Some("Notes to Self"));
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn startup_loads_the_first_thread_and_refresh_keeps_it(cx: &mut TestAppContext) {

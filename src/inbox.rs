@@ -125,7 +125,7 @@ impl Inbox {
         });
         let (tool_input, events) = Self::tool_input(window, cx);
         let settings = Settings::default();
-        settings.arrange(&mut chats);
+        settings.arrange(&mut chats, None);
         Self {
             window_id: window.window_handle().window_id(),
             backend: None,
@@ -230,7 +230,7 @@ impl Inbox {
                 if words.is_empty() {
                     return true;
                 }
-                let name = chat.name.to_lowercase();
+                let name = chat.display_name(self.username.as_deref()).to_lowercase();
                 words.iter().all(|word| name.contains(word))
             })
             .map(|(i, _)| i)
@@ -293,19 +293,20 @@ impl Inbox {
     fn thread(&self, chat: &Conversation, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let drop_id = chat.id.clone();
+        let name = chat.display_name(self.username.as_deref());
         let title = div()
             .id("thread")
             .flex_1()
             .min_w_0()
             .mr_2()
             .test_support()
-            .aria_label(chat.name.clone())
+            .aria_label(name.clone())
             .child(
                 div()
                     .truncate()
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(chat.name.clone()),
+                    .child(name),
             )
             .child(div().text_color(theme.muted_foreground).truncate().child(
                 if matches!(

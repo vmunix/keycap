@@ -145,7 +145,7 @@ impl Inbox {
                                         s.history.remeasure();
                                     }
                                     s.reads.accepted.insert(id, through);
-                                    s.settings.arrange(&mut s.chats);
+                                    s.sort_chats();
                                 } else {
                                     s.reads.failed.insert(id, through);
                                 }
