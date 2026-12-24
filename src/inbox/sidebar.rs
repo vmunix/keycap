@@ -316,7 +316,14 @@ impl Inbox {
             let rows = &mut panes[pane];
             let personal = section > 0 && section <= self.settings.sections.len();
             if personal {
-                rows.push(Row::Personal(section - 1, count));
+                let unread = group
+                    .iter()
+                    .filter(|&&j| {
+                        let c = &self.chats[j];
+                        c.read < c.latest
+                    })
+                    .count();
+                rows.push(Row::Personal(section - 1, unread));
                 if self.settings.sections[section - 1].collapsed
                     && self.search.read(cx).value().trim().is_empty()
                 {
@@ -351,8 +358,8 @@ impl Inbox {
                     rows[range]
                         .iter()
                         .map(|row| match *row {
-                            Row::Personal(i, count) => {
-                                inbox.section_heading(i, count, cx).into_any_element()
+                            Row::Personal(i, unread) => {
+                                inbox.section_heading(i, unread, cx).into_any_element()
                             }
                             Row::Heading(name) => div()
                                 .size_full()

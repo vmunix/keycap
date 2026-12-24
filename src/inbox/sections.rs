@@ -32,7 +32,7 @@ impl Inbox {
     pub(super) fn section_heading(
         &self,
         index: usize,
-        count: usize,
+        unread: usize,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let section = &self.settings.sections[index];
@@ -63,16 +63,19 @@ impl Inbox {
             })
             .child(if collapsed { "▸" } else { "▾" })
             .child(div().flex_1().truncate().child(section.name.clone()))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(count.to_string()),
-            )
+            .when(unread > 0, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{unread} unread")),
+                )
+            })
     }
 
     fn edit_section(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_section = index;
+        self.confirm_dissolve = false;
         let name = index
             .map(|i| self.settings.sections[i].name.clone())
             .unwrap_or_default();
@@ -101,6 +104,7 @@ impl Inbox {
             return;
         };
         if let Some(i) = self.editing_section {
+            self.confirm_dissolve = false;
             self.settings.sections[i].name = name;
         } else {
             let index = self.settings.sections.len();
@@ -190,9 +194,18 @@ impl Inbox {
                             Button::new("remove-section")
                                 .small()
                                 .ghost()
-                                .label("Dissolve")
+                                .label(if self.confirm_dissolve {
+                                    "Confirm dissolve"
+                                } else {
+                                    "Dissolve"
+                                })
                                 .tooltip("Return these chats to their default groups")
                                 .on_click(cx.listener(move |s, _, w, cx| {
+                                    if !s.confirm_dissolve {
+                                        s.confirm_dissolve = true;
+                                        cx.notify();
+                                        return;
+                                    }
                                     s.settings.sections.remove(i);
                                     s.edit_section(None, w, cx);
                                     s.arrange(cx);
@@ -341,6 +354,8 @@ mod tests {
             assert!(w.try_find("dm-1").is_none());
             w.press("ctrl-tab", cx);
             assert_eq!(w.find("thread").label(), Some("forge #builds"));
+            w.press("ctrl-shift-tab", cx);
+            assert_eq!(w.find("thread").label(), Some("eli"));
             w.click("search", cx);
             w.input("maya", cx);
         })
@@ -352,6 +367,10 @@ mod tests {
             w.click("sections", cx);
             w.click(("edit-section", 0usize), cx);
             w.click("remove-section", cx);
+            assert_eq!(view.read(cx).settings.sections.len(), 1);
+            w.click("remove-section", cx);
+            w.click("close-panel", cx);
+            assert!(w.find("Channels").visible() && w.find("Direct messages").visible());
             assert!(view.read(cx).settings.sections.is_empty());
             assert_eq!(view.read(cx).chats.len(), 4);
         })
