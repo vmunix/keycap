@@ -19,7 +19,6 @@ updates:
     directory: "/service"
     schedule:
       interval: weekly
-    open-pull-requests-limit: 2
-    groups:
-      go:
-        update-types: [minor, patch]
+    # Security updates only. Review the Keybase Go module pin manually.
+    # The parent repository's release tags do not identify Go module versions.
+    open-pull-requests-limit: 0
