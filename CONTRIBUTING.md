@@ -18,7 +18,7 @@ cargo run --locked -- --preview
 ## Before opening a pull request
 
 Keep changes focused. Add a regression test for a bug fix when possible.
-Update the README if you change shortcuts, settings, or visible behavior.
+Update the docs if you change the build or setup steps.
 
 ```sh
 cargo fmt --all -- --check
