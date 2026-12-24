@@ -26,6 +26,13 @@ pub enum ChatOrder {
     Unread,
 }
 
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Section {
+    pub name: String,
+    pub chats: std::collections::BTreeSet<String>,
+    pub collapsed: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
@@ -34,6 +41,7 @@ pub struct Settings {
     pub grouping: Grouping,
     pub channel_share: f32,
     pub order: ChatOrder,
+    pub sections: Vec<Section>,
     pub pins: Vec<String>,
     pub code_blocks: bool,
     pub syntax: bool,
@@ -65,6 +73,7 @@ impl Default for Settings {
             grouping: Grouping::default(),
             channel_share: 0.5,
             order: ChatOrder::default(),
+            sections: Vec::new(),
             pins: Vec::new(),
             code_blocks: true,
             syntax: true,

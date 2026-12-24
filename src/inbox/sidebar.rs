@@ -11,6 +11,7 @@ use std::cmp::Reverse;
 
 enum Row {
     Heading(&'static str),
+    Personal(usize, usize),
     Chat(usize),
 }
 
@@ -19,13 +20,17 @@ impl Settings {
         if self.pins.contains(&chat.id) {
             return (0, "Pinned");
         }
-        match (self.grouping, chat.kind) {
+        if let Some(i) = self.personal(&chat.id) {
+            return (i + 1, "");
+        }
+        let (pane, name) = match (self.grouping, chat.kind) {
             (Grouping::Combined, _) => (1, "Conversations"),
             (Grouping::ChannelsFirst, ChatKind::Channel) => (1, "Channels"),
             (Grouping::DmsFirst, ChatKind::Channel) => (2, "Channels"),
             (Grouping::DmsFirst, ChatKind::Direct) => (1, "Direct messages"),
             (Grouping::ChannelsFirst, ChatKind::Direct) => (2, "Direct messages"),
-        }
+        };
+        (pane + self.sections.len(), name)
     }
 
     // Sort once per inbox or preference change. Filtering and keyboard
@@ -303,9 +308,28 @@ impl Inbox {
                 remaining.partition_point(|&i| self.settings.section(&self.chats[i]).0 == section);
             let (group, rest) = remaining.split_at(count);
             remaining = rest;
-            let pane = if combined { 0 } else { section };
+            let pane = if combined {
+                0
+            } else {
+                section.saturating_sub(self.settings.sections.len())
+            };
             let rows = &mut panes[pane];
-            if combined {
+            let personal = section > 0 && section <= self.settings.sections.len();
+            if personal {
+                let unread = group
+                    .iter()
+                    .filter(|&&j| {
+                        let c = &self.chats[j];
+                        c.read < c.latest
+                    })
+                    .count();
+                rows.push(Row::Personal(section - 1, unread));
+                if self.settings.sections[section - 1].collapsed
+                    && self.search.read(cx).value().trim().is_empty()
+                {
+                    continue;
+                }
+            } else if combined {
                 rows.push(Row::Heading(name));
             }
             for &i in group {
@@ -313,7 +337,7 @@ impl Inbox {
                     self.list_scroll[pane].scroll_to_item_with_offset(
                         rows.len(),
                         ScrollStrategy::Nearest,
-                        usize::from(combined && i == first),
+                        usize::from((combined || personal) && i == first),
                     );
                 }
                 rows.push(Row::Chat(i));
@@ -326,6 +350,7 @@ impl Inbox {
                 container =
                     container.child(Self::heading(self.settings.section(&self.chats[*i]).1, cx));
             }
+            let measure = rows.iter().position(|row| matches!(row, Row::Chat(_)));
             let list = uniform_list(
                 ("chat-list", index),
                 rows.len(),
@@ -333,6 +358,9 @@ impl Inbox {
                     rows[range]
                         .iter()
                         .map(|row| match *row {
+                            Row::Personal(i, unread) => {
+                                inbox.section_heading(i, unread, cx).into_any_element()
+                            }
                             Row::Heading(name) => div()
                                 .size_full()
                                 .flex()
@@ -346,8 +374,7 @@ impl Inbox {
                         .collect()
                 }),
             )
-            // In combined mode the first item is a heading. Measure a chat instead.
-            .with_width_from_item(combined.then_some(1))
+            .with_width_from_item(measure)
             .with_sizing_behavior(ListSizingBehavior::Infer)
             .track_scroll(&self.list_scroll[index])
             .min_h_0()
@@ -492,6 +519,17 @@ impl Inbox {
                             ),
                     )
                     .child(search),
+            )
+            .child(
+                div().flex().items_center().px_3().pb_1().child(
+                    Button::new("sections")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .label("Sections")
+                        .tooltip("Organize personal sections")
+                        .on_click(cx.listener(|s, _, w, cx| s.show_panel(Panel::Sections, w, cx))),
+                ),
             )
             .child(self.sidebar_controls(cx))
             .when(
