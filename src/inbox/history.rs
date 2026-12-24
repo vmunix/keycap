@@ -10,6 +10,7 @@ use crate::{
 pub(super) struct Timeline {
     pub next: Option<Vec<u8>>,
     pub positions: HashMap<String, Position>,
+    senders: HashMap<String, identity::SenderColors>,
     pub last: Option<String>,
     pub newest: u32,
     pub galleries: gallery::Galleries,
@@ -21,6 +22,18 @@ pub(super) struct Timeline {
 }
 
 impl Timeline {
+    pub(super) fn preview(chats: &[Conversation]) -> Self {
+        let mut timeline = Self::default();
+        for chat in chats {
+            timeline
+                .senders
+                .entry(chat.id.clone())
+                .or_default()
+                .observe(&chat.messages);
+        }
+        timeline
+    }
+
     // After catching up, keep the starting point for this visit. If new
     // messages arrive while reading history, jump to the actual unread gap.
     pub(super) fn read_boundary(&self, chat: &Conversation) -> u32 {
@@ -192,6 +205,11 @@ impl Inbox {
         // The service cursor includes control events that aren't rendered.
         let galleries = self.has_composer();
         let chat = &mut self.chats[index];
+        self.timeline
+            .senders
+            .entry(id.clone())
+            .or_default()
+            .observe(&page.messages);
         let mut jump = None;
         if adding {
             if let Some(first) = chat.messages.first() {
@@ -309,9 +327,14 @@ impl Inbox {
         let mut gutter = div().w(size).flex_shrink_0().into_any_element();
         let mut body = div().min_w_0().flex_1();
         if !grouped {
-            // Use just the username for identity, but keep any device warning visible.
-            let name = msg.author.split_whitespace().next().unwrap_or_default();
-            let (ink, tint) = identity::colors(name, theme.mode.is_dark());
+            let name = identity::username(&msg.author);
+            let account = if matches!(self.status, Status::Preview) {
+                Some("you")
+            } else {
+                self.username.as_deref()
+            };
+            let (ink, tint) =
+                self.timeline.senders[&chat.id].colors(name, account, theme.mode.is_dark());
             let badge = div()
                 .w(size)
                 .flex_shrink_0()

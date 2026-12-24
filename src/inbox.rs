@@ -138,7 +138,7 @@ impl Inbox {
             samples: Vec::new(),
             list_scroll: Default::default(),
             history: ListState::new(0, ListAlignment::Bottom, px(220.)),
-            timeline: Default::default(),
+            timeline: history::Timeline::preview(&chats),
             username: None,
             media: Default::default(),
             video: None,

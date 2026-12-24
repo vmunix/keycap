@@ -139,8 +139,12 @@ that was unread when you opened the chat. New unread messages take
 priority. Turn off **Mark read after 1s at
 bottom** in **Preferences** to leave the Keybase read position unchanged.
 
-Each sender has a consistent color and initials. Click the badge to load
-that person's Keybase avatar across chats. Click again to use initials.
+Once Keycap identifies your account, your name and initials use Keycap green.
+Other senders get distinct colors within each chat until all eight colors
+are in use. Keycap remembers those colors until you quit.
+
+Click a badge to load that person's Keybase avatar across chats.
+Click again to use initials.
 Keycap saves the usernames you choose in preferences. If a picture is
 unavailable, the badge keeps the initials. Hover for details.
 

@@ -1,4 +1,7 @@
+use crate::chat::Message;
+
 // Foreground and badge background for the light and dark message surfaces.
+const OWN: [(u32, u32); 2] = [(0x436310, 0xe9f8cb), (0xbaf370, 0x30451c)];
 const PALETTE: [[(u32, u32); 2]; 8] = [
     [(0x235697, 0xe1eeff), (0x9fcbff, 0x203753)],
     [(0x8c451e, 0xffeadb), (0xffbd8e, 0x4d3020)],
@@ -10,12 +13,74 @@ const PALETTE: [[(u32, u32); 2]; 8] = [
     [(0x785113, 0xffefce), (0xf2cd80, 0x45351b)],
 ];
 
-pub(super) fn colors(name: &str, dark: bool) -> (u32, u32) {
-    // FNV-1a keeps a sender's color independent of chat order and app restarts.
+pub(super) fn username(author: &str) -> &str {
+    // A revoked-device warning belongs in the label, not the identity.
+    author.split_whitespace().next().unwrap_or_default()
+}
+
+fn preferred(name: &str) -> usize {
     let hash = name.bytes().fold(2166136261_u32, |hash, byte| {
         (hash ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(16777619)
     });
-    PALETTE[hash as usize % PALETTE.len()][usize::from(dark)]
+    hash as usize % PALETTE.len()
+}
+
+#[derive(Default)]
+pub(super) struct SenderColors {
+    owners: [Option<String>; PALETTE.len()],
+    overflow: Option<String>,
+}
+
+impl SenderColors {
+    fn assigned(&self, name: &str) -> Option<usize> {
+        self.owners
+            .iter()
+            .position(|owner| owner.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(name)))
+    }
+
+    // Assign on page arrival, independent of which rows the list paints first.
+    // Keep the most recent speakers distinct when opening a busy channel.
+    pub(super) fn observe(&mut self, messages: &[Message]) {
+        if self.overflow.is_some() {
+            return;
+        }
+        for message in messages.iter().rev() {
+            let name = username(&message.author);
+            if name.is_empty() || name == "Keybase" || self.assigned(name).is_some() {
+                continue;
+            }
+            let start = preferred(name);
+            let Some(slot) = (0..PALETTE.len())
+                .map(|offset| (start + offset) % PALETTE.len())
+                .find(|&i| self.owners[i].is_none())
+            else {
+                self.overflow = Some(name.to_owned());
+                break;
+            };
+            self.owners[slot] = Some(name.to_owned());
+        }
+    }
+
+    pub(super) fn colors(&self, name: &str, account: Option<&str>, dark: bool) -> (u32, u32) {
+        let theme = usize::from(dark);
+        if let Some(me) = account {
+            if me.eq_ignore_ascii_case(name) {
+                return OWN[theme];
+            }
+            // The account lookup can finish after history loads. Give the
+            // ninth speaker our unused slot without reassigning the others.
+            if self
+                .overflow
+                .as_ref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(name))
+                && let Some(slot) = self.assigned(me)
+            {
+                return PALETTE[slot][theme];
+            }
+        }
+        let slot = self.assigned(name).unwrap_or_else(|| preferred(name));
+        PALETTE[slot][theme]
+    }
 }
 
 pub(super) fn initials(name: &str) -> String {
@@ -29,7 +94,7 @@ pub(super) fn initials(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{PALETTE, colors, initials};
+    use super::{Message, OWN, PALETTE, SenderColors, initials, preferred};
 
     #[gpui_kit::test]
     fn continuations_align_with_the_group_and_unread_starts_a_new_header(
@@ -72,9 +137,67 @@ mod tests {
     }
 
     #[test]
-    fn sender_style_is_stable_and_initials_are_short() {
-        assert_eq!(colors("Maya", false), colors("maya", false));
-        assert_ne!(colors("maya", false), colors("eli", false));
+    fn collisions_stay_resolved_through_older_pages_and_refreshes() {
+        let message = |name: &str| Message {
+            author: name.into(),
+            ..Default::default()
+        };
+        let mut senders = SenderColors::default();
+        assert_eq!(preferred("maya"), preferred("alex"));
+        assert_eq!(preferred("maya"), preferred("lee"));
+        let recent = [message("Maya (revoked device)"), message("alex")];
+        senders.observe(&recent);
+        let maya = senders.colors("maya", None, false);
+        let alex = senders.colors("alex", None, false);
+        assert_ne!(maya, alex);
+        assert_eq!(maya, senders.colors("Maya", None, false));
+        senders.observe(&[message("lee")]);
+        senders.observe(&[message("alex"), message("maya")]);
+        assert_eq!(maya, senders.colors("maya", None, false));
+        assert_eq!(alex, senders.colors("alex", None, false));
+        assert_ne!(maya, senders.colors("lee", None, false));
+        assert_ne!(alex, senders.colors("lee", None, false));
+        for dark in [true, false] {
+            let me = senders.colors("maya", Some("MAYA"), dark);
+            assert_eq!(me, OWN[usize::from(dark)]);
+            assert_ne!(me, senders.colors("alex", Some("maya"), dark));
+        }
+    }
+
+    #[test]
+    fn only_other_senders_share_colors_in_a_full_chat() {
+        let names = ["ted", "kim", "bob", "rob", "maya", "alex", "lee", "eli"];
+        let mut senders = SenderColors::default();
+        let messages = names
+            .into_iter()
+            .chain(["you"])
+            .map(|name| Message {
+                author: name.into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        senders.observe(&messages);
+        senders.observe(&[Message {
+            author: "new".into(),
+            ..Default::default()
+        }]);
+        for dark in [true, false] {
+            let color = |name| senders.colors(name, Some("you"), dark);
+            let others = names.map(color);
+            assert_eq!(
+                others
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                PALETTE.len()
+            );
+            assert!(!others.contains(&color("you")));
+            assert!(others.contains(&color("new")));
+        }
+    }
+
+    #[test]
+    fn initials_are_short() {
         assert_eq!(initials("maya"), "M");
         assert_eq!(initials("_ada__dev_ops"), "AD");
         assert_eq!(initials("雪_山"), "雪山");
@@ -94,7 +217,7 @@ mod tests {
             };
             0.2126 * linear(rgb >> 16) + 0.7152 * linear(rgb >> 8) + 0.0722 * linear(rgb)
         }
-        for pair in PALETTE {
+        for pair in PALETTE.into_iter().chain([OWN]) {
             for ((ink, badge), background) in pair.into_iter().zip([0xffffff, 0x181818]) {
                 let fg = luminance(ink);
                 for bg in [luminance(badge), luminance(background)] {
