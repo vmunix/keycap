@@ -8,7 +8,7 @@ Keybase service.
 
 ## Build
 
-Install rustup and Go 1.25 or newer. The repo pins Rust 1.100.1.
+Install rustup and Go 1.26 or newer. The repo pins Rust 1.100.1.
 On macOS, install Xcode with the Metal toolchain. On Linux, you need a
 working Vulkan driver and the development packages below (Debian 12).
 
