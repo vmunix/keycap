@@ -126,7 +126,9 @@ impl Inbox {
                         .outline()
                         .small()
                         .checked(checked)
-                        .label(if checked { "On" } else { "Off" })
+                        // Kit uses the tooltip as the accessible name when no label is set.
+                        .child(if checked { "On" } else { "Off" })
+                        .tooltip(label)
                         .on_click(cx.listener(move |s, value, _, cx| {
                             update(&mut s.settings, *value);
                             s.save_settings(cx);
@@ -149,16 +151,19 @@ impl Inbox {
         let stepper =
             |label: &'static str, value: String, smaller, larger, change: fn(&mut Settings, i8)| {
                 let step = |id, symbol: &'static str, delta| {
-                    Button::new(id).small().label(symbol).on_click(cx.listener(
-                        move |s, _, _, cx| {
+                    let action = if delta < 0 { "Decrease" } else { "Increase" };
+                    Button::new(id)
+                        .small()
+                        .label(symbol)
+                        .accessibility_label(format!("{action} {label}"))
+                        .on_click(cx.listener(move |s, _, _, cx| {
                             let scale = s.settings.ui_scale;
                             change(&mut s.settings, delta);
                             if scale != s.settings.ui_scale {
                                 s.apply_scale(cx);
                             }
                             s.save_settings(cx);
-                        },
-                    ))
+                        }))
                 };
                 div()
                     .py_1()
@@ -296,10 +301,11 @@ impl Inbox {
                     .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.tool_input).id("repository")),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.tool_input)
+                                .id("repository")
+                                .aria_label("GitHub repository"),
+                        ),
                     )
                     .child(
                         Button::new("save-repo")

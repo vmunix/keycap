@@ -389,6 +389,7 @@ impl Inbox {
                                     .small()
                                     .ghost()
                                     .label("↓")
+                                    .accessibility_label("Jump to latest")
                                     .tooltip("Jump to latest")
                                     .on_click(cx.listener(|s, _, _, cx| s.jump_latest(cx))),
                             )
@@ -398,7 +399,7 @@ impl Inbox {
             )
             .when(
                 self.panel == Some(Panel::Find) && self.showing_thread(cx),
-                |v| v.child(self.find_bar(cx)),
+                |v| v.child(self.find_bar(chat, cx)),
             )
             .when_some(self.notice(Some(chat)), |view, text| {
                 view.child(
