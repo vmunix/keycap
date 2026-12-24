@@ -267,11 +267,14 @@ impl Inbox {
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.focus.focus(window, cx);
-        if let Some(i) = self.settings.personal(&id)
-            && self.settings.sections[i].collapsed
-            && !self.settings.pins.contains(&id)
+        if let Some(chat) = self.chats.iter().find(|c| c.id == id)
+            && self.settings.collapsed(chat)
         {
-            self.settings.sections[i].collapsed = false;
+            if let Some(i) = self.settings.personal(&id) {
+                self.settings.sections[i].collapsed = false;
+            } else {
+                self.settings.feeds_collapsed = false;
+            }
             self.save_settings(cx);
         }
         self.open(id.clone(), cx);
@@ -495,7 +498,7 @@ impl Render for Inbox {
             }))
             .on_action(cx.listener(|inbox, _: &crate::Latest, _, cx| inbox.jump_latest(cx)))
             .on_action(cx.listener(|inbox, _: &FindChat, window, cx| {
-                if inbox.panel != Some(Panel::Sections) {
+                if !matches!(inbox.panel, Some(Panel::Sections | Panel::Feeds)) {
                     inbox.close_panel(window, cx);
                 }
                 inbox.search.read(cx).focus_handle(cx).focus(window, cx);
@@ -508,6 +511,7 @@ impl Render for Inbox {
         self.reveal_active = false;
         let view = match self.panel {
             Some(Panel::Commands) => view.child(self.command_palette(cx)),
+            Some(Panel::Feeds) => view.child(self.feed_editor(cx)),
             Some(Panel::Sections) => view.child(self.section_editor(cx)),
             Some(Panel::Settings) => view.child(self.preferences(cx)),
             _ => match active {

@@ -1,4 +1,5 @@
 //! Personal sections belong to this installation. Keybase membership never changes.
+use super::sidebar::Group;
 use super::*;
 use crate::settings::Section;
 use gpui_kit::component::{Disableable, Selectable};
@@ -8,13 +9,6 @@ impl Settings {
         self.sections
             .iter()
             .position(|section| section.chats.contains(id))
-    }
-
-    pub(super) fn collapsed(&self, chat: &Conversation) -> bool {
-        !self.pins.contains(&chat.id)
-            && self
-                .personal(&chat.id)
-                .is_some_and(|i| self.sections[i].collapsed)
     }
 
     fn toggle_member(&mut self, index: usize, id: String) {
@@ -31,18 +25,30 @@ impl Settings {
 impl Inbox {
     pub(super) fn section_heading(
         &self,
-        index: usize,
+        group: Group,
         unread: usize,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let section = &self.settings.sections[index];
+        let (id, name, hidden) = match group {
+            Group::Personal(i) => (
+                ElementId::from(("section", i)),
+                self.settings.sections[i].name.clone(),
+                self.settings.sections[i].collapsed,
+            ),
+            Group::Feeds => (
+                ElementId::from("feeds-heading"),
+                "Quiet feeds".into(),
+                self.settings.feeds_collapsed,
+            ),
+            _ => unreachable!(),
+        };
         let searching = !self.search.read(cx).value().trim().is_empty();
-        let collapsed = section.collapsed && !searching;
+        let collapsed = hidden && !searching;
         div()
-            .id(("section", index))
+            .id(id)
             .test_support()
             .role(Role::Button)
-            .aria_label(section.name.clone())
+            .aria_label(name.clone())
             .flex()
             .items_center()
             .gap_2()
@@ -56,13 +62,16 @@ impl Inbox {
                 row.cursor_pointer()
                     .hover(|s| s.bg(cx.theme().sidebar_accent))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        let section = &mut s.settings.sections[index];
-                        section.collapsed = !section.collapsed;
+                        match group {
+                            Group::Personal(i) => s.settings.sections[i].collapsed = !hidden,
+                            Group::Feeds => s.settings.feeds_collapsed = !hidden,
+                            _ => unreachable!(),
+                        }
                         s.save_settings(cx);
                     }))
             })
             .child(if collapsed { "▸" } else { "▾" })
-            .child(div().flex_1().truncate().child(section.name.clone()))
+            .child(div().flex_1().truncate().child(name))
             .when(unread > 0, |row| {
                 row.child(
                     div()
@@ -217,18 +226,30 @@ impl Inbox {
             return panel.child(div().text_sm().text_color(cx.theme().muted_foreground)
                 .child("Choose a unique name up to 40 characters. Sections can include both channels and DMs. Only you see them."));
         };
-        let (mut chats, _) = self.visible(cx);
-        chats.sort_by_cached_key(|&j| {
-            self.chats[j]
-                .display_name(self.username.as_deref())
-                .to_lowercase()
-        });
         panel = panel.child(
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child("Filter chats in the sidebar. Pinned chats stay at the top until unpinned."),
         );
+        self.members(panel, Some(i), cx)
+    }
+
+    pub(super) fn feed_editor(&self, cx: &Context<Self>) -> impl IntoElement {
+        let panel = div().flex_1().min_w_0().flex().flex_col().p_4().gap_2()
+            .child(div().flex().items_center().justify_between().child("Quiet feeds").child(self.close_button(cx)))
+            .child(div().text_sm().text_color(cx.theme().muted_foreground)
+                .child("Quiet chats stay out of recent activity, unread counts and desktop alerts in Keycap. Pins and personal sections still apply. Filter chats in the sidebar."));
+        self.members(panel, None, cx)
+    }
+
+    fn members(&self, panel: Div, section: Option<usize>, cx: &Context<Self>) -> Div {
+        let (mut chats, _) = self.visible(cx);
+        chats.sort_by_cached_key(|&j| {
+            self.chats[j]
+                .display_name(self.username.as_deref())
+                .to_lowercase()
+        });
         if chats.is_empty() {
             return panel.child("No matching chats");
         }
@@ -244,10 +265,13 @@ impl Inbox {
                             let name = chat.display_name(s.username.as_deref());
                             let id = chat.id.clone();
                             let current = s.settings.personal(&id);
-                            let label = match current {
-                                Some(old) if old == i => "Remove",
-                                Some(_) => "Move here",
-                                None => "Add",
+                            let quiet = s.settings.quiet.contains(&id);
+                            let label = match section {
+                                None if quiet => "Restore activity",
+                                None => "Make quiet",
+                                Some(i) if current == Some(i) => "Remove",
+                                Some(_) if current.is_some() => "Move here",
+                                Some(_) => "Add",
                             };
                             div()
                                 .flex()
@@ -270,7 +294,14 @@ impl Inbox {
                                         .small()
                                         .label(label)
                                         .on_click(cx.listener(move |s, _, _, cx| {
-                                            s.settings.toggle_member(i, id.clone());
+                                            match section {
+                                                Some(i) => s.settings.toggle_member(i, id.clone()),
+                                                None => {
+                                                    if !s.settings.quiet.remove(&id) {
+                                                        s.settings.quiet.insert(id.clone());
+                                                    }
+                                                }
+                                            }
                                             s.arrange(cx);
                                         })),
                                 )
@@ -373,6 +404,69 @@ mod tests {
             assert!(w.find("Channels").visible() && w.find("Direct messages").visible());
             assert!(view.read(cx).settings.sections.is_empty());
             assert_eq!(view.read(cx).chats.len(), 4);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn quiet_activity_keeps_read_state_and_sort_position() {
+        let mut settings = Settings::default();
+        settings.quiet.insert("builds".into());
+        settings.sections.push(Section {
+            name: "Project".into(),
+            chats: ["api".into(), "builds".into()].into(),
+            ..Default::default()
+        });
+        let mut chats = preview::conversations();
+        chats[2].read = 0;
+        chats[2].activity = i64::MAX;
+        for order in [
+            crate::settings::ChatOrder::Recent,
+            crate::settings::ChatOrder::Unread,
+        ] {
+            settings.order = order;
+            settings.arrange(&mut chats, None);
+            assert_eq!(chats[0].id, "api");
+            assert_eq!(chats[1].id, "builds");
+            assert!(!settings.signals_unread(&chats[1]));
+            assert_eq!(chats[1].read, 0);
+        }
+        settings.quiet.clear();
+        assert!(settings.signals_unread(&chats[1]));
+    }
+
+    #[gpui_kit::test]
+    fn quiet_feed_can_be_found_and_restored(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut view = None;
+        let window = cx.open_window(size(px(940.), px(700.)), |w, cx| {
+            let inbox = cx.new(|cx| Inbox::new(preview::conversations(), w, cx));
+            view = Some(inbox.clone());
+            Root::new(inbox, w, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("quiet-feeds", cx);
+            w.click("member-builds", cx);
+            assert!(w.find("feeds-heading").visible());
+            assert!(w.find("member-builds").visible());
+            assert!(w.try_find("builds").is_none());
+            w.click("close-panel", cx);
+            w.click("search", cx);
+            w.input("builds", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("builds", cx);
+            assert!(w.find("builds").visible());
+            assert_eq!(w.find("thread").label(), Some("forge #builds"));
+            w.click("quiet-feeds", cx);
+            w.click("member-builds", cx);
+            assert!(view.read(cx).settings.quiet.is_empty());
+            assert!(w.try_find("feeds-heading").is_none());
+            assert!(w.find("builds").visible());
         })
         .unwrap();
     }

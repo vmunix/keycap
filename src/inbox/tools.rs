@@ -10,6 +10,7 @@ pub(super) enum Panel {
     Commands,
     Settings,
     Sections,
+    Feeds,
     Find,
 }
 
@@ -19,6 +20,7 @@ enum Command {
     Search,
     Preferences,
     Sections,
+    Feeds,
     Latest,
     Unread,
     Older,
@@ -39,6 +41,7 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Next, "Next conversation"),
     (Command::Previous, "Previous conversation"),
     (Command::Preferences, "Preferences and capabilities"),
+    (Command::Feeds, "Manage quiet feeds"),
     (Command::Sections, "Organize personal sections"),
     (Command::Refresh, "Refresh inbox and thread"),
     (Command::Pin, "Pin or unpin conversation"),
@@ -86,6 +89,7 @@ impl Inbox {
                         inbox.execute(cmd, window, cx)
                     }
                 }
+                Some(Panel::Feeds) => {}
                 Some(Panel::Sections) => inbox.save_section(window, cx),
                 Some(Panel::Settings) => inbox.apply_repository(cx),
                 None => {}
@@ -126,6 +130,7 @@ impl Inbox {
             Panel::Commands => "Filter commands",
             Panel::Settings => "owner/repo",
             Panel::Sections => "Section name",
+            Panel::Feeds => "",
         };
         self.tool_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
@@ -134,6 +139,8 @@ impl Inbox {
         if panel == Panel::Settings {
             self.open_font_picker(window, cx);
             self.focus.focus(window, cx)
+        } else if panel == Panel::Feeds {
+            self.search.read(cx).focus_handle(cx).focus(window, cx)
         } else {
             self.tool_input.read(cx).focus_handle(cx).focus(window, cx)
         }
@@ -194,6 +201,7 @@ impl Inbox {
                 self.settings.order = order;
                 self.arrange(cx);
             }
+            Command::Feeds => self.show_panel(Panel::Feeds, window, cx),
             Command::Sections => self.show_panel(Panel::Sections, window, cx),
             Command::Preferences => self.show_panel(Panel::Settings, window, cx),
             Command::Search => self.show_panel(Panel::Find, window, cx),
