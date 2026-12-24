@@ -47,7 +47,8 @@ pub struct Inbox {
     drafts: HashMap<String, Draft>,
     confirm_quit: bool,
     samples: Vec<Sample>,
-    list_scroll: [ScrollHandle; 3],
+    list_scroll: [UniformListScrollHandle; 3],
+    reveal_active: bool,
     history: ListState,
     timeline: history::Timeline,
     username: Option<String>,
@@ -112,12 +113,11 @@ impl Inbox {
                     inbox.panel = None;
                     inbox.find_hit = None;
                 }
-                inbox.reveal_chat(cx);
+                inbox.reveal_active = true;
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
-                let (matches, index) = inbox.visible(cx);
-                if let Some(chat) = matches.get(index) {
+                if let Some(chat) = inbox.active_chat(cx) {
                     inbox.select(chat.id.clone(), window, cx);
                 }
             }
@@ -137,6 +137,7 @@ impl Inbox {
             confirm_quit: false,
             samples: Vec::new(),
             list_scroll: Default::default(),
+            reveal_active: false,
             history: ListState::new(0, ListAlignment::Bottom, px(220.)),
             timeline: history::Timeline::preview(&chats),
             username: None,
@@ -181,7 +182,7 @@ impl Inbox {
         if self.selected.as_ref() == Some(&id)
             && matches!(self.status, Status::Loading | Status::Ready { .. })
         {
-            self.reveal_chat(cx);
+            self.reveal_active = true;
             cx.notify();
             return;
         }
@@ -207,7 +208,7 @@ impl Inbox {
         } else if self.panel == Some(Panel::Find) {
             self.update_hits(cx);
         }
-        self.reveal_chat(cx);
+        self.reveal_active = true;
         cx.notify();
     }
 
@@ -218,25 +219,32 @@ impl Inbox {
         }
     }
 
-    fn visible(&self, cx: &App) -> (Vec<&Conversation>, usize) {
+    fn visible(&self, cx: &App) -> (Vec<usize>, usize) {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
         let matches: Vec<_> = self
             .chats
             .iter()
-            .filter(|chat| {
+            .enumerate()
+            .filter(|(_, chat)| {
                 if words.is_empty() {
                     return true;
                 }
                 let name = chat.name.to_lowercase();
                 words.iter().all(|word| name.contains(word))
             })
+            .map(|(i, _)| i)
             .collect();
         let active = matches
             .iter()
-            .position(|chat| Some(&chat.id) == self.selected.as_ref())
+            .position(|&i| Some(&self.chats[i].id) == self.selected.as_ref())
             .unwrap_or(0);
         (matches, active)
+    }
+
+    fn active_chat(&self, cx: &App) -> Option<&Conversation> {
+        let (matches, active) = self.visible(cx);
+        matches.get(active).map(|&i| &self.chats[i])
     }
 
     fn has_composer(&self) -> bool {
@@ -266,7 +274,7 @@ impl Inbox {
             return;
         }
         let delta = if backwards { matches.len() - 1 } else { 1 };
-        let next = if self.selected.as_ref() != Some(&matches[index].id)
+        let next = if self.selected.as_ref() != Some(&self.chats[matches[index]].id)
             && !matches!(self.status, Status::Preview)
             && !backwards
         {
@@ -274,7 +282,7 @@ impl Inbox {
         } else {
             (index + delta) % matches.len()
         };
-        let id = matches[next].id.clone();
+        let id = self.chats[matches[next]].id.clone();
         if self.search.read(cx).focus_handle(cx).is_focused(window) {
             self.open(id, cx);
         } else {
@@ -441,6 +449,7 @@ impl Render for Inbox {
             self.draft(&id, window, cx);
         }
         let (chats, active) = self.visible(cx);
+        let active = chats.get(active).copied();
         let theme = cx.theme();
         let view = div()
             .size_full()
@@ -480,12 +489,13 @@ impl Render for Inbox {
             .on_action(
                 cx.listener(|inbox, _: &PreviousChat, window, cx| inbox.step(true, window, cx)),
             )
-            .child(self.sidebar(&chats, active, cx));
+            .child(self.sidebar(chats, active, cx));
+        self.reveal_active = false;
         let view = match self.panel {
             Some(Panel::Commands) => view.child(self.command_palette(cx)),
             Some(Panel::Settings) => view.child(self.preferences(cx)),
-            _ => match chats.get(active) {
-                Some(chat) => view.child(self.thread(chat, cx)),
+            _ => match active {
+                Some(i) => view.child(self.thread(&self.chats[i], cx)),
                 None => view.child(
                     div()
                         .flex_1()

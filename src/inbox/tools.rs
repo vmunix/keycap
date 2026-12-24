@@ -96,8 +96,7 @@ impl Inbox {
             return;
         }
         if panel == Panel::Find {
-            let (chats, active) = self.visible(cx);
-            let Some(chat) = chats.get(active) else {
+            let Some(chat) = self.active_chat(cx) else {
                 return;
             };
             if self.selected.as_ref() != Some(&chat.id) {
@@ -168,8 +167,7 @@ impl Inbox {
         self.close_panel(window, cx);
         match cmd {
             Command::Pin => {
-                let (chats, i) = self.visible(cx);
-                if let Some(chat) = chats.get(i) {
+                if let Some(chat) = self.active_chat(cx) {
                     self.toggle_pin(&chat.id.clone(), cx);
                 }
             }
@@ -218,8 +216,7 @@ impl Inbox {
     }
 
     pub(super) fn showing_thread(&self, cx: &App) -> bool {
-        let (chats, index) = self.visible(cx);
-        chats.get(index).is_some_and(|chat| {
+        self.active_chat(cx).is_some_and(|chat| {
             self.selected.as_ref() == Some(&chat.id) || matches!(self.status, Status::Preview)
         })
     }
@@ -295,8 +292,7 @@ impl Inbox {
         if text.is_empty() {
             return;
         }
-        let (chats, active) = self.visible(cx);
-        if let Some(chat) = chats.get(active) {
+        if let Some(chat) = self.active_chat(cx) {
             let goal = Goal::Find(text);
             let hits: Vec<_> = chat
                 .messages
@@ -310,8 +306,7 @@ impl Inbox {
     }
 
     fn find_next(&mut self, backwards: bool, cx: &mut Context<Self>) {
-        let (chats, active) = self.visible(cx);
-        let Some(chat) = chats.get(active) else {
+        let Some(chat) = self.active_chat(cx) else {
             return;
         };
         let hits = &self.find_hits;

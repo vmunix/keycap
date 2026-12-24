@@ -366,7 +366,7 @@ mod tests {
                 inbox.apply(Ok(Page::Inbox(preview::conversations(), false)), false, cx);
                 assert!(inbox.selected.is_none());
                 assert!(inbox.updates.thread.active.is_none());
-                assert_eq!(inbox.visible(cx).0[0].id, "builds");
+                assert_eq!(inbox.active_chat(cx).unwrap().id, "builds");
                 inbox
             });
             Root::new(view, window, cx)
