@@ -9,6 +9,11 @@ use gpui_kit::component::{
 };
 use std::cmp::Reverse;
 
+enum Row {
+    Heading(&'static str),
+    Chat(usize),
+}
+
 impl Settings {
     fn section(&self, chat: &Conversation) -> (usize, &'static str) {
         if self.pins.contains(&chat.id) {
@@ -46,15 +51,14 @@ impl Settings {
 impl Inbox {
     pub(super) fn arrange(&mut self, cx: &mut Context<Self>) {
         for scroll in &self.list_scroll {
-            scroll.scroll_to_item(0);
+            scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         self.apply_sidebar(cx);
     }
 
     fn apply_sidebar(&mut self, cx: &mut Context<Self>) {
         if matches!(self.status, Status::Preview) && self.selected.is_none() {
-            let (chats, i) = self.visible(cx);
-            self.selected = chats.get(i).map(|c| c.id.clone());
+            self.selected = self.active_chat(cx).map(|c| c.id.clone());
         }
         self.settings.arrange(&mut self.chats);
         self.save_settings(cx);
@@ -192,6 +196,7 @@ impl Inbox {
             .role(Role::Button)
             .aria_label(chat.name.clone())
             .test_support()
+            .w_full()
             .cursor_pointer()
             .flex()
             .flex_col()
@@ -254,99 +259,106 @@ impl Inbox {
             )
     }
 
-    // In combined mode pins share the same scroll area as the other chats.
-    fn pane_index(&self, chat: &Conversation) -> usize {
-        if self.settings.grouping == Grouping::Combined {
-            0
-        } else {
-            self.settings.section(chat).0
-        }
+    fn heading(name: &'static str, cx: &App) -> impl IntoElement + use<> {
+        div()
+            .id(name)
+            .test_support()
+            .flex_shrink_0()
+            .px_3()
+            .pt_2()
+            .pb_1()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(cx.theme().muted_foreground)
+            .child(name)
     }
 
-    pub(super) fn reveal_chat(&self, cx: &App) {
-        let (chats, i) = self.visible(cx);
-        if let Some(chat) = chats.get(i) {
-            let pane = self.pane_index(chat);
-            let first = chats.partition_point(|c| self.pane_index(c) < pane);
-            self.list_scroll[pane].scroll_to_item(i - first);
-        }
-    }
-
-    fn chat_lists(&self, chats: &[&Conversation], active: usize, cx: &Context<Self>) -> Div {
+    fn chat_lists(&self, chats: Vec<usize>, active: Option<usize>, cx: &Context<Self>) -> Div {
         let lists = div().flex_1().min_h_0().flex().flex_col().px_2();
-        let heading = |name: &'static str| {
-            div()
-                .id(name)
-                .test_support()
-                .flex_shrink_0()
-                .px_3()
-                .pt_2()
-                .pb_1()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(cx.theme().muted_foreground)
-                .child(name)
-        };
-        let scroll = |index: usize| {
-            div()
-                .id(("chat-list", index))
-                .test_support()
-                .track_scroll(&self.list_scroll[index])
-                .min_h_0()
-                .overflow_y_scroll()
-        };
-
-        if self.settings.grouping == Grouping::Combined {
-            // Keep one scroll child per conversation for scroll_to_item.
-            return lists.child(scroll(0).flex_1().children(chats.iter().enumerate().map(
-                |(i, chat)| {
-                    let section = self.settings.section(chat);
-                    div()
-                        .when(
-                            i == 0 || self.settings.section(chats[i - 1]) != section,
-                            |row| row.child(heading(section.1)),
-                        )
-                        .child(self.row(chat, i == active, cx))
-                },
-            )));
+        let combined = self.settings.grouping == Grouping::Combined;
+        let mut panes: [Vec<Row>; 3] = Default::default();
+        // Filtering preserves the section order established by Settings::arrange.
+        let mut remaining = chats.as_slice();
+        while let Some(&first) = remaining.first() {
+            let (section, name) = self.settings.section(&self.chats[first]);
+            let count =
+                remaining.partition_point(|&i| self.settings.section(&self.chats[i]).0 == section);
+            let (group, rest) = remaining.split_at(count);
+            remaining = rest;
+            let pane = if combined { 0 } else { section };
+            let rows = &mut panes[pane];
+            if combined {
+                rows.push(Row::Heading(name));
+            }
+            for &i in group {
+                if self.reveal_active && Some(i) == active {
+                    self.list_scroll[pane].scroll_to_item_with_offset(
+                        rows.len(),
+                        ScrollStrategy::Nearest,
+                        usize::from(combined && i == first),
+                    );
+                }
+                rows.push(Row::Chat(i));
+            }
         }
 
-        let (pins, rest) = chats.split_at(chats.partition_point(|c| self.pane_index(c) == 0));
-        let (top, bottom) = rest.split_at(rest.partition_point(|c| self.pane_index(c) == 1));
-        let selected = chats.get(active).map(|c| &c.id);
-        let pane = |rows: &[&Conversation]| {
-            let (index, name) = self.settings.section(rows[0]);
-            div()
-                .flex()
-                .flex_col()
-                .min_h_0()
-                .child(heading(name))
-                .child(
-                    scroll(index).children(
-                        rows.iter()
-                            .map(|chat| self.row(chat, Some(&chat.id) == selected, cx)),
-                    ),
-                )
+        let pane = |index: usize, rows: Vec<Row>| {
+            let mut container = div().flex().flex_col().min_h_0();
+            if !combined && let Some(Row::Chat(i)) = rows.first() {
+                container =
+                    container.child(Self::heading(self.settings.section(&self.chats[*i]).1, cx));
+            }
+            let list = uniform_list(
+                ("chat-list", index),
+                rows.len(),
+                cx.processor(move |inbox, range: std::ops::Range<usize>, _, cx| {
+                    rows[range]
+                        .iter()
+                        .map(|row| match *row {
+                            Row::Heading(name) => div()
+                                .size_full()
+                                .flex()
+                                .items_end()
+                                .child(Self::heading(name, cx))
+                                .into_any_element(),
+                            Row::Chat(i) => inbox
+                                .row(&inbox.chats[i], Some(i) == active, cx)
+                                .into_any_element(),
+                        })
+                        .collect()
+                }),
+            )
+            // In combined mode the first item is a heading. Measure a chat instead.
+            .with_width_from_item(combined.then_some(1))
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .track_scroll(&self.list_scroll[index])
+            .min_h_0()
+            .test_support();
+            container.child(list)
         };
-        if rest.is_empty() {
-            return lists.when(!pins.is_empty(), |v| v.child(pane(pins).flex_1()));
+        let [pins, top, bottom] = panes;
+        if top.is_empty() && bottom.is_empty() {
+            return lists.when(!pins.is_empty(), |v| v.child(pane(0, pins).flex_1()));
         }
         let lists = lists.when(!pins.is_empty(), |v| {
-            v.child(pane(pins).max_h(relative(0.33)).flex_shrink_0())
+            v.child(pane(0, pins).max_h(relative(0.33)).flex_shrink_0())
         });
-        if top.is_empty() || bottom.is_empty() {
-            return lists.child(pane(rest).flex_1());
+        if top.is_empty() {
+            return lists.child(pane(2, bottom).flex_1());
+        }
+        if bottom.is_empty() {
+            return lists.child(pane(1, top).flex_1());
         }
         // Each ordering has its own splitter so a change of order restores
         // the saved channel height instead of keeping the top panel's height.
         let channels_first = self.settings.grouping == Grouping::ChannelsFirst;
         let share = self.settings.channel_share.clamp(0., 1.);
         let top_share = if channels_first { share } else { 1. - share };
-        let panel = |rows: &[&Conversation], fraction| {
+        let panel = |index, rows, fraction| {
             resizable_panel()
                 .size_range(px(60.)..Pixels::MAX)
                 .h(relative(fraction))
-                .child(pane(rows).size_full())
+                .child(pane(index, rows).size_full())
         };
         let view = cx.weak_entity();
         let id = if channels_first {
@@ -355,8 +367,8 @@ impl Inbox {
             "dms-top"
         };
         let split = v_resizable(id)
-            .child(panel(top, top_share))
-            .child(panel(bottom, 1. - top_share))
+            .child(panel(1, top, top_share))
+            .child(panel(2, bottom, 1. - top_share))
             .on_resize(move |state, _, cx| {
                 let sizes = state.read(cx).sizes();
                 let channel_share = sizes[usize::from(!channels_first)] / (sizes[0] + sizes[1]);
@@ -370,8 +382,8 @@ impl Inbox {
 
     pub(super) fn sidebar(
         &self,
-        chats: &[&Conversation],
-        active: usize,
+        chats: Vec<usize>,
+        active: Option<usize>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -584,6 +596,14 @@ mod tests {
             assert!(window.find("Direct messages").visible());
             assert!(window.find("Channels").visible());
             let channels_height = window.find(("chat-list", 1usize)).bounds().size.height;
+            let offset = |i: usize, cx: &gpui_kit::App| {
+                inbox.read(cx).list_scroll[i]
+                    .0
+                    .borrow()
+                    .base_handle
+                    .offset()
+                    .y
+            };
             for i in 0..2usize {
                 window.scroll(
                     ("chat-list", i),
@@ -591,19 +611,69 @@ mod tests {
                     cx,
                 );
                 window.render_frame(cx);
-                assert!(inbox.read(cx).list_scroll[i].offset().y < px(0.));
-                assert_eq!(inbox.read(cx).list_scroll[i + 1].offset().y, px(0.));
+                assert!(offset(i, cx) < px(0.));
+                assert_eq!(offset(i + 1, cx), px(0.));
             }
             window.press("ctrl-shift-tab", cx);
-            assert!(inbox.read(cx).list_scroll[2].offset().y < px(0.));
+            assert!(offset(2, cx) < px(0.));
             window.press("ctrl-tab", cx);
-            assert_eq!(inbox.read(cx).list_scroll[0].offset().y, px(0.));
+            assert_eq!(offset(0, cx), px(0.));
             window.click("search", cx);
             window.input("forge", cx);
             assert!(window.try_find("Direct messages").is_none());
             assert!(
                 window.find(("chat-list", 1usize)).bounds().size.height > channels_height * 1.9
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn combined_list_reveals_distant_chats_across_headers_and_filters(cx: &mut TestAppContext) {
+        cx.update(init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let inbox = cx.new(|cx| {
+                let chats = (0..500)
+                    .map(|i| {
+                        let mut chat = preview::conversations().remove(0);
+                        chat.id = format!("chat-{i:03}");
+                        chat.name = format!("Room {i:03}");
+                        chat
+                    })
+                    .collect();
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.settings.grouping = Grouping::Combined;
+                inbox.settings.pins.push("chat-100".into());
+                inbox.settings.arrange(&mut inbox.chats);
+                inbox
+            });
+            Root::new(inbox, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("Pinned").visible());
+            assert!(window.find("Conversations").visible());
+            assert_eq!(
+                window.find("Pinned").bounds().bottom(),
+                window.find("chat-100").bounds().top()
+            );
+            assert!(window.try_find("chat-499").is_none());
+            window.press("ctrl-shift-tab", cx);
+            assert_eq!(window.find("thread").label(), Some("Room 499"));
+            assert!(window.find("chat-499").visible());
+            assert!(window.try_find("chat-100").is_none());
+            window.press("ctrl-tab", cx);
+            assert!(window.find("chat-100").visible());
+            assert!(window.find("Pinned").visible());
+
+            window.click("search", cx);
+            window.input("253", cx);
+            assert!(window.try_find("Pinned").is_none());
+            window.click("chat-253", cx);
+            assert_eq!(window.find("thread").label(), Some("Room 253"));
+            assert!(window.find("chat-253").visible());
+            window.press("ctrl-tab", cx);
+            assert!(window.find("chat-254").visible());
         })
         .unwrap();
     }
@@ -676,6 +746,10 @@ mod tests {
             window.render_frame(cx);
             assert!(window.find("Channels").visible());
             assert!(window.find("Direct messages").visible());
+            let pane = window.find(("chat-list", 2usize)).bounds();
+            for id in ["dm-1", "dm-2"] {
+                assert_eq!(window.find(id).bounds().size.width, pane.size.width);
+            }
             window.click("pin-dm-2", cx);
             assert_eq!(window.find("thread").label(), Some("forge #api"));
             assert!(window.find("Pinned").visible());
