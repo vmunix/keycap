@@ -31,7 +31,7 @@ impl Video {
                 }
             })
             .detach();
-            let job = cx.background_executor().spawn(async move {
+            let job = cx.background_spawn(async move {
                 match cached {
                     Some(data) => Ok(data),
                     None => crate::rpc::media::download(&path, &data_id, id, false)
@@ -98,7 +98,7 @@ impl Player {
             self.audio = None;
             self.frames = 0;
             let (tx, frames) = async_channel::bounded(2);
-            let worker = cx.background_executor().spawn(async move {
+            let worker = cx.background_spawn(async move {
                 if let Err(reason) = video::stream(data, &tx).await {
                     let _ = tx.send(Err(reason)).await;
                 }

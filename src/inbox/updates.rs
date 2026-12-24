@@ -5,7 +5,7 @@ use crate::{
     timing::Sample,
     worker::Pending,
 };
-use gpui_kit::Context;
+use gpui_kit::{AppContext, Context};
 
 /// One active load and at most one trailing load, even during a burst.
 #[derive(Default)]
@@ -235,18 +235,17 @@ impl Inbox {
                     .get(&c.id)
                     .is_none_or(|previous| c.latest > *previous)
         }) {
-            cx.background_executor()
-                .spawn(async {
-                    if notify_rust::Notification::new()
-                        .summary("Keycap")
-                        .body("New unread messages")
-                        .show()
-                        .is_err()
-                    {
-                        eprintln!("Could not show desktop notification");
-                    }
-                })
-                .detach();
+            cx.background_spawn(async {
+                if notify_rust::Notification::new()
+                    .summary("Keycap")
+                    .body("New unread messages")
+                    .show()
+                    .is_err()
+                {
+                    eprintln!("Could not show desktop notification");
+                }
+            })
+            .detach();
         }
     }
 

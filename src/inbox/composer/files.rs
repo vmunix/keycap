@@ -194,13 +194,12 @@ impl Inbox {
             draft.files.error = None;
         }
         draft.files.pending += count;
-        let executor = cx.background_executor().clone();
         let id = id.to_owned();
         draft.files.staging = Some(cx.spawn(async move |this, cx| {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let result = executor.spawn(prepare(source)).await;
+            let result = cx.background_spawn(prepare(source)).await;
             let _ = this.update(cx, |s, cx| {
                 let draft = s
                     .drafts
