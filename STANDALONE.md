@@ -78,7 +78,7 @@ timings and sends no messages. Set `KEYCAP_TEST_CHANNEL` to a unique
 channel name without the leading # to include an older page if available.
 
 ```sh
-cargo test --locked signed_in_reads -- --ignored --nocapture
+KEYCAP_TEST_SIGNED_IN=1 cargo test --locked signed_in_reads -- --ignored --nocapture
 ```
 
 Before distribution, test provisioning and restart with a disposable

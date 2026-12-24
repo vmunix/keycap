@@ -557,6 +557,11 @@ mod tests {
     #[test]
     #[ignore = "requires a provisioned Keycap profile with the app closed"]
     fn signed_in_reads() {
+        assert_eq!(
+            std::env::var("KEYCAP_TEST_SIGNED_IN").as_deref(),
+            Ok("1"),
+            "Set KEYCAP_TEST_SIGNED_IN=1 to use your provisioned profile"
+        );
         let service = service::Service::start().unwrap();
         let path = service.path();
         let read = |request| {

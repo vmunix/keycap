@@ -77,7 +77,7 @@ fn main() {
                 .run(move |cx| {
                     init(cx);
                     cx.on_action(|_: &Quit, cx| cx.quit());
-                    let bounds = Bounds::centered(None, size(px(480.), px(180.)), cx);
+                    let bounds = Bounds::centered(None, size(px(520.), px(210.)), cx);
                     let options = WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         ..Default::default()
