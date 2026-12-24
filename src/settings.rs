@@ -1,4 +1,4 @@
-//! Only preferences and a reading position go to disk. Messages and drafts stay in memory.
+//! Preferences, reading position and attention references only. Messages and drafts stay in memory.
 use serde::{Deserialize, Serialize};
 use std::{fs, io, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
@@ -42,6 +42,7 @@ pub struct Settings {
     pub channel_share: f32,
     pub order: ChatOrder,
     pub sections: Vec<Section>,
+    pub bots: std::collections::BTreeSet<String>,
     pub quiet: std::collections::BTreeSet<String>,
     pub feeds_collapsed: bool,
     pub pins: Vec<String>,
@@ -76,6 +77,7 @@ impl Default for Settings {
             channel_share: 0.5,
             order: ChatOrder::default(),
             sections: Vec::new(),
+            bots: Default::default(),
             quiet: Default::default(),
             feeds_collapsed: true,
             pins: Vec::new(),
@@ -131,7 +133,7 @@ fn directory() -> Option<PathBuf> {
     Some(dir)
 }
 
-fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> io::Result<T> {
+pub(crate) fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> io::Result<T> {
     let dir = directory().ok_or_else(|| io::Error::other("Missing configuration directory"))?;
     match fs::read(dir.join(name)) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
@@ -140,7 +142,7 @@ fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> io::Result<T> {
     }
 }
 
-fn save<T: Serialize>(name: &str, data: &T) -> io::Result<()> {
+pub(crate) fn save<T: Serialize>(name: &str, data: &T) -> io::Result<()> {
     use io::Write;
     let dir = directory().ok_or_else(|| io::Error::other("Missing configuration directory"))?;
     fs::create_dir_all(&dir)?;

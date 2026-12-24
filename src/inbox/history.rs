@@ -13,6 +13,7 @@ pub(super) struct Timeline {
     senders: HashMap<String, identity::SenderColors>,
     pub last: Option<String>,
     pub newest: u32,
+    pub highlight: Option<u32>,
     pub galleries: gallery::Galleries,
     opening_read: Option<u32>,
     pub loading_older: bool,
@@ -104,6 +105,7 @@ impl Inbox {
         self.history.set_follow_mode(FollowMode::Tail);
         self.reads.cancel();
         self.timeline.newest = 0;
+        self.timeline.highlight = None;
         self.timeline.galleries = Default::default();
         self.timeline.opening_read = self
             .chats
@@ -279,6 +281,11 @@ impl Inbox {
             };
         }
         self.update_hits(cx);
+        if self.panel.is_none()
+            && let Some(id) = self.timeline.highlight.take()
+        {
+            self.find_hit = Some(id);
+        }
         self.sync_media(cx);
     }
 

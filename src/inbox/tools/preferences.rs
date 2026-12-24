@@ -18,6 +18,9 @@ impl Settings {
 impl Inbox {
     pub(crate) fn load_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = Settings::load();
+        if matches!(self.status, Status::Preview) {
+            self.preview_attention();
+        }
         // Old preference files may contain a font from a different machine.
         if !self.settings.font_family.is_empty()
             && !cx

@@ -9,6 +9,9 @@ pub enum Action {
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Meta {
+    pub mentions: Vec<Vec<u8>>,
+    pub reply_uid: Option<Vec<u8>>,
+    pub bot: bool,
     pub text: bool,
     pub attachment: bool,
     pub edited: bool,

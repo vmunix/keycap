@@ -103,7 +103,7 @@ async fn inbox(stream: &mut Async<UnixStream>, seq: u32) -> Result<Vec<u8>, &'st
     .await
 }
 
-pub async fn username(path: &Path) -> Result<String, &'static str> {
+pub async fn account(path: &Path) -> Result<(String, Vec<u8>), &'static str> {
     #[derive(Deserialize)]
     struct Current {
         user: Option<User>,
@@ -111,6 +111,7 @@ pub async fn username(path: &Path) -> Result<String, &'static str> {
     #[derive(Deserialize)]
     struct User {
         username: String,
+        uid: String,
     }
     let mut socket = Async::<UnixStream>::connect(path)
         .await
@@ -123,7 +124,8 @@ pub async fn username(path: &Path) -> Result<String, &'static str> {
     )
     .await?;
     let current: Current = reply(1, &data)?;
-    Ok(current.user.ok_or(SIGNED_OUT)?.username)
+    let user = current.user.ok_or(SIGNED_OUT)?;
+    Ok((user.username, hex::decode(user.uid).map_err(|_| INVALID)?))
 }
 
 async fn thread(
@@ -242,6 +244,8 @@ struct Entry {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Valid {
+    #[serde(default, deserialize_with = "nullable_list")]
+    at_mentions: Vec<serde_bytes::ByteBuf>,
     reactions: Option<actions::Reactions>,
     reply_to: Option<actions::Reply>,
     sender_username: String,
@@ -253,6 +257,9 @@ struct Valid {
 
 #[derive(Deserialize)]
 struct Header {
+    sender: Option<serde_bytes::ByteBuf>,
+    #[serde(rename = "b")]
+    bot: Option<serde_bytes::ByteBuf>,
     #[serde(rename = "em")]
     ephemeral: Option<IgnoredAny>,
 }
@@ -276,6 +283,8 @@ struct Body {
 
 #[derive(Deserialize)]
 struct Text {
+    #[serde(rename = "replyToUID")]
+    reply_uid: Option<serde_bytes::ByteBuf>,
     #[serde(rename = "replyTo")]
     reply_to: Option<u32>,
     #[serde(with = "serde_bytes")]
@@ -324,9 +333,18 @@ pub fn decode(request: &Request, bytes: &[u8]) -> Result<Page, &'static str> {
             }
             Ok(Page::Inbox(chats, list.offline))
         }
-        Request::Thread(..) => {
+        Request::Thread(_, query) => {
             let history: History = reply(1, bytes)?;
             let events = history.thread.messages.len();
+            // GetThreadLocal can turn a cancelled request into a zero-value
+            // response. Never commit this as the end of a history walk.
+            if query.next.is_some()
+                && !history.offline
+                && events == 0
+                && history.thread.pagination.is_none()
+            {
+                return Err("Keybase returned no history page.");
+            }
             let mut newest = 0;
             let next = history
                 .thread
@@ -412,6 +430,69 @@ pub fn decode(request: &Request, bytes: &[u8]) -> Result<Page, &'static str> {
             send::receipt(bytes)
         }
     }
+}
+
+/// Rebuild local attention previews without reading intervening history.
+pub async fn summaries(
+    path: &Path,
+    id: &str,
+    ids: &[u32],
+) -> Result<Vec<(u32, String)>, &'static str> {
+    #[derive(Serialize)]
+    struct Args<'a> {
+        #[serde(rename = "conversationID", with = "serde_bytes")]
+        conversation: Vec<u8>,
+        #[serde(rename = "messageIDs")]
+        ids: &'a [u32],
+        #[serde(rename = "identifyBehavior")]
+        identify: u8,
+    }
+    #[derive(Deserialize)]
+    struct Batch {
+        #[serde(deserialize_with = "nullable_list")]
+        messages: Vec<Entry>,
+        offline: bool,
+    }
+    let mut socket = Async::<UnixStream>::connect(path)
+        .await
+        .map_err(|_| TRANSPORT)?;
+    let data = call(
+        &mut socket,
+        1,
+        "chat.1.local.GetMessagesLocal",
+        Args {
+            conversation: hex::decode(id).map_err(|_| INVALID)?,
+            ids,
+            identify: 1,
+        },
+    )
+    .await?;
+    let batch: Batch = reply(1, &data)?;
+    if batch.offline {
+        return Err(TRANSPORT);
+    }
+    Ok(batch
+        .messages
+        .into_iter()
+        .filter_map(|entry| {
+            let msg = entry.valid?;
+            if entry.state != 1
+                || msg.client_header.ephemeral.is_some()
+                || msg.sender_device_revoked_at.is_some()
+            {
+                return None;
+            }
+            let body = match msg.message_body.kind {
+                1 => String::from_utf8_lossy(&msg.message_body.text.as_ref()?.body),
+                2 => "[Attachment]".into(),
+                _ => return None,
+            };
+            Some((
+                msg.server_header.id,
+                crate::actions::excerpt(&msg.sender_username, &body),
+            ))
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -590,7 +671,7 @@ mod tests {
             chats.first().expect("need a chat")
         };
         let id = chat.id.clone();
-        assert!(!block_on(username(Path::new(&path))).unwrap().is_empty());
+        assert!(!block_on(account(Path::new(&path))).unwrap().0.is_empty());
         let mut verify = block_on(Async::<UnixStream>::connect(&path)).unwrap();
         block_on(send::resolve(&mut verify, &id)).unwrap();
         let mut listener = block_on(Async::<UnixStream>::connect(&path)).unwrap();

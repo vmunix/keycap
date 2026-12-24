@@ -502,6 +502,7 @@ impl Inbox {
         active: Option<usize>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let count = self.attention.count(&self.chats);
         let theme = cx.theme();
         static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
             std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, crate::ICON.to_vec()))
@@ -568,6 +569,24 @@ impl Inbox {
                     .items_center()
                     .px_3()
                     .pb_1()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("needs-me")
+                            .tab_stop(false)
+                            .small()
+                            .compact()
+                            .ghost()
+                            .label(if count == 0 {
+                                "Needs me".to_owned()
+                            } else {
+                                format!("Needs me · {count}")
+                            })
+                            .tooltip("Mentions, replies and people in quiet feeds")
+                            .on_click(
+                                cx.listener(|s, _, w, cx| s.show_panel(Panel::Attention, w, cx)),
+                            ),
+                    )
                     .child(
                         Button::new("sections")
                             .tab_stop(false)

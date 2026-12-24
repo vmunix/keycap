@@ -239,7 +239,11 @@ impl Inbox {
         let panel = div().flex_1().min_w_0().flex().flex_col().p_4().gap_2()
             .child(div().flex().items_center().justify_between().child("Quiet feeds").child(self.close_button(cx)))
             .child(div().text_sm().text_color(cx.theme().muted_foreground)
-                .child("Quiet chats stay out of recent activity, unread counts and desktop alerts in Keycap. Pins and personal sections still apply. Filter chats in the sidebar."));
+                .child("Quiet chats stay out of recent activity, unread counts and desktop alerts in Keycap. Pins and personal sections still apply. Filter chats in the sidebar."))
+            .child(div().text_xs().child("Extra bot accounts · Needs me ignores their routine posts"))
+            .child(div().flex().items_center().gap_2()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.tool_input).id("bots").aria_label("Automated usernames")))
+                .child(Button::new("save-bots").small().label("Save").on_click(cx.listener(|s,_,_,cx|s.save_bots(cx)))));
         self.members(panel, None, cx)
     }
 
@@ -303,6 +307,9 @@ impl Inbox {
                                                 }
                                             }
                                             s.arrange(cx);
+                                            if section.is_none() {
+                                                s.scan_attention(cx);
+                                            }
                                         })),
                                 )
                         })

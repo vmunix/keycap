@@ -99,6 +99,13 @@ pub fn conversations() -> Vec<Conversation> {
     for chat in &mut chats {
         for (i, msg) in chat.messages.iter_mut().enumerate() {
             msg.id = i as u32 + 1;
+            msg.meta.text = true;
+            if chat.id == "api" && i == 4 {
+                msg.meta.reply_uid = Some(vec![1]);
+            }
+            if chat.id == "dm-1" && i == 0 {
+                msg.meta.mentions.push(vec![1]);
+            }
             let (h, m) = msg.time.split_once(':').unwrap();
             msg.timestamp = (h.parse::<i64>().unwrap() * 60 + m.parse::<i64>().unwrap()) * 60_000;
         }

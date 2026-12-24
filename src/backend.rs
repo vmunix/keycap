@@ -23,7 +23,7 @@ impl Backend {
         request: Request,
         mut sample: Option<Sample>,
     ) -> (Result<Page, &'static str>, Option<Sample>) {
-        let page = self.request_pages(request, &mut sample).await;
+        let page = self.request_pages(request, &mut sample, |_| {}).await;
         if let Some(sample) = &mut sample {
             sample.decoded(&page);
         }
@@ -32,10 +32,11 @@ impl Backend {
 
     // Reconstruct a contiguous window through the saved message. The service
     // paginates before resolving edits and deletes, so row counts are not cursors.
-    async fn request_pages(
+    pub(crate) async fn request_pages(
         &self,
         mut request: Request,
         sample: &mut Option<Sample>,
+        mut visit: impl FnMut(&mut Vec<crate::chat::Message>),
     ) -> Result<Page, &'static str> {
         let mut newer = Vec::new();
         let mut newest = 0;
@@ -76,6 +77,9 @@ impl Backend {
                     Some(goal) => part.messages.iter().any(|m| goal.reached(m)),
                     None => !part.messages.is_empty(),
                 };
+            // A background scan consumes each page after the cursor decision.
+            // It need not accumulate an entire high-volume thread.
+            visit(&mut part.messages);
             if finished {
                 part.newest = newest;
                 for mut page in newer.into_iter().rev() {
@@ -83,7 +87,9 @@ impl Backend {
                 }
                 return Ok(Page::Thread(part));
             }
-            newer.push(part.messages);
+            if !part.messages.is_empty() {
+                newer.push(part.messages);
+            }
             q.next = part.next;
             q.count = 160;
         }

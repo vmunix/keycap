@@ -11,6 +11,7 @@ pub(super) enum Panel {
     Settings,
     Sections,
     Feeds,
+    Attention,
     Find,
 }
 
@@ -21,6 +22,7 @@ enum Command {
     Preferences,
     Sections,
     Feeds,
+    Attention,
     Latest,
     Unread,
     Older,
@@ -41,6 +43,7 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Next, "Next conversation"),
     (Command::Previous, "Previous conversation"),
     (Command::Preferences, "Preferences and capabilities"),
+    (Command::Attention, "Needs me · mentions and replies"),
     (Command::Feeds, "Manage quiet feeds"),
     (Command::Sections, "Organize personal sections"),
     (Command::Refresh, "Refresh inbox and thread"),
@@ -89,7 +92,8 @@ impl Inbox {
                         inbox.execute(cmd, window, cx)
                     }
                 }
-                Some(Panel::Feeds) => {}
+                Some(Panel::Feeds) => inbox.save_bots(cx),
+                Some(Panel::Attention) => {}
                 Some(Panel::Sections) => inbox.save_section(window, cx),
                 Some(Panel::Settings) => inbox.apply_repository(cx),
                 None => {}
@@ -122,6 +126,13 @@ impl Inbox {
         self.find_hit = None;
         let value = if panel == Panel::Settings {
             self.settings.repository.clone()
+        } else if panel == Panel::Feeds {
+            self.settings
+                .bots
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         } else {
             String::new()
         };
@@ -130,7 +141,8 @@ impl Inbox {
             Panel::Commands => "Filter commands",
             Panel::Settings => "owner/repo",
             Panel::Sections => "Section name",
-            Panel::Feeds => "",
+            Panel::Feeds => "Automated usernames, separated by commas",
+            Panel::Attention => "",
         };
         self.tool_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
@@ -139,6 +151,9 @@ impl Inbox {
         if panel == Panel::Settings {
             self.open_font_picker(window, cx);
             self.focus.focus(window, cx)
+        } else if panel == Panel::Attention {
+            self.focus.focus(window, cx);
+            self.load_summaries(cx);
         } else if panel == Panel::Feeds {
             self.search.read(cx).focus_handle(cx).focus(window, cx)
         } else {
@@ -201,6 +216,7 @@ impl Inbox {
                 self.settings.order = order;
                 self.arrange(cx);
             }
+            Command::Attention => self.show_panel(Panel::Attention, window, cx),
             Command::Feeds => self.show_panel(Panel::Feeds, window, cx),
             Command::Sections => self.show_panel(Panel::Sections, window, cx),
             Command::Preferences => self.show_panel(Panel::Settings, window, cx),
