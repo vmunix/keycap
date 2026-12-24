@@ -208,9 +208,13 @@ mod tests {
             assert_eq!(window.find("search").value(), Some(""));
             assert_eq!(window.find("thread").label(), Some("forge #builds"));
 
-            window.click("format", cx);
-            assert!(window.try_find("copy").is_none());
-            window.click("format", cx);
+            assert!(window.try_find("format").is_none());
+            for enabled in [false, true] {
+                window.click("settings", cx);
+                window.click("Code blocks", cx);
+                window.click("close-panel", cx);
+                assert_eq!(window.try_find("copy").is_some(), enabled);
+            }
             window.click("copy", cx);
             assert_eq!(
                 cx.read_from_clipboard().unwrap().text().as_deref(),

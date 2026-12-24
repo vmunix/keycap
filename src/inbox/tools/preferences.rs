@@ -2,6 +2,7 @@ use super::*;
 use crate::settings::Appearance;
 use gpui_kit::component::{
     Theme, ThemeMode,
+    button::{Toggle, ToggleVariants},
     select::{SearchableVec, Select, SelectEvent, SelectState},
 };
 

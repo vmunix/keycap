@@ -19,7 +19,7 @@ use composer::Draft;
 use gpui_kit::{
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants, Toggle, ToggleVariants},
+        button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
     },
     prelude::*,
@@ -293,15 +293,6 @@ impl Inbox {
     fn thread(&self, chat: &Conversation, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let drop_id = chat.id.clone();
-        let toggle = Toggle::new("format")
-            .small()
-            .outline()
-            .checked(self.settings.code_blocks)
-            .label("Code blocks")
-            .on_click(cx.listener(|inbox, checked, _, cx| {
-                inbox.settings.code_blocks = *checked;
-                inbox.save_settings(cx);
-            }));
         let title = div()
             .id("thread")
             .flex_1()
@@ -394,8 +385,7 @@ impl Inbox {
                                     .on_click(cx.listener(|s, _, _, cx| s.jump_latest(cx))),
                             )
                         },
-                    )
-                    .child(toggle),
+                    ),
             )
             .when(
                 self.panel == Some(Panel::Find) && self.showing_thread(cx),
