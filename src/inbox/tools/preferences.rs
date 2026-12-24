@@ -27,7 +27,7 @@ impl Inbox {
         {
             self.settings.font_family.clear();
         }
-        self.settings.arrange(&mut self.chats);
+        self.sort_chats();
         cx.observe_window_appearance(window, |s, window, cx| {
             if s.settings.appearance == Appearance::System {
                 s.apply_theme(window, cx)

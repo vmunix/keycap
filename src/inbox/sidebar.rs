@@ -30,7 +30,7 @@ impl Settings {
 
     // Sort once per inbox or preference change. Filtering and keyboard
     // navigation then operate on the same sequence as the sidebar.
-    pub(super) fn arrange(&self, chats: &mut [Conversation]) {
+    pub(super) fn arrange(&self, chats: &mut [Conversation], username: Option<&str>) {
         chats.sort_by_cached_key(|chat| {
             let (group, _) = self.section(chat);
             let pin = self.pins.iter().position(|id| id == &chat.id);
@@ -41,7 +41,7 @@ impl Settings {
                 pin,
                 read,
                 recent,
-                chat.name.to_lowercase(),
+                chat.display_name(username).to_lowercase(),
                 chat.id.clone(),
             )
         });
@@ -49,6 +49,11 @@ impl Settings {
 }
 
 impl Inbox {
+    pub(super) fn sort_chats(&mut self) {
+        self.settings
+            .arrange(&mut self.chats, self.username.as_deref());
+    }
+
     pub(super) fn arrange(&mut self, cx: &mut Context<Self>) {
         for scroll in &self.list_scroll {
             scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -60,7 +65,7 @@ impl Inbox {
         if matches!(self.status, Status::Preview) && self.selected.is_none() {
             self.selected = self.active_chat(cx).map(|c| c.id.clone());
         }
-        self.settings.arrange(&mut self.chats);
+        self.sort_chats();
         self.save_settings(cx);
     }
 
@@ -159,6 +164,7 @@ impl Inbox {
         let theme = cx.theme();
         let hover = theme.sidebar_accent.opacity(0.55);
         let id = chat.id.clone();
+        let name = chat.display_name(self.username.as_deref());
         let pinned = self.settings.pins.contains(&id);
         let target = id.clone();
         let pin = Button::new(SharedString::from(format!("pin-{id}")))
@@ -194,7 +200,7 @@ impl Inbox {
         div()
             .id(id.clone())
             .role(Role::Button)
-            .aria_label(chat.name.clone())
+            .aria_label(name.clone())
             .aria_selected(active)
             .test_support()
             .w_full()
@@ -239,7 +245,7 @@ impl Inbox {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(chat.name.clone()),
+                            .child(name),
                     )
                     .when_some(
                         self.drafts.get(&chat.id).and_then(Draft::label),
@@ -515,31 +521,31 @@ mod tests {
         let mut chats = preview::conversations();
         chats.reverse();
         let mut settings = Settings::default();
-        settings.arrange(&mut chats);
+        settings.arrange(&mut chats, None);
         assert_eq!(names(&chats), ["api", "builds", "dm-1", "dm-2"]);
         settings.grouping = Grouping::DmsFirst;
         settings.order = ChatOrder::Alphabetical;
-        settings.arrange(&mut chats);
+        settings.arrange(&mut chats, None);
         assert_eq!(names(&chats), ["dm-2", "dm-1", "api", "builds"]);
         settings.grouping = Grouping::Combined;
         settings.order = ChatOrder::Recent;
-        settings.arrange(&mut chats);
+        settings.arrange(&mut chats, None);
         assert_eq!(names(&chats), ["api", "dm-1", "builds", "dm-2"]);
         chats[2].read = 0;
         chats[3].read = 0;
         settings.order = ChatOrder::Unread;
-        settings.arrange(&mut chats);
+        settings.arrange(&mut chats, None);
         assert_eq!(names(&chats), ["builds", "dm-2", "api", "dm-1"]);
         settings.pins = vec!["dm-1".into(), "api".into()];
         settings.channel_share = 0.75;
         let mut restored: Settings =
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(restored.channel_share, 0.75);
-        restored.arrange(&mut chats);
+        restored.arrange(&mut chats, None);
         assert_eq!(names(&chats), ["dm-1", "api", "builds", "dm-2"]);
         restored.grouping = Grouping::DmsFirst;
         chats[1].activity += 1_000_000;
-        restored.arrange(&mut chats);
+        restored.arrange(&mut chats, None);
         assert_eq!(names(&chats), ["dm-1", "api", "dm-2", "builds"]);
     }
 
@@ -598,7 +604,7 @@ mod tests {
                 }
                 let mut inbox = Inbox::new(chats, window, cx);
                 inbox.settings.pins = pins;
-                inbox.settings.arrange(&mut inbox.chats);
+                inbox.sort_chats();
                 inbox
             });
             entity = Some(inbox.clone());
@@ -658,7 +664,7 @@ mod tests {
                 let mut inbox = Inbox::new(chats, window, cx);
                 inbox.settings.grouping = Grouping::Combined;
                 inbox.settings.pins.push("chat-100".into());
-                inbox.settings.arrange(&mut inbox.chats);
+                inbox.sort_chats();
                 inbox
             });
             Root::new(inbox, window, cx)
