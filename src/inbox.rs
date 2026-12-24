@@ -165,9 +165,7 @@ impl Inbox {
 
     pub fn live(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut inbox = Self::new(Vec::new(), window, cx);
-        if !backend.read_only() {
-            inbox.timeline = history::Timeline::restore(Session::load());
-        }
+        inbox.timeline = history::Timeline::restore(Session::load());
         inbox.backend = Some(backend);
         inbox.status = Status::Loading;
         inbox.connect(cx);
@@ -248,7 +246,7 @@ impl Inbox {
     }
 
     fn has_composer(&self) -> bool {
-        matches!(self.backend, Some(Backend::Live(_)))
+        self.backend.is_some()
     }
 
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -526,15 +524,11 @@ mod tests {
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 
     #[gpui_kit::test]
-    fn direct_reads_have_no_composer(cx: &mut TestAppContext) {
+    fn offline_preview_has_no_composer(cx: &mut TestAppContext) {
         cx.update(init);
         let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
             let view = cx.new(|cx| {
                 let mut inbox = Inbox::new(preview::conversations(), window, cx);
-                inbox.backend = Some(super::Backend::ReadOnlyRpc("unused".into()));
-                inbox.status = Status::Ready {
-                    thread_offline: false,
-                };
                 inbox.selected = Some("api".into());
                 inbox
             });

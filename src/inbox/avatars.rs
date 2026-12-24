@@ -131,7 +131,7 @@ impl Inbox {
     }
 
     fn request_avatar(&mut self, name: String, cx: &mut Context<Self>) {
-        let Some(Backend::Live(path)) = &self.backend else {
+        let Some(Backend(path)) = &self.backend else {
             return;
         };
         if !self.settings.avatars.contains(&name)
@@ -182,7 +182,7 @@ mod tests {
                 chats.truncate(1);
                 chats[0].messages.truncate(1);
                 let mut s = Inbox::new(chats, window, cx);
-                s.backend = Some(crate::backend::Backend::Live("unused".into()));
+                s.backend = Some(crate::backend::Backend("unused".into()));
                 s.selected = Some("api".into());
                 s.status = super::Status::Ready {
                     thread_offline: false,

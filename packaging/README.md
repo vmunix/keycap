@@ -27,9 +27,18 @@ Keycap.app/Contents/MacOS/keycap --service-check
 keycap/bin/keycap --service-check
 ```
 
-Launching the app normally connects to a running Keybase service.
-For a separate device, run the packaged executable from a terminal
-with [the managed service flags](../README.md#run-without-a-keybase-installation).
+Before your first launch, provision the device in a terminal. Skip this
+step if you already have a provisioned `~/.keycap` profile.
+
+```sh
+# macOS
+Keycap.app/Contents/MacOS/keycap --login
+
+# Linux
+keycap/bin/keycap --login
+```
+
+Then open Keycap normally. It starts its bundled service.
 
 The packaging script sets `KEYCAP_BUNDLED_SERVICE=1` for its Cargo build.
 Packaged binaries locate the helper next to the executable. Run

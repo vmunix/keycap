@@ -3,8 +3,8 @@
 [![CI](https://github.com/vmunix/keycap/actions/workflows/ci.yml/badge.svg)](https://github.com/vmunix/keycap/actions/workflows/ci.yml)
 
 Keycap is an unofficial, keyboard-first Keybase chat client for macOS and
-Linux. It’s built with Rust and GPUI Kit and talks directly to the local
-Keybase service.
+Linux. It uses Rust and GPUI Kit and runs its own [Keybase service](STANDALONE.md).
+You don’t need to install Keybase on this computer.
 
 ## Build
 
@@ -18,33 +18,21 @@ sudo apt install build-essential pkg-config libclang-dev libxkbcommon-x11-dev \
   libasound2-dev fonts-dejavu-core ca-certificates cmake
 ```
 
-If you already run Keybase, you can skip Go and the bundled service with
-`cargo run --locked --release --no-default-features`.
 Install FFmpeg and FFplay for video and audio.
 
 ## Run
 
-```sh
-# Try fictional chats offline.
-cargo run --locked --release -- --preview
-
-# Connect to your running, signed-in Keybase service.
-cargo run --locked --release
-```
-
-Quit Keycap before switching Keybase accounts. By default, a focused chat
-is marked read after one second at the bottom. You can turn this off in
-Preferences. Keycap’s external link previews are opt-in.
-
-### Run without a Keybase installation
-
-The [bundled service](STANDALONE.md) is experimental. **Login can add a
-device to your account.** Use a test account and keep `~/.keycap` private.
+**Login adds a separate Keybase device.** Approve it from an existing device
+and keep `~/.keycap` private. If you already used standalone mode, skip login.
 
 ```sh
-cargo run --locked --release -- --login       # Once, in a terminal
-cargo run --locked --release -- --standalone  # Each launch
+cargo run --locked --release -- --login    # Once, in a terminal
+cargo run --locked --release               # Each launch
+cargo run --locked --release -- --preview  # Fictional chats, no login
 ```
+
+By default, a focused chat is marked read after one second at the bottom.
+You can turn this off in Preferences. External link previews are opt-in.
 
 ## Shortcuts
 

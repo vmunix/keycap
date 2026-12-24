@@ -172,11 +172,6 @@ mod tests {
         ))
         .unwrap();
         server.join().unwrap();
-        let read_only = crate::backend::Backend::ReadOnlyRpc("unused".into());
-        assert_eq!(
-            block_on(read_only.mark_read("dead", 42)),
-            Err("Direct RPC is read-only.")
-        );
     }
 
     #[test]

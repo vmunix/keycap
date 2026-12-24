@@ -490,8 +490,7 @@ impl Inbox {
 
 impl Inbox {
     pub(super) fn save_session(&mut self) {
-        if !cfg!(test) && matches!(self.backend, Some(Backend::Live(_))) && self.selected.is_some()
-        {
+        if !cfg!(test) && self.backend.is_some() && self.selected.is_some() {
             self.remember_position();
             let position = self
                 .selected

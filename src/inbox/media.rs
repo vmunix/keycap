@@ -85,7 +85,7 @@ impl Inbox {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Backend::Live(path)) = &self.backend else {
+        let Some(Backend(path)) = &self.backend else {
             return;
         };
         let Some(file) = self
@@ -108,7 +108,7 @@ impl Inbox {
         intent: Intent,
         cx: &mut Context<Self>,
     ) {
-        let Some(Backend::Live(path)) = &self.backend else {
+        let Some(Backend(path)) = &self.backend else {
             return;
         };
         if self.current_media(chat, &item).is_none() {
@@ -191,7 +191,7 @@ impl Inbox {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let mut view = div().min_w_0();
-        if !matches!(self.backend, Some(Backend::Live(_))) || msg.id == 0 {
+        if self.backend.is_none() || msg.id == 0 {
             return view;
         }
         for (index, item) in Item::for_message(msg, &self.settings.repository)
@@ -379,7 +379,7 @@ mod tests {
                 messages[1].attachment = Some(serde_json::from_value(file).unwrap());
                 let item = Item::for_message(&messages[1], "").remove(0);
                 let mut inbox = Inbox::new(chats, window, cx);
-                inbox.backend = Some(Backend::Live("unused".into()));
+                inbox.backend = Some(Backend("unused".into()));
                 inbox.selected = Some("api".into());
                 inbox.status = super::super::Status::Ready {
                     thread_offline: false,

@@ -7,9 +7,6 @@ fn main() {
     if env::var("KEYCAP_BUNDLED_SERVICE").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=keycap_bundled");
     }
-    if env::var_os("CARGO_FEATURE_MANAGED").is_none() {
-        return;
-    }
     assert_eq!(
         env::var("HOST"),
         env::var("TARGET"),

@@ -75,7 +75,7 @@ pub fn login() -> Result<(), &'static str> {
     if !status.success() {
         return Err("Keycap login did not finish.");
     }
-    println!("Run keycap --standalone to open this profile.");
+    println!("Login complete. Open Keycap normally.");
     Ok(())
 }
 
@@ -115,7 +115,7 @@ impl Service {
         let mut ready = [0];
         if service.control.read_exact(&mut ready).is_err() || ready != [1] {
             return Err(
-                "Managed service failed to start. Check the terminal and run --login if needed.",
+                "Close any other Keycap instance. Run the Keycap executable in a terminal for details. To sign in, add --login.",
             );
         }
         Ok(service)

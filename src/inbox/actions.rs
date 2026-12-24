@@ -347,7 +347,7 @@ mod tests {
         let mut inbox = Inbox::new(preview::conversations(), window, cx);
         inbox.chats[0].messages[0].id = 31;
         inbox.chats[0].messages[0].meta.text = true;
-        inbox.backend = Some(Backend::Live("unused".into()));
+        inbox.backend = Some(Backend("unused".into()));
         inbox.status = Status::Ready {
             thread_offline: false,
         };
