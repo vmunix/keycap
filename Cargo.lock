@@ -4030,7 +4030,7 @@ dependencies = [
  "gpui-kit",
  "hex",
  "image",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "notify-rust",
  "reqwest",
  "rmp-serde",
