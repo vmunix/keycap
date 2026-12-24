@@ -33,13 +33,16 @@ impl Inbox {
         self.updates.account = Some(Pending::start(
             cx,
             |tx| async move {
-                let _ = tx.try_send(crate::rpc::username(&path).await.ok());
+                let _ = tx.try_send(crate::rpc::account(&path).await.ok());
             },
             |rx, cx| {
                 cx.spawn(async move |this, cx| {
-                    if let Ok(name) = rx.recv().await {
+                    if let Ok(account) = rx.recv().await {
                         let _ = this.update(cx, |inbox, cx| {
+                            let (name, uid) =
+                                account.map_or((None, Vec::new()), |(name, uid)| (Some(name), uid));
                             inbox.set_username(name);
+                            inbox.attention_account(uid, cx);
                             cx.notify();
                         });
                     }
@@ -79,6 +82,9 @@ impl Inbox {
                                 inbox.updates.registered = true;
                                 let selected =
                                     inbox.selected.as_ref().is_some_and(|id| change.affects(id));
+                                if !matches!(change, crate::chat::Change::Posted(_)) {
+                                    inbox.refresh_summaries(&change, cx);
+                                }
                                 inbox.reload(selected, cx);
                             });
                         }
@@ -282,6 +288,10 @@ impl Inbox {
                 }
                 self.chats = chats;
                 self.sort_chats();
+                self.scan_attention(cx);
+                if initial && self.panel == Some(super::Panel::Attention) {
+                    self.load_summaries(cx);
+                }
                 // A search started during startup stays local until the user opens a match.
                 if initial
                     && self.search.read(cx).value().trim().is_empty()

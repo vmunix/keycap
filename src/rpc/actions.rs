@@ -58,7 +58,30 @@ pub(super) fn meta(valid: &Valid) -> Meta {
         .filter(|(_, users)| !users.is_empty())
         .map(|(name, users)| (name.clone(), users.keys().cloned().collect()))
         .collect();
+    let reply_uid = valid
+        .message_body
+        .text
+        .as_ref()
+        .and_then(|t| t.reply_uid.as_ref())
+        .or_else(|| {
+            valid
+                .reply_to
+                .as_ref()?
+                .valid
+                .as_ref()?
+                .client_header
+                .sender
+                .as_ref()
+        });
+    let header = &valid.client_header;
     Meta {
+        mentions: valid.at_mentions.iter().map(|uid| uid.to_vec()).collect(),
+        reply_uid: reply_uid.map(|uid| uid.to_vec()),
+        // A human can also address a bot. Only a matching sender is a bot.
+        bot: header
+            .bot
+            .as_ref()
+            .is_some_and(|b| !b.is_empty() && Some(b) == header.sender.as_ref()),
         text,
         attachment: valid.message_body.kind == 2,
         edited: text && valid.server_header.superseded_by != 0,
@@ -117,6 +140,17 @@ mod tests {
             )]
         );
         assert!(metadata.edited);
+        value["clientHeader"] = json!({"sender":[2],"b":[3]});
+        value["messageBody"]["text"]["replyToUID"] = json!([4]);
+        value["atMentions"] = json!([[4], [5]]);
+        let m = decode(&value);
+        assert!(!m.bot);
+        assert_eq!(m.mentions, [vec![4], vec![5]]);
+        assert_eq!(m.reply_uid, Some(vec![4]));
+        value["clientHeader"]["b"] = json!([2]);
+        assert!(decode(&value).bot);
+        value["atMentions"] = json!(null);
+        assert!(decode(&value).mentions.is_empty());
         value["replyTo"]["valid"]["clientHeader"]["em"] = json!({});
         assert_eq!(decode(&value).quote.as_deref(), Some("[Exploding message]"));
         value["senderDeviceRevokedAt"] = json!(1);

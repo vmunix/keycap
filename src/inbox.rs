@@ -1,4 +1,5 @@
 mod actions;
+mod attention;
 mod avatars;
 mod content;
 mod gallery;
@@ -46,6 +47,7 @@ pub struct Inbox {
     inbox_offline: bool,
     updates: Updates,
     reads: reads::Reads,
+    attention: attention::Attention,
     drafts: HashMap<String, Draft>,
     picker: Option<reactions::Picker>,
     recent_reactions: Vec<&'static str>,
@@ -139,6 +141,7 @@ impl Inbox {
             inbox_offline: false,
             updates: Updates::default(),
             reads: Default::default(),
+            attention: Default::default(),
             drafts: HashMap::new(),
             picker: None,
             recent_reactions: Vec::new(),
@@ -459,6 +462,9 @@ impl Render for Inbox {
         let building = (!self.samples.is_empty()).then(Instant::now);
         self.finish_prepend(window, cx);
         self.check_dwell(window, cx);
+        if self.panel != Some(Panel::Attention) {
+            self.attention.close_summaries();
+        }
         if self.has_composer()
             && let Some(id) = self.selected.clone()
         {
@@ -511,6 +517,7 @@ impl Render for Inbox {
         self.reveal_active = false;
         let view = match self.panel {
             Some(Panel::Commands) => view.child(self.command_palette(cx)),
+            Some(Panel::Attention) => view.child(self.attention_panel(cx)),
             Some(Panel::Feeds) => view.child(self.feed_editor(cx)),
             Some(Panel::Sections) => view.child(self.section_editor(cx)),
             Some(Panel::Settings) => view.child(self.preferences(cx)),
