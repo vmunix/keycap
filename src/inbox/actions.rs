@@ -1,0 +1,433 @@
+use super::{Draft, Inbox};
+use crate::{
+    actions::{Action, excerpt},
+    chat::{Conversation, Message, Request},
+};
+use gpui_kit::{
+    component::{
+        ActiveTheme, Disableable, IconName, Sizable,
+        button::{Button, ButtonVariants},
+    },
+    prelude::*,
+    *,
+};
+
+const EMOJI: &[(&str, &str)] = &[
+    (":+1:", "👍"),
+    (":heart:", "❤️"),
+    (":eyes:", "👀"),
+    (":tada:", "🎉"),
+    (":joy:", "😂"),
+    (":rocket:", "🚀"),
+];
+
+fn emoji(name: &str) -> &str {
+    EMOJI
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map_or(name, |(_, value)| *value)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Choose,
+    Reply,
+    Edit,
+    ConfirmDelete,
+}
+
+pub(super) struct Target {
+    id: u32,
+    label: String,
+    pub mode: Mode,
+}
+
+impl Target {
+    pub fn request(&self, id: &str, body: String) -> Option<Request> {
+        let action = match self.mode {
+            Mode::Reply => Action::Reply(self.id, body),
+            Mode::Edit => Action::Edit(self.id, body),
+            Mode::Choose | Mode::ConfirmDelete => return None,
+        };
+        Some(Request::Action {
+            id: id.to_owned(),
+            action,
+        })
+    }
+}
+
+impl Inbox {
+    fn choose(&mut self, id: &str, target: u32, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts.get(id) else {
+            return;
+        };
+        if !self.can_act(id, draft) || draft.composing_response() {
+            return;
+        }
+        let Some(message) = self
+            .chats
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.messages.iter().find(|m| m.id == target))
+        else {
+            return;
+        };
+        let label = excerpt(&message.author, &message.body);
+        self.drafts.get_mut(id).unwrap().target = Some(Target {
+            id: target,
+            label,
+            mode: Mode::Choose,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn message_actions(
+        &self,
+        chat: &Conversation,
+        msg: &Message,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = chat.id.clone();
+        let target = msg.id;
+        let visible = target != 0 && (msg.meta.text || msg.meta.attachment) && self.has_composer();
+        div().flex_shrink_0().when(visible, |row| {
+            let disabled = !self
+                .drafts
+                .get(&id)
+                .is_some_and(|d| self.can_act(&id, d) && !d.composing_response());
+            row.child(
+                Button::new("message-actions")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .icon(IconName::Ellipsis)
+                    .tooltip("Message actions")
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |inbox, _, _, cx| inbox.choose(&id, target, cx))),
+            )
+        })
+    }
+
+    pub(super) fn message_context(
+        &self,
+        chat: &Conversation,
+        msg: &Message,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let active = self
+            .drafts
+            .get(&chat.id)
+            .is_some_and(|d| self.can_act(&chat.id, d) && d.target.is_none());
+        let target = msg.id;
+        div()
+            .text_xs()
+            .text_color(muted)
+            .when_some(msg.meta.quote.as_ref(), |row, quote| {
+                row.child(
+                    div()
+                        .truncate()
+                        .pl_2()
+                        .border_l_2()
+                        .border_color(cx.theme().border)
+                        .child(quote.clone()),
+                )
+            })
+            .when(msg.meta.edited || !msg.meta.reactions.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1()
+                        .when(msg.meta.edited, |row| row.child("edited"))
+                        .children(msg.meta.reactions.iter().enumerate().map(
+                            |(i, (name, count))| {
+                                let label = format!("{} {count}", emoji(name));
+                                let id = chat.id.clone();
+                                let name = name.clone();
+                                Button::new(("reaction", i))
+                                    .xsmall()
+                                    .compact()
+                                    .label(label)
+                                    .tooltip(format!("Toggle {name}"))
+                                    .disabled(!active)
+                                    .on_click(cx.listener(move |inbox, _, window, cx| {
+                                        inbox.perform(
+                                            &id,
+                                            Action::React(target, name.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            },
+                        )),
+                )
+            })
+    }
+
+    fn perform(&mut self, id: &str, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts.get(id) else {
+            return;
+        };
+        if !self.can_act(id, draft) || draft.composing_response() {
+            return;
+        }
+        let request = Request::Action {
+            id: id.to_owned(),
+            action,
+        };
+        self.drafts.get_mut(id).unwrap().target = None;
+        self.dispatch(id, request, None, window, cx);
+    }
+
+    fn set_mode(
+        &mut self,
+        id: &str,
+        mode: Option<Mode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.as_deref() != Some(id) {
+            return;
+        }
+        let Some(draft) = self.drafts.get_mut(id) else {
+            return;
+        };
+        if draft.sending.is_some() {
+            return;
+        }
+        let Some(target) = draft.target.as_ref() else {
+            return;
+        };
+        match mode {
+            None => {
+                if target.mode == Mode::Edit {
+                    draft.replace("", window, cx);
+                }
+                draft.target = None;
+            }
+            Some(mode) => {
+                if mode == Mode::Edit {
+                    // Editing never replaces an unsent draft.
+                    if !draft.input.read(cx).value().is_empty() {
+                        return;
+                    }
+                    let Some(msg) = self
+                        .chats
+                        .iter()
+                        .find(|c| c.id == id)
+                        .and_then(|c| c.messages.iter().find(|m| m.id == target.id))
+                    else {
+                        return;
+                    };
+                    draft.replace(&msg.body, window, cx);
+                }
+                draft.target.as_mut().unwrap().mode = mode;
+                if mode == Mode::Reply || mode == Mode::Edit {
+                    draft.input.read(cx).focus_handle(cx).focus(window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn action_panel(
+        &self,
+        chat: &Conversation,
+        draft: &Draft,
+        target: &Target,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let disabled = !self.can_act(&chat.id, draft);
+        let button = |name: &'static str, label: &'static str, mode: Option<Mode>| {
+            let id = chat.id.clone();
+            Button::new(name)
+                .small()
+                .label(label)
+                .disabled(if mode.is_none() {
+                    draft.sending.is_some()
+                } else {
+                    disabled
+                })
+                .on_click(
+                    cx.listener(move |inbox, _, window, cx| inbox.set_mode(&id, mode, window, cx)),
+                )
+        };
+        let message = target.id;
+        let prefix = match target.mode {
+            Mode::Choose => "Actions",
+            Mode::Reply => "Replying to",
+            Mode::Edit => "Editing",
+            Mode::ConfirmDelete => "Delete for everyone?",
+        };
+        let mut panel = div().flex().flex_col().gap_1().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .child(prefix)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(target.label.clone()),
+                )
+                .child(button("cancel-action", "Cancel", None).ghost()),
+        );
+        if target.mode == Mode::Choose {
+            let own = chat
+                .messages
+                .iter()
+                .find(|m| m.id == message && Some(&m.author) == self.username.as_ref());
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(button("reply", "Reply", Some(Mode::Reply)).primary())
+                    .children(EMOJI.iter().map(|&(name, symbol)| {
+                        let id = chat.id.clone();
+                        Button::new(name)
+                            .small()
+                            .compact()
+                            .ghost()
+                            .label(symbol)
+                            .tooltip(format!("Toggle {name}"))
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |inbox, _, window, cx| {
+                                inbox.perform(&id, Action::React(message, name.into()), window, cx)
+                            }))
+                    }))
+                    .when_some(own, |row, msg| {
+                        let busy = !draft.input.read(cx).value().is_empty();
+                        row.when(msg.meta.text, |row| {
+                            row.child(
+                                button("edit", "Edit", Some(Mode::Edit))
+                                    .disabled(disabled || busy)
+                                    .when(busy, |b| b.tooltip("Finish your draft first")),
+                            )
+                        })
+                        .child(button("delete", "Delete…", Some(Mode::ConfirmDelete)).ghost())
+                    }),
+            );
+        }
+        if target.mode == Mode::ConfirmDelete {
+            let id = chat.id.clone();
+            panel = panel.child(
+                div().flex().child(
+                    Button::new("confirm-delete")
+                        .small()
+                        .danger()
+                        .label("Delete for everyone")
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |inbox, _, window, cx| {
+                            inbox.perform(&id, Action::Delete(message), window, cx);
+                        })),
+                ),
+            );
+        }
+        panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, Inbox, Mode, Request};
+    use crate::{backend::Backend, inbox::Status, init, preview};
+    use gpui_kit::{
+        AppContext, Context, TestAppContext, Window, base::Root, px, size, test::TestWindowExt,
+    };
+
+    fn sample_inbox(username: &str, window: &mut Window, cx: &mut Context<Inbox>) -> Inbox {
+        let mut inbox = Inbox::new(preview::conversations(), window, cx);
+        inbox.chats[0].messages[0].id = 31;
+        inbox.chats[0].messages[0].meta.text = true;
+        inbox.backend = Some(Backend::Live("unused".into()));
+        inbox.status = Status::Ready {
+            thread_offline: false,
+        };
+        inbox.selected = Some("api".into());
+        inbox.username = Some(username.into());
+        inbox.draft("api", window, cx);
+        inbox
+    }
+
+    #[gpui_kit::test]
+    fn actions_keep_the_target_and_protect_existing_drafts(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = sample_inbox("maya", window, cx);
+                let input = inbox.drafts["api"].input.clone();
+                input.update(cx, |input, cx| input.set_value("draft", window, cx));
+                inbox.choose("api", 31, cx);
+                inbox.set_mode("api", Some(Mode::Edit), window, cx);
+                assert_eq!(input.read(cx).value(), "draft");
+                assert!(!inbox.drafts["api"].composing_response());
+                inbox.set_mode("api", Some(Mode::Reply), window, cx);
+                let reply = inbox.drafts["api"]
+                    .target
+                    .as_ref()
+                    .unwrap()
+                    .request("api", "draft".into());
+                let Some(Request::Action {
+                    id,
+                    action: Action::Reply(31, body),
+                }) = reply
+                else {
+                    panic!("expected a reply to 31");
+                };
+                assert_eq!(id, "api");
+                assert_eq!(body, "draft");
+                inbox.set_mode("api", None, window, cx);
+                assert_eq!(input.read(cx).value(), "draft");
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+                inbox.choose("api", 31, cx);
+                inbox.set_mode("api", Some(Mode::Edit), window, cx);
+                assert_eq!(
+                    input.read(cx).value().as_ref(),
+                    inbox.chats[0].messages[0].body
+                );
+                inbox.set_mode("api", None, window, cx);
+                assert!(input.read(cx).value().is_empty());
+                assert_eq!(inbox.drafts["api"].label(), None);
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn delete_requires_a_second_action_and_only_for_our_own_messages(cx: &mut TestAppContext) {
+        cx.update(init);
+        for (user, own) in [("maya", true), ("eli", false)] {
+            let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+                let view = cx.new(|cx| {
+                    let mut inbox = sample_inbox(user, window, cx);
+                    inbox.choose("api", 31, cx);
+                    inbox
+                });
+                Root::new(view, window, cx)
+            });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("reply").is_some());
+                assert_eq!(window.try_find("edit").is_some(), own);
+                assert_eq!(window.try_find("delete").is_some(), own);
+                assert!(window.try_find("confirm-delete").is_none());
+                if own {
+                    window.click("delete", cx);
+                    assert!(window.try_find("confirm-delete").is_some());
+                    window.click("cancel-action", cx);
+                    assert!(window.try_find("confirm-delete").is_none());
+                }
+            })
+            .unwrap();
+        }
+    }
+}

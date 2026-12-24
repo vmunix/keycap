@@ -1,0 +1,25 @@
+//! Operations on a specific, already published message in one conversation.
+#[derive(Debug)]
+pub enum Action {
+    Reply(u32, String),
+    React(u32, String),
+    Edit(u32, String),
+    Delete(u32),
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Meta {
+    pub text: bool,
+    pub attachment: bool,
+    pub edited: bool,
+    pub quote: Option<String>,
+    pub reactions: Vec<(String, usize)>,
+}
+
+pub fn excerpt(author: &str, body: &str) -> String {
+    let line: String = body.chars().take(100).collect();
+    format!(
+        "{author}  {}",
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    )
+}

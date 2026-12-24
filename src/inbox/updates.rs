@@ -1,0 +1,413 @@
+use super::{Inbox, Status};
+use crate::{
+    backend::Backend,
+    chat::{Page, Request},
+    timing::Sample,
+    worker::Pending,
+};
+use gpui_kit::Context;
+
+/// One active load and at most one trailing load, even during a burst.
+#[derive(Default)]
+struct Load {
+    active: Option<Pending>,
+    dirty: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Updates {
+    listener: Option<Pending>,
+    account: Option<Pending>,
+    registered: bool,
+    received_inbox: bool,
+    list: Load,
+    thread: Load,
+    list_error: Option<&'static str>,
+}
+
+impl Inbox {
+    pub(super) fn identify(&mut self, cx: &mut Context<Self>) {
+        let Some(Backend::Live(path)) = self.backend.clone() else {
+            return;
+        };
+        self.updates.account = Some(Pending::start(
+            cx,
+            |tx| async move {
+                let _ = tx.try_send(crate::rpc::username(&path).await.ok());
+            },
+            |rx, cx| {
+                cx.spawn(async move |this, cx| {
+                    if let Ok(name) = rx.recv().await {
+                        let _ = this.update(cx, |inbox, cx| {
+                            inbox.username = name;
+                            cx.notify();
+                        });
+                    }
+                })
+            },
+        ));
+    }
+
+    pub(super) fn connect(&mut self, cx: &mut Context<Self>) {
+        // Start the first read after subscription so no change can fall between them.
+        self.reads.failed.clear();
+        self.identify(cx);
+        self.timeline.loading_older = false;
+        self.timeline.seek = None;
+        self.updates.list = Load::default();
+        self.updates.thread = Load::default();
+        if let Some(backend @ Backend::Live(_)) = self.backend.clone()
+            && self.updates.listener.is_none()
+        {
+            self.updates.listener = Some(Pending::start(
+                cx,
+                |events| async move {
+                    backend.listen(events).await;
+                },
+                |events, cx| {
+                    cx.spawn(async move |this, cx| {
+                        while let Ok(change) = events.recv().await {
+                            let _ = this.update(cx, |inbox, cx| {
+                                inbox.updates.registered = true;
+                                let selected =
+                                    inbox.selected.as_ref().is_some_and(|id| change.affects(id));
+                                inbox.reload(selected, cx);
+                            });
+                        }
+                        let _ = this.update(cx, |inbox, cx| {
+                            inbox.updates.listener = None;
+                            if !inbox.updates.registered {
+                                // Reads also work when the service rejects notifications.
+                                inbox.reload(true, cx);
+                            }
+                            inbox.updates.registered = false;
+                            cx.notify();
+                        });
+                    })
+                },
+            ));
+            return;
+        }
+        self.reload(true, cx);
+    }
+
+    pub(super) fn connection_label(&self) -> &'static str {
+        if matches!(self.status, Status::Preview) {
+            return "Offline preview · Sample chats";
+        }
+        if matches!(self.backend, Some(Backend::ReadOnlyRpc(_))) {
+            return if self.updates.list_error.is_some() {
+                "Inbox refresh failed"
+            } else if self.inbox_offline {
+                "RPC · Read only · Cached inbox"
+            } else {
+                "RPC · Read only · Manual refresh"
+            };
+        }
+        if self.updates.listener.is_none() {
+            return "Updates stopped";
+        }
+        if !self.updates.registered {
+            return "Connecting…";
+        }
+        if self.updates.list_error.is_some() {
+            return "Inbox refresh failed";
+        }
+        if self.inbox_offline {
+            return "Cached inbox";
+        }
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| self.reads.failed.contains_key(id))
+        {
+            return "Read sync failed";
+        }
+        "Live updates"
+    }
+
+    pub(super) fn reload(&mut self, thread: bool, cx: &mut Context<Self>) {
+        self.load(false, cx);
+        if thread && self.selected.is_some() {
+            self.load(true, cx);
+        }
+    }
+
+    pub(super) fn switch_thread(&mut self, cx: &mut Context<Self>) {
+        self.updates.thread = Load::default();
+        self.reset_history(cx);
+        self.status = Status::Loading;
+        self.load(true, cx);
+    }
+
+    pub(super) fn cancel_seek(&mut self, cx: &mut Context<Self>) {
+        if self.timeline.seek.take().is_some() {
+            self.timeline.loading_older = false;
+            if std::mem::take(&mut self.updates.thread).dirty {
+                self.load(true, cx)
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn older(&mut self, cx: &mut Context<Self>) {
+        self.load_older(None, cx)
+    }
+    pub(super) fn load_older(&mut self, goal: Option<crate::chat::Goal>, cx: &mut Context<Self>) {
+        if self.timeline.next.is_some()
+            && self.updates.thread.active.is_none()
+            && self.selected.is_some()
+        {
+            self.timeline.loading_older = true;
+            self.timeline.seek = goal;
+            self.timeline.older_error = false;
+            self.load(true, cx);
+            cx.notify();
+        }
+    }
+
+    fn load(&mut self, thread: bool, cx: &mut Context<Self>) {
+        let request = if thread {
+            Request::Thread(
+                self.selected.clone().expect("a selected chat"),
+                self.history_query(),
+            )
+        } else {
+            Request::Inbox
+        };
+        let slot = if thread {
+            &mut self.updates.thread
+        } else {
+            &mut self.updates.list
+        };
+        if slot.active.is_some() {
+            slot.dirty = true;
+            return;
+        }
+        let sample = Sample::start(&request);
+        let backend = self.backend.clone().expect("live load");
+        slot.active = Some(Pending::start(
+            cx,
+            |tx| async move {
+                let _ = tx.try_send(backend.request(request, sample).await);
+            },
+            |rx, cx| {
+                cx.spawn(async move |this, cx| {
+                    if let Ok((result, sample)) = rx.recv().await {
+                        let _ = this.update(cx, |inbox, cx| {
+                            inbox.samples.extend(sample);
+                            let slot = if thread {
+                                &mut inbox.updates.thread
+                            } else {
+                                &mut inbox.updates.list
+                            };
+                            let dirty = std::mem::take(slot).dirty;
+                            let missed = matches!(&result, Ok(Page::Thread(page))
+                                if inbox.refresh_missed_view(page));
+                            if !missed {
+                                inbox.apply(result, thread, cx);
+                            }
+                            if dirty || missed {
+                                inbox.load(thread, cx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+            },
+        ));
+    }
+
+    fn notify_unread(&self, chats: &[crate::chat::Conversation], cx: &Context<Self>) {
+        let current: std::collections::HashMap<_, _> =
+            self.chats.iter().map(|c| (&c.id, c.latest)).collect();
+        let watching = cx
+            .active_window()
+            .is_some_and(|w| w.window_id() == self.window_id)
+            && matches!(self.panel, None | Some(super::Panel::Find))
+            && self.showing_thread(cx)
+            && self.history.is_following_tail();
+        if chats.iter().any(|c| {
+            !c.muted
+                && !(watching && self.selected.as_ref() == Some(&c.id))
+                && c.latest > c.read
+                && current
+                    .get(&c.id)
+                    .is_none_or(|previous| c.latest > *previous)
+        }) {
+            cx.background_executor()
+                .spawn(async {
+                    if notify_rust::Notification::new()
+                        .summary("Keycap")
+                        .body("New unread messages")
+                        .show()
+                        .is_err()
+                    {
+                        eprintln!("Could not show desktop notification");
+                    }
+                })
+                .detach();
+        }
+    }
+
+    fn apply(&mut self, result: Result<Page, &'static str>, thread: bool, cx: &mut Context<Self>) {
+        match result {
+            Ok(Page::Inbox(mut chats, offline)) => {
+                if offline && chats.is_empty() {
+                    self.inbox_offline = true;
+                    if self.chats.is_empty() {
+                        self.status = Status::Failed("Offline · Refresh to load the inbox");
+                    }
+                    return;
+                }
+                self.reads.reconcile(&mut chats, offline);
+                let initial = !self.updates.received_inbox;
+                self.updates.received_inbox = true;
+                self.updates.list_error = None;
+                if !initial && !offline && self.settings.notifications && self.has_composer() {
+                    self.notify_unread(&chats, cx);
+                }
+                self.inbox_offline = offline;
+                if let Some(id) = &self.selected {
+                    if let Some(new) = chats.iter_mut().find(|chat| chat.id == *id) {
+                        let old = self.chats.iter_mut().find(|chat| chat.id == *id).unwrap();
+                        if old.read != new.read {
+                            self.history.remeasure();
+                        }
+                        new.messages = std::mem::take(&mut old.messages);
+                    } else {
+                        self.selected = None;
+                        self.updates.thread = Load::default();
+                        self.reset_history(cx);
+                    }
+                }
+                self.settings.arrange(&mut chats);
+                self.chats = chats;
+                // A search started during startup stays local until the user opens a match.
+                if initial
+                    && self.search.read(cx).value().trim().is_empty()
+                    && let Some(first) = self.chats.first()
+                {
+                    let id = self
+                        .timeline
+                        .last
+                        .take()
+                        .filter(|id| self.chats.iter().any(|c| &c.id == id))
+                        .unwrap_or_else(|| first.id.clone());
+                    self.open(id, cx);
+                } else if self.selected.is_none() {
+                    self.status = Status::Ready {
+                        thread_offline: false,
+                    };
+                }
+            }
+            Ok(Page::Thread(page)) => self.accept_history(page, cx),
+            Err(_) if thread && self.timeline.loading_older => {
+                self.timeline.loading_older = false;
+                self.timeline.older_error = true;
+                self.timeline.seek = None;
+            }
+            Ok(Page::Sent) => unreachable!("a read cannot send"),
+            Err(error) if !thread && !self.chats.is_empty() => {
+                self.updates.list_error = Some(error)
+            }
+            Err(error) => self.status = Status::Failed(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        chat::Page,
+        inbox::{Inbox, Status},
+        init, preview,
+    };
+    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size};
+
+    #[gpui_kit::test]
+    fn startup_loads_the_first_thread_and_refresh_keeps_it(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(Vec::new(), window, cx);
+                inbox.backend = Some(super::Backend::ReadOnlyRpc("unused".into()));
+                inbox.status = Status::Loading;
+                let mut chats = preview::conversations();
+                for chat in &mut chats {
+                    chat.messages.clear();
+                }
+                inbox.apply(Ok(Page::Inbox(chats, false)), false, cx);
+                assert_eq!(inbox.selected.as_deref(), Some("api"));
+                assert!(matches!(inbox.status, Status::Loading));
+                assert!(inbox.updates.thread.active.is_some());
+
+                let mut refreshed = preview::conversations();
+                refreshed.reverse();
+                inbox.apply(Ok(Page::Inbox(refreshed, false)), false, cx);
+                assert_eq!(inbox.selected.as_deref(), Some("api"));
+                assert!(!inbox.updates.thread.dirty);
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn startup_search_waits_for_an_explicit_selection(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(Vec::new(), window, cx);
+                inbox.status = Status::Loading;
+                inbox
+                    .search
+                    .update(cx, |input, cx| input.set_value("builds", window, cx));
+                inbox.apply(Ok(Page::Inbox(preview::conversations(), false)), false, cx);
+                assert!(inbox.selected.is_none());
+                assert!(inbox.updates.thread.active.is_none());
+                assert_eq!(inbox.visible(cx).0[0].id, "builds");
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn refreshed_list_keeps_messages_with_their_id_until_the_chat_disappears(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.updates.received_inbox = true;
+                inbox.selected = Some("api".into());
+                inbox.status = Status::Ready {
+                    thread_offline: false,
+                };
+                let original = inbox.chats[0].messages.len();
+                let mut list = preview::conversations();
+                for row in &mut list {
+                    row.messages.clear();
+                }
+                list[0].activity = 0;
+                list.reverse();
+                inbox.apply(Ok(Page::Inbox(list, false)), false, cx);
+                assert_eq!(inbox.chats[1].id, "api");
+                assert_eq!(inbox.chats[1].messages.len(), original);
+                assert!(inbox.chats[0].messages.is_empty());
+                inbox.apply(Ok(Page::Inbox(Vec::new(), false)), false, cx);
+                assert!(inbox.selected.is_none());
+
+                // An empty inbox followed by a failed refresh is still past startup.
+                inbox.apply(Err("Unavailable"), false, cx);
+                inbox.apply(Ok(Page::Inbox(preview::conversations(), false)), false, cx);
+                assert!(inbox.selected.is_none());
+                assert!(inbox.updates.thread.active.is_none());
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+    }
+}

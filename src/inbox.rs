@@ -1,0 +1,594 @@
+mod actions;
+mod avatars;
+mod content;
+mod gallery;
+mod history;
+mod media;
+mod reads;
+mod sidebar;
+mod tools;
+use crate::settings::{Session, Settings};
+use tools::Panel;
+mod composer;
+mod updates;
+
+use crate::{
+    FindChat, NextChat, PreviousChat, Refresh, backend::Backend, chat::Conversation, timing::Sample,
+};
+use composer::Draft;
+use gpui_kit::{
+    component::{
+        ActiveTheme, Icon, IconName, Sizable,
+        button::{Button, ButtonVariants, Toggle, ToggleVariants},
+        input::{Input, InputEvent, InputState},
+    },
+    prelude::*,
+    *,
+};
+use std::collections::HashMap;
+use updates::Updates;
+
+use std::time::Instant;
+
+enum Status {
+    Preview,
+    Loading,
+    Ready { thread_offline: bool },
+    Failed(&'static str),
+}
+
+pub struct Inbox {
+    window_id: WindowId,
+    backend: Option<Backend>,
+    status: Status,
+    inbox_offline: bool,
+    updates: Updates,
+    reads: reads::Reads,
+    drafts: HashMap<String, Draft>,
+    confirm_quit: bool,
+    samples: Vec<Sample>,
+    list_scroll: [ScrollHandle; 3],
+    history: ListState,
+    timeline: history::Timeline,
+    username: Option<String>,
+    media: crate::media::Media,
+    video: Option<media::Video>,
+    avatars: avatars::Avatars,
+    settings: Settings,
+    font_picker: Option<Entity<tools::FontPicker>>,
+    panel: Option<Panel>,
+    command_index: usize,
+    commands_scroll: ScrollHandle,
+    preview_scroll: ScrollHandle,
+    tool_input: Entity<InputState>,
+    _tool_events: Subscription,
+    find_hit: Option<u32>,
+    find_hits: Vec<usize>,
+    settings_error: Option<&'static str>,
+    chats: Vec<Conversation>,
+    selected: Option<String>,
+
+    focus: FocusHandle,
+    search: Entity<InputState>,
+    _changes: Subscription,
+}
+
+impl Inbox {
+    pub fn new(mut chats: Vec<Conversation>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_activation(window, |s, _, cx| {
+            s.reads.cancel();
+            cx.notify();
+        })
+        .detach();
+        cx.observe_window_visibility(window, |s, _, _, cx| {
+            s.reads.cancel();
+            cx.notify();
+        })
+        .detach();
+        cx.on_app_quit(|s, _| {
+            // macOS can terminate without dropping application state.
+            for draft in s.drafts.values_mut() {
+                draft.discard_files();
+            }
+            async {}
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let hint = if cfg!(target_os = "macos") {
+            "Filter by name  ⌘K"
+        } else {
+            "Filter by name  Ctrl+K"
+        };
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(hint)
+                .clean_on_escape()
+        });
+        let changes = cx.subscribe_in(&search, window, |inbox, _, event, window, cx| match event {
+            InputEvent::Change => {
+                if inbox.panel == Some(Panel::Find) {
+                    inbox.cancel_seek(cx);
+                    inbox.panel = None;
+                    inbox.find_hit = None;
+                }
+                inbox.reveal_chat(cx);
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                let (matches, index) = inbox.visible(cx);
+                if let Some(chat) = matches.get(index) {
+                    inbox.select(chat.id.clone(), window, cx);
+                }
+            }
+            _ => {}
+        });
+        let (tool_input, events) = Self::tool_input(window, cx);
+        let settings = Settings::default();
+        settings.arrange(&mut chats);
+        Self {
+            window_id: window.window_handle().window_id(),
+            backend: None,
+            status: Status::Preview,
+            inbox_offline: false,
+            updates: Updates::default(),
+            reads: Default::default(),
+            drafts: HashMap::new(),
+            confirm_quit: false,
+            samples: Vec::new(),
+            list_scroll: Default::default(),
+            history: ListState::new(0, ListAlignment::Bottom, px(220.)),
+            timeline: Default::default(),
+            username: None,
+            media: Default::default(),
+            video: None,
+            avatars: Default::default(),
+            settings,
+            font_picker: None,
+            panel: None,
+            command_index: 0,
+            commands_scroll: ScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
+            tool_input,
+            _tool_events: events,
+            find_hit: None,
+            find_hits: Vec::new(),
+            settings_error: None,
+            chats,
+            selected: None,
+            focus,
+            search,
+            _changes: changes,
+        }
+    }
+
+    pub fn live(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut inbox = Self::new(Vec::new(), window, cx);
+        if !backend.read_only() {
+            inbox.timeline = history::Timeline::restore(Session::load());
+        }
+        inbox.backend = Some(backend);
+        inbox.status = Status::Loading;
+        inbox.connect(cx);
+        inbox
+    }
+
+    fn open(&mut self, id: String, cx: &mut Context<Self>) {
+        // A refresh can remove the selected chat or invalidate a painted row.
+        if !self.chats.iter().any(|chat| chat.id == id) {
+            return;
+        }
+        if self.selected.as_ref() == Some(&id)
+            && matches!(self.status, Status::Loading | Status::Ready { .. })
+        {
+            self.reveal_chat(cx);
+            cx.notify();
+            return;
+        }
+        self.remember_position();
+        let old = self.selected.replace(id.clone());
+        if let Some(previous) = old.as_ref()
+            && previous != &id
+            && self.drafts.get(previous).is_some_and(|draft| {
+                draft.label().is_none() && draft.input.read(cx).value().is_empty()
+            })
+        {
+            self.drafts.remove(previous);
+        }
+        if !matches!(self.status, Status::Preview) {
+            if let Some(previous) = self
+                .chats
+                .iter_mut()
+                .find(|chat| Some(&chat.id) == old.as_ref())
+            {
+                previous.messages.clear();
+            }
+            self.switch_thread(cx);
+        } else if self.panel == Some(Panel::Find) {
+            self.update_hits(cx);
+        }
+        self.reveal_chat(cx);
+        cx.notify();
+    }
+
+    fn refresh(&mut self, _: &Refresh, _window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.status, Status::Preview) {
+            self.connect(cx);
+            cx.notify();
+        }
+    }
+
+    fn visible(&self, cx: &App) -> (Vec<&Conversation>, usize) {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let words: Vec<_> = query.split_whitespace().collect();
+        let matches: Vec<_> = self
+            .chats
+            .iter()
+            .filter(|chat| {
+                if words.is_empty() {
+                    return true;
+                }
+                let name = chat.name.to_lowercase();
+                words.iter().all(|word| name.contains(word))
+            })
+            .collect();
+        let active = matches
+            .iter()
+            .position(|chat| Some(&chat.id) == self.selected.as_ref())
+            .unwrap_or(0);
+        (matches, active)
+    }
+
+    fn has_composer(&self) -> bool {
+        matches!(self.backend, Some(Backend::Live(_)))
+    }
+
+    fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_seek(cx);
+        self.panel = None;
+        self.find_hit = None;
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.focus.focus(window, cx);
+        self.open(id.clone(), cx);
+        if self.selected.as_ref() == Some(&id) && self.has_composer() {
+            self.draft(&id, window, cx)
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+    }
+
+    fn step(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (matches, index) = self.visible(cx);
+        if matches.is_empty() {
+            return;
+        }
+        let delta = if backwards { matches.len() - 1 } else { 1 };
+        let next = if self.selected.as_ref() != Some(&matches[index].id)
+            && !matches!(self.status, Status::Preview)
+            && !backwards
+        {
+            0
+        } else {
+            (index + delta) % matches.len()
+        };
+        let id = matches[next].id.clone();
+        if self.search.read(cx).focus_handle(cx).is_focused(window) {
+            self.open(id, cx);
+        } else {
+            self.select(id, window, cx);
+        }
+    }
+
+    fn thread(&self, chat: &Conversation, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let drop_id = chat.id.clone();
+        let toggle = Toggle::new("format")
+            .small()
+            .outline()
+            .checked(self.settings.code_blocks)
+            .label("Code blocks")
+            .on_click(cx.listener(|inbox, checked, _, cx| {
+                inbox.settings.code_blocks = *checked;
+                inbox.save_settings(cx);
+            }));
+        let title = div()
+            .id("thread")
+            .flex_1()
+            .min_w_0()
+            .mr_2()
+            .test_support()
+            .aria_label(chat.name.clone())
+            .child(
+                div()
+                    .truncate()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(chat.name.clone()),
+            )
+            .child(div().text_color(theme.muted_foreground).truncate().child(
+                if matches!(
+                    self.status,
+                    Status::Ready {
+                        thread_offline: true
+                    }
+                ) && self.selected.as_ref() == Some(&chat.id)
+                {
+                    format!("Cached · {}", chat.topic)
+                } else {
+                    chat.topic.clone()
+                },
+            ));
+        div()
+            .on_drop(cx.listener(move |s, files: &ExternalPaths, _, cx| {
+                s.stage_files(&drop_id, files.paths().to_vec(), cx)
+            }))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_5()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(title)
+                    .gap_1()
+                    .when(
+                        self.selected.as_ref() == Some(&chat.id) && self.timeline.next.is_some(),
+                        |row| {
+                            row.child(
+                                Button::new("older")
+                                    .ghost()
+                                    .small()
+                                    .label(if self.timeline.loading_older {
+                                        "Loading…"
+                                    } else if self.timeline.older_error {
+                                        "Retry older"
+                                    } else {
+                                        "Older"
+                                    })
+                                    .on_click(cx.listener(|inbox, _, _, cx| inbox.older(cx))),
+                            )
+                        },
+                    )
+                    .child(
+                        Button::new("find-message")
+                            .ghost()
+                            .small()
+                            .label(if cfg!(target_os = "macos") {
+                                "Find  ⌘F"
+                            } else {
+                                "Find  Ctrl+F"
+                            })
+                            .tooltip("Find messages in this chat")
+                            .on_click(cx.listener(|inbox, _, window, cx| {
+                                inbox.show_panel(Panel::Find, window, cx)
+                            })),
+                    )
+                    .when(
+                        self.selected.as_ref() == Some(&chat.id)
+                            && !self.history.is_following_tail(),
+                        |row| {
+                            row.child(
+                                Button::new("latest")
+                                    .small()
+                                    .ghost()
+                                    .label("↓")
+                                    .tooltip("Jump to latest")
+                                    .on_click(cx.listener(|s, _, _, cx| s.jump_latest(cx))),
+                            )
+                        },
+                    )
+                    .child(toggle),
+            )
+            .when(
+                self.panel == Some(Panel::Find) && self.showing_thread(cx),
+                |v| v.child(self.find_bar(cx)),
+            )
+            .when_some(self.notice(Some(chat)), |view, text| {
+                view.child(
+                    div()
+                        .px_5()
+                        .pt_3()
+                        .text_color(theme.muted_foreground)
+                        .child(text),
+                )
+            })
+            .child(self.message_list(chat, cx))
+            .when(self.selected.as_ref() == Some(&chat.id), |view| {
+                view.children(
+                    self.drafts
+                        .get(&chat.id)
+                        .map(|draft| self.composer(chat, draft, cx)),
+                )
+            })
+    }
+
+    fn notice(&self, chat: Option<&Conversation>) -> Option<&'static str> {
+        match self.status {
+            Status::Preview => None,
+            Status::Failed(reason) if self.chats.is_empty() => Some(reason),
+            Status::Loading if self.chats.is_empty() => Some("Loading inbox…"),
+            _ if self.chats.is_empty() => Some("Your inbox is empty"),
+            _ if chat.map(|c| &c.id) != self.selected.as_ref() => {
+                Some("Press Enter in search or click a chat to open it.")
+            }
+            Status::Loading => Some("Loading messages…"),
+            Status::Failed(reason) => Some(reason),
+            _ if chat.is_some_and(|c| c.messages.is_empty()) => {
+                Some("No displayable messages on this page.")
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Render for Inbox {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let building = (!self.samples.is_empty()).then(Instant::now);
+        self.finish_prepend(window, cx);
+        self.check_dwell(window, cx);
+        if self.has_composer()
+            && let Some(id) = self.selected.clone()
+        {
+            self.draft(&id, window, cx);
+        }
+        let (chats, active) = self.visible(cx);
+        let theme = cx.theme();
+        let view = div()
+            .size_full()
+            .flex()
+            .text_sm()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
+                if s.panel == Some(Panel::Commands)
+                    && matches!(e.keystroke.key.as_str(), "up" | "down")
+                {
+                    s.move_command(e.keystroke.key == "up", cx);
+                    cx.stop_propagation();
+                }
+                if s.panel.is_some() && e.keystroke.key == "escape" {
+                    s.close_panel(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(Self::refresh))
+            .on_action(cx.listener(|inbox, _: &crate::Commands, window, cx| {
+                inbox.show_panel(Panel::Commands, window, cx)
+            }))
+            .on_action(cx.listener(|inbox, _: &crate::Preferences, window, cx| {
+                inbox.show_panel(Panel::Settings, window, cx)
+            }))
+            .on_action(cx.listener(|inbox, _: &crate::FindMessage, window, cx| {
+                inbox.show_panel(Panel::Find, window, cx)
+            }))
+            .on_action(cx.listener(|inbox, _: &crate::Latest, _, cx| inbox.jump_latest(cx)))
+            .on_action(cx.listener(|inbox, _: &FindChat, window, cx| {
+                inbox.close_panel(window, cx);
+                inbox.search.read(cx).focus_handle(cx).focus(window, cx);
+            }))
+            .on_action(cx.listener(|inbox, _: &NextChat, window, cx| inbox.step(false, window, cx)))
+            .on_action(
+                cx.listener(|inbox, _: &PreviousChat, window, cx| inbox.step(true, window, cx)),
+            )
+            .child(self.sidebar(&chats, active, cx));
+        let view = match self.panel {
+            Some(Panel::Commands) => view.child(self.command_palette(cx)),
+            Some(Panel::Settings) => view.child(self.preferences(cx)),
+            _ => match chats.get(active) {
+                Some(chat) => view.child(self.thread(chat, cx)),
+                None => view.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme.muted_foreground)
+                        .child(if self.chats.is_empty() {
+                            self.notice(None).unwrap_or("No chats")
+                        } else {
+                            "No matching chats"
+                        }),
+                ),
+            },
+        };
+        let view = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when(self.confirm_quit, |root| root.child(self.quit_notice(cx)))
+            .child(view.min_h_0().flex_1());
+        if let Some(start) = building {
+            let view_time = start.elapsed();
+            for sample in self.samples.drain(..) {
+                sample.report(view_time);
+            }
+        }
+        view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Inbox, Status};
+    use crate::{chat::Message, init, preview};
+    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn direct_reads_have_no_composer(cx: &mut TestAppContext) {
+        cx.update(init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.backend = Some(super::Backend::ReadOnlyRpc("unused".into()));
+                inbox.status = Status::Ready {
+                    thread_offline: false,
+                };
+                inbox.selected = Some("api".into());
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("thread").is_some());
+            assert!(window.try_find("composer").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn filtering_preserves_the_loaded_thread(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut history = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                for chat in &mut chats {
+                    chat.messages.clear();
+                }
+                chats[0].messages = (0..40)
+                    .map(|i| Message {
+                        author: "maya".into(),
+                        time: "09:00".into(),
+                        id: i + 1,
+                        body: format!("Line {i}"),
+                        ..Default::default()
+                    })
+                    .collect();
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.status = Status::Ready {
+                    thread_offline: false,
+                };
+                inbox.selected = Some("api".into());
+                inbox.history.reset(40);
+                inbox.history.set_follow_mode(super::FollowMode::Tail);
+                history = Some(inbox.history.clone());
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+        let history = history.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let initial = history.logical_scroll_top();
+            assert!(initial.item_ix > 0);
+            window.click("search", cx);
+            window.input("builds", cx);
+            assert_eq!(window.find("thread").label(), Some("forge #builds"));
+            window.press("escape", cx);
+            assert_eq!(window.find("thread").label(), Some("forge #api"));
+            assert_eq!(history.logical_scroll_top().item_ix, initial.item_ix);
+        })
+        .unwrap();
+    }
+}

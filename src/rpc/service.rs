@@ -1,0 +1,199 @@
+//! Only this module starts the Go helper. All chat traffic uses the same RPC socket interface.
+use super::*;
+use std::{
+    fs::{self, DirBuilder, Permissions},
+    io::{IsTerminal, Read},
+    os::{
+        fd::OwnedFd,
+        unix::fs::{DirBuilderExt, PermissionsExt},
+    },
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use wait_timeout::ChildExt;
+
+fn profile() -> Result<PathBuf, &'static str> {
+    let path = std::env::home_dir()
+        .ok_or("Cannot find home directory.")?
+        .join(".keycap");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&path)
+        .map_err(|_| "Cannot create ~/.keycap.")?;
+    let meta = fs::symlink_metadata(&path).map_err(|_| "Cannot inspect ~/.keycap.")?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err("~/.keycap must be a private directory (0700).");
+    }
+    Ok(path)
+}
+
+fn command(home: &Path, mode: &str, socket: &Path) -> Result<Command, &'static str> {
+    // Packaged builds always use their own helper, even on the build machine.
+    #[cfg(keycap_bundled)]
+    let helper = std::env::current_exe()
+        .map_err(|_| "Cannot locate the Keycap executable.")?
+        .with_file_name("keycap-service");
+    #[cfg(not(keycap_bundled))]
+    let helper = concat!(env!("OUT_DIR"), "/keycap-service");
+    let mut command = Command::new(helper);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env(
+            "KEYBASE_RUN_MODE",
+            if mode == "check" { "devel" } else { "prod" },
+        )
+        .env("TMPDIR", socket.parent().unwrap())
+        .current_dir(home)
+        .arg(mode)
+        .arg(socket);
+    Ok(command)
+}
+
+fn runtime() -> Result<tempfile::TempDir, &'static str> {
+    tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|_| "Cannot create private service directory.")
+}
+
+pub fn login() -> Result<(), &'static str> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err("Run --login in an interactive terminal.");
+    }
+    let dir = runtime()?;
+    let mut cmd = command(&profile()?, "login", &dir.path().join("rpc"))?;
+    if let Some(term) = std::env::var_os("TERM") {
+        cmd.env("TERM", term);
+    }
+    eprintln!("Keycap uses a separate Keybase device and stores device secrets in ~/.keycap.");
+    let status = cmd
+        .status()
+        .map_err(|_| "Could not start the login helper.")?;
+    if !status.success() {
+        return Err("Keycap login did not finish.");
+    }
+    println!("Run keycap --standalone to open this profile.");
+    Ok(())
+}
+
+pub struct Service {
+    child: Child,
+    control: UnixStream,
+    runtime: tempfile::TempDir,
+}
+
+impl Service {
+    pub fn start() -> Result<Self, &'static str> {
+        Self::launch(Some(profile()?))
+    }
+
+    fn launch(home: Option<PathBuf>) -> Result<Self, &'static str> {
+        let runtime = runtime()?;
+        let (mode, home) = match home.as_deref() {
+            Some(home) => ("serve", home),
+            None => ("check", runtime.path()),
+        };
+        let (control, peer) = UnixStream::pair().map_err(|_| TRANSPORT)?;
+        let child = command(home, mode, &runtime.path().join("rpc"))?
+            .stdin(Stdio::from(OwnedFd::from(peer)))
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(|_| "Could not start the managed service.")?;
+        let mut service = Self {
+            child,
+            control,
+            runtime,
+        };
+        // Go signals after binding a private listener and initializing the chat server.
+        service
+            .control
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .map_err(|_| TRANSPORT)?;
+        let mut ready = [0];
+        if service.control.read_exact(&mut ready).is_err() || ready != [1] {
+            return Err(
+                "Managed service failed to start. Check the terminal and run --login if needed.",
+            );
+        }
+        Ok(service)
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.runtime.path().join("rpc")
+    }
+
+    fn shutdown(&mut self) -> Result<(), &'static str> {
+        let _ = self.control.shutdown(std::net::Shutdown::Both);
+        match self.child.wait_timeout(Duration::from_secs(5)) {
+            Ok(Some(status)) if status.success() => Ok(()),
+            Ok(Some(_)) => Err("The managed service exited unsuccessfully."),
+            _ => {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                Err("Could not shut down the managed service cleanly.")
+            }
+        }
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none()
+            && let Err(error) = self.shutdown()
+        {
+            eprintln!("{error}");
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Account {
+    registered: bool,
+    logged_in: bool,
+}
+
+async fn probe(path: PathBuf, start: Instant) -> Result<(), &'static str> {
+    let mut socket = Async::<UnixStream>::connect(path)
+        .await
+        .map_err(|_| TRANSPORT)?;
+    let bytes = call(
+        &mut socket,
+        1,
+        "keybase.1.config.getCurrentStatus",
+        json!({"sessionID":0}),
+    )
+    .await?;
+    let status: Account = reply(1, &bytes)?;
+    if status.registered || status.logged_in {
+        return Err("Expected an empty service profile.");
+    }
+    println!(
+        "Service started, signed out ({:.2} ms)",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    let bytes = inbox(&mut socket, 2).await?;
+    if !matches!(reply::<IgnoredAny>(2, &bytes), Err(SIGNED_OUT)) {
+        return Err("Expected SCLoginRequired from the chat service.");
+    }
+    println!("Inbox returned SCLoginRequired (201)");
+    updates::register(&mut socket).await?;
+    println!("Chat notifications registered");
+    Ok(())
+}
+
+pub fn check() -> Result<(), &'static str> {
+    let start = Instant::now();
+    let mut service = Service::launch(None)?;
+    futures_lite::future::block_on(futures_lite::future::or(
+        probe(service.path(), start),
+        async {
+            async_io::Timer::after(Duration::from_secs(10)).await;
+            Err("Timed out checking the managed service.")
+        },
+    ))?;
+    service.shutdown()
+}

@@ -1,0 +1,35 @@
+# Local release builds
+
+Run `scripts/package-release.sh` from the repository on each target OS.
+Install the [build prerequisites](../README.md#build) and Python 3.
+The script writes the archive to `target/dist/`. It includes both the Rust
+client and its matching Go helper. Keep the executables together.
+
+On macOS, unzip the archive and move Keycap.app to Applications.
+The app has an ad hoc signature for local testing. Public distribution
+still needs Developer ID signing and notarization.
+
+On Linux, extract the archive and run `keycap/bin/keycap`. To use the
+desktop launcher, install both binaries in the same directory on your
+desktop session's PATH and copy `keycap/share/applications/keycap.desktop`
+to `~/.local/share/applications/`. The binaries use the system libraries
+and Vulkan driver on the target machine.
+
+Check the extracted package without logging in.
+
+```sh
+# macOS
+Keycap.app/Contents/MacOS/keycap --service-check
+
+# Linux
+keycap/bin/keycap --service-check
+```
+
+Launching the app normally connects to a running Keybase service.
+For a separate device, run the packaged executable from a terminal
+with [the managed service flags](../README.md#run-without-a-keybase-installation).
+
+The packaging script sets `KEYCAP_BUNDLED_SERVICE=1` for its Cargo build.
+Packaged binaries locate the helper next to the executable. Run
+`cargo build --locked --release` again to use the normal build-directory
+helper with `target/release/keycap`.

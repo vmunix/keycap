@@ -1,0 +1,91 @@
+# Keycap service
+
+All modes use the same Rust chat model and MessagePack RPC client.
+The UI sends requests through [Backend](src/backend.rs). The installed
+and managed services differ only in how Keycap obtains the socket.
+The read-only mode disables subscriptions, message actions, media and previews.
+
+## Managed lifecycle
+
+The default Cargo feature builds [the helper](service/main.go) with
+Go’s production tag. [go.mod](service/go.mod) pins the Keybase service
+to [f60f2ff97e35](https://github.com/keybase/client/tree/f60f2ff97e35/go).
+Cargo puts the helper in its build directory. Copying the Rust binary
+alone will break the managed modes. [Release packages](packaging/README.md)
+put the matching helper beside the app executable. Build on each target OS.
+
+- `--service-check` starts a development profile under a private temporary
+  directory. It skips login and background sync. The check requires an
+  unregistered, signed-out device, an inbox error of `SCLoginRequired`
+  (201), and successful notification registration.
+- `--login` runs Keybase’s login engine and terminal prompts in the Go
+  helper. The helper checks for an active device before reporting success.
+  It uses the production service and can provision a new device.
+- `--standalone` opens the persistent profile in `~/.keycap`. The Go
+  service takes Keybase’s profile lock and runs its normal background
+  operations, including login, synchronization and account maintenance.
+  Upstream also starts its local HTTP listener. Keycap exposes only chat.
+
+Keycap creates its profile directory with mode 0700. It clears the child
+environment and pins the home directory. A custom home alone would still
+share the [production keychain name](https://github.com/keybase/client/blob/f60f2ff97e35/go/libkb/env.go#L1744-L1772).
+The helper forces Keybase’s file store on both platforms. It does not
+import your existing device or require the Keybase executable.
+
+The helper signals readiness over a private control socket. Chat RPC uses
+a separate Unix socket in a private temporary directory. Closing the
+control socket stops the listener, including when the parent exits
+unexpectedly. On normal quit Keycap waits for the helper and removes the
+temporary directory. The device profile persists.
+
+## Messaging
+
+The Rust client uses [framed MessagePack](https://github.com/keybase/client/blob/f60f2ff97e35/shared/docs/communication.md)
+and [Keybase’s local chat protocol](https://github.com/keybase/client/blob/f60f2ff97e35/protocol/avdl/chat1/local.avdl).
+Each request owns a connection. Cancelling a read drops that connection.
+The notification subscription has its own connection. Registration
+precedes the initial inbox read. Refresh restarts a stopped listener.
+
+Reads use `getInboxAndUnboxUILocal` and `getThreadLocal`. Sending first
+resolves the selected conversation ID with `getInboxAndUnboxLocal`.
+Keycap uses its exact triple, name and visibility in a blocking `postLocal`
+call. Only a positive message ID confirms delivery. A lost reply leaves
+the draft in memory. Keycap never retries a post automatically.
+
+File sends use blocking `postFileAttachmentLocal` with the resolved
+conversation ID, name and visibility. Keycap passes the service a private
+snapshot path. It waits for a nonzero message ID before posting the next
+file. A versioned batch tag and position in attachment metadata let
+Keycap group pictures without changing individual message IDs.
+
+History requests use `markAsRead: false`. In live mode, a separate
+`markAsReadLocal` call advances the read position after one second at the
+bottom of a focused chat. The request specifies the message ID visible
+when the timer started. The service owns synchronization. Opted-in sender
+badges use `keybase.1.avatars.loadUserAvatars` and the service avatar cache.
+
+Older pages use the opaque
+pagination cursor. A refresh can span several pages to reach a saved
+message ID. Keycap reads the account name from `getCurrentStatus` to
+show actions on your own messages. Media downloads use
+`DownloadAttachmentLocal` and stream callbacks on a separate socket.
+
+## Verification
+
+The following optional test registers for notifications, lists a signed-in
+inbox, resolves the first conversation and peeks at its thread. It prints
+timings and sends no messages. Set `KEYCAP_TEST_CHANNEL` to a unique
+channel name without the leading # to measure that chat and one older
+page if available.
+
+```sh
+KEYCAP_TEST_SOCKET="$HOME/Library/Caches/Keybase/keybased.sock" \
+  cargo test --locked signed_in_reads -- --ignored --nocapture
+```
+
+Before distribution, test provisioning and restart with a disposable
+account, delivery between two devices, and coexistence with the stock
+app. Check [legacy KBFS chats](https://github.com/keybase/client/blob/f60f2ff97e35/go/chat/tlf.go#L38-L46)
+separately. They can depend on the filesystem service. Public distribution still
+needs platform signing, an update path and a review of upstream licenses
+and notices.

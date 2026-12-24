@@ -1,0 +1,218 @@
+//! Notifications are hints. Re-read the affected thread without displaying event payloads.
+use super::*;
+
+use crate::chat::Change;
+
+#[derive(Deserialize)]
+struct Event {
+    activity: Option<Activity>,
+}
+#[derive(Deserialize)]
+struct Activity {
+    #[serde(rename = "incomingMessage")]
+    incoming: Option<Incoming>,
+}
+#[derive(Deserialize)]
+struct Incoming {
+    #[serde(rename = "convID", with = "serde_bytes")]
+    id: Vec<u8>,
+}
+
+// Notifications can include a fourth field with tracing tags.
+#[derive(Deserialize)]
+struct Notification(u8, String, [Event; 1], #[serde(default)] Option<IgnoredAny>);
+
+fn notification(frame: &[u8]) -> Result<Option<Change>, &'static str> {
+    let Notification(2, method, [event], _tags) =
+        rmp_serde::from_slice(frame).map_err(|_| INVALID)?
+    else {
+        return Err(INVALID);
+    };
+    Ok(match method.as_str() {
+        "chat.1.NotifyChat.NewChatActivity" => {
+            Some(match event.activity.and_then(|a| a.incoming) {
+                Some(msg) => Change::Thread(hex::encode(msg.id)),
+                None => Change::Resync,
+            })
+        }
+        "chat.1.NotifyChat.ChatInboxStale"
+        | "chat.1.NotifyChat.ChatThreadsStale"
+        | "chat.1.NotifyChat.ChatInboxSynced" => Some(Change::Resync),
+        "chat.1.NotifyChat.ChatJoinedConversation" | "chat.1.NotifyChat.ChatLeftConversation" => {
+            Some(Change::Inbox)
+        }
+        _ => None,
+    })
+}
+
+pub async fn mark_read(path: &Path, id: &str, through: u32) -> Result<(), &'static str> {
+    let mut socket = Async::<UnixStream>::connect(path)
+        .await
+        .map_err(|_| TRANSPORT)?;
+    write_read_position(&mut socket, id, through).await
+}
+
+async fn write_read_position(
+    socket: &mut Async<UnixStream>,
+    id: &str,
+    through: u32,
+) -> Result<(), &'static str> {
+    #[derive(Serialize)]
+    struct Mark {
+        #[serde(rename = "conversationID", with = "serde_bytes")]
+        conversation: Vec<u8>,
+        #[serde(rename = "msgID")]
+        message: u32,
+        #[serde(rename = "forceUnread")]
+        force_unread: bool,
+    }
+    // An omitted msgID lets the service pick a newer, potentially unseen message.
+    let frame = call(
+        socket,
+        1,
+        "chat.1.local.markAsReadLocal",
+        Mark {
+            conversation: hex::decode(id).map_err(|_| INVALID)?,
+            message: through,
+            force_unread: false,
+        },
+    )
+    .await?;
+    reply::<IgnoredAny>(1, &frame)?;
+    Ok(())
+}
+
+pub async fn listen(
+    path: &Path,
+    events: async_channel::Sender<Change>,
+) -> Result<(), &'static str> {
+    let mut socket = Async::<UnixStream>::connect(path)
+        .await
+        .map_err(|_| TRANSPORT)?;
+    subscribe(&mut socket, events).await
+}
+
+async fn subscribe(
+    socket: &mut Async<UnixStream>,
+    events: async_channel::Sender<Change>,
+) -> Result<(), &'static str> {
+    register(socket).await?;
+    events.send(Change::Resync).await.map_err(|_| TRANSPORT)?;
+    loop {
+        let frame = read_frame(socket).await?;
+        if let Some(change) = notification(&frame)? {
+            events.send(change).await.map_err(|_| TRANSPORT)?;
+        }
+    }
+}
+
+pub(super) async fn register(socket: &mut Async<UnixStream>) -> Result<(), &'static str> {
+    let mut frame = call(
+        socket,
+        1,
+        "keybase.1.notifyCtl.setNotifications",
+        json!({"channels":{"chat":true}}),
+    )
+    .await?;
+    // The service enables notifications before writing its acknowledgement.
+    // A refresh on acknowledgement covers any intervening activity.
+    loop {
+        if let Ok((1, 1, error, _)) =
+            rmp_serde::from_slice::<(u8, u32, Option<Status>, IgnoredAny)>(&frame)
+        {
+            if error.is_some() {
+                return Err("Could not subscribe to chat updates.");
+            }
+            break;
+        }
+        notification(&frame)?;
+        frame = read_frame(socket).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_lite::future::block_on;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn mark_read_targets_only_the_displayed_conversation_and_message() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let len: usize = rmp_serde::from_read(&mut peer).unwrap();
+            let mut frame = vec![0; len];
+            peer.read_exact(&mut frame).unwrap();
+            #[derive(Deserialize)]
+            struct Args {
+                #[serde(rename = "conversationID")]
+                id: serde_bytes::ByteBuf,
+                #[serde(rename = "msgID")]
+                through: u32,
+                #[serde(rename = "forceUnread")]
+                force: bool,
+            }
+            let (kind, seq, method, [arg]): (u8, u32, String, [Args; 1]) =
+                rmp_serde::from_slice(&frame).unwrap();
+            assert_eq!(kind, 0);
+            assert_eq!(method, "chat.1.local.markAsReadLocal");
+            assert_eq!(arg.id.as_ref(), [0xde, 0xad]);
+            assert_eq!(arg.through, 42);
+            assert!(!arg.force);
+            let data = rmp_serde::to_vec(&json!([1,seq,null,{"offline":false}])).unwrap();
+            peer.write_all(&rmp_serde::to_vec(&data.len()).unwrap())
+                .unwrap();
+            peer.write_all(&data).unwrap();
+        });
+        block_on(write_read_position(
+            &mut Async::new(client).unwrap(),
+            "dead",
+            42,
+        ))
+        .unwrap();
+        server.join().unwrap();
+        let read_only = crate::backend::Backend::ReadOnlyRpc("unused".into());
+        assert_eq!(
+            block_on(read_only.mark_read("dead", 42)),
+            Err("Direct RPC is read-only.")
+        );
+    }
+
+    #[test]
+    fn registration_covers_early_events_and_routes_later_messages() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let len: usize = rmp_serde::from_read(&mut peer).unwrap();
+            let mut frame = vec![0; len];
+            peer.read_exact(&mut frame).unwrap();
+            let request: serde_json::Value = rmp_serde::from_slice(&frame).unwrap();
+            assert_eq!(
+                request,
+                json!([0,1,"keybase.1.notifyCtl.setNotifications",[{"channels":{"chat":true}}]])
+            );
+            for event in [
+                json!([2, "chat.1.NotifyChat.ChatInboxStale", [{}]]),
+                json!([1, 1, null, null]),
+                json!([2, "chat.1.NotifyChat.ChatTypingUpdate", [{}]]),
+                json!([2,"chat.1.NotifyChat.NewChatActivity",[{"activity":{"incomingMessage":{"convID":[171,205],"message":{"text":"ignored"}}}}],{}]),
+                json!([2, "chat.1.NotifyChat.ChatJoinedConversation", [{}]]),
+            ] {
+                let bytes = rmp_serde::to_vec(&event).unwrap();
+                peer.write_all(&rmp_serde::to_vec(&bytes.len()).unwrap())
+                    .unwrap();
+                peer.write_all(&bytes).unwrap();
+            }
+        });
+        let (tx, rx) = async_channel::unbounded();
+        let mut stream = Async::new(client).unwrap();
+        assert_eq!(block_on(subscribe(&mut stream, tx)), Err(TRANSPORT));
+        server.join().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Change::Resync)));
+        let changed = rx.try_recv().unwrap();
+        assert!(changed.affects("abcd"));
+        assert!(!changed.affects("other"));
+        assert!(matches!(rx.try_recv(), Ok(Change::Inbox)));
+        assert!(rx.is_empty());
+    }
+}

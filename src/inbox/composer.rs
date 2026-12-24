@@ -1,0 +1,569 @@
+mod files;
+use super::{
+    Inbox, Status,
+    actions::{Mode, Target},
+};
+use crate::{
+    chat::{Conversation, Page, Request, UNCONFIRMED},
+    timing::Sample,
+    worker::Pending,
+};
+use gpui_kit::{
+    component::{
+        ActiveTheme, Disableable, Sizable,
+        button::{Button, ButtonVariants},
+        input::{InputEvent, Textarea, TextareaState},
+    },
+    prelude::*,
+    *,
+};
+
+pub(super) struct Draft {
+    pub(super) input: Entity<TextareaState>,
+    _submit: Subscription,
+    enter_sends: bool,
+    pub(super) sending: Option<Pending>,
+    pub(super) target: Option<Target>,
+    failure: Option<&'static str>,
+    action_failure: Option<&'static str>,
+    files: files::Files,
+    has_text: bool,
+    slash: bool,
+}
+
+fn hint(enter_sends: bool) -> &'static str {
+    if enter_sends {
+        "Enter to send · Shift+Enter for a new line"
+    } else if cfg!(target_os = "macos") {
+        "Message · ⌘Enter to send"
+    } else {
+        "Message · Ctrl+Enter to send"
+    }
+}
+
+impl Draft {
+    pub(super) fn discard_files(&mut self) {
+        self.files = Default::default();
+    }
+
+    pub(super) fn composing_response(&self) -> bool {
+        matches!(
+            self.target.as_ref().map(|t| t.mode),
+            Some(Mode::Reply | Mode::Edit)
+        )
+    }
+
+    fn editing(&self) -> bool {
+        matches!(self.target.as_ref().map(|t| t.mode), Some(Mode::Edit))
+    }
+
+    pub(super) fn label(&self) -> Option<&'static str> {
+        if self.sending.is_some() {
+            Some("Sending…")
+        } else if let Some(reason) = self.failure {
+            Some(if reason == UNCONFIRMED {
+                "Unconfirmed"
+            } else {
+                "Not sent"
+            })
+        } else if self.editing() {
+            Some("Editing")
+        } else if self.composing_response() {
+            Some("Reply")
+        } else if self.has_text || !self.files.empty() {
+            Some("Draft")
+        } else if self.action_failure.is_some() {
+            Some("Check action")
+        } else {
+            None
+        }
+    }
+
+    fn update_flags(&mut self, text: &str) -> bool {
+        let has_text = !text.trim().is_empty();
+        let slash = text.starts_with('/');
+        let changed = self.has_text != has_text || self.slash != slash;
+        self.has_text = has_text;
+        self.slash = slash;
+        if !has_text && self.files.empty() {
+            self.failure = None;
+        }
+        changed
+    }
+
+    // GPUI suppresses Change events for programmatic replacements.
+    pub(super) fn replace(&mut self, text: &str, window: &mut Window, cx: &mut App) {
+        self.update_flags(text);
+        self.input
+            .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+    }
+
+    fn finish(
+        &mut self,
+        sent_body: Option<&str>,
+        result: Result<Page, &'static str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.sending = None;
+        let failure = match result {
+            Ok(Page::Sent) => None,
+            Err(reason) => Some(reason),
+            _ => unreachable!("expected a send result"),
+        };
+        let Some(body) = sent_body else {
+            self.action_failure = failure;
+            return;
+        };
+        self.failure = failure;
+        if self.failure.is_none() && self.input.read(cx).value().as_ref() == body {
+            self.target = None;
+            self.replace("", window, cx);
+        }
+    }
+}
+
+impl Inbox {
+    pub(super) fn draft(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> &Draft {
+        let enter_sends = self.settings.enter_sends;
+        let draft =
+            self.drafts.entry(id.to_owned()).or_insert_with(|| {
+                let input = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(2, 6)
+                        .submit_on_enter(enter_sends)
+                        .placeholder(hint(enter_sends))
+                });
+                let id = id.to_owned();
+                let submit =
+                    cx.subscribe_in(&input, window, move |inbox, input, event, window, cx| {
+                        match event {
+                            InputEvent::PressEnter { secondary, shift }
+                                if *secondary || (inbox.settings.enter_sends && !shift) =>
+                            {
+                                inbox.send(&id, window, cx)
+                            }
+                            InputEvent::Change => {
+                                let Some(draft) = inbox.drafts.get_mut(&id) else {
+                                    return;
+                                };
+                                if draft.update_flags(&input.read(cx).value()) {
+                                    cx.notify();
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                Draft {
+                    input,
+                    _submit: submit,
+                    enter_sends,
+                    sending: None,
+                    target: None,
+                    failure: None,
+                    action_failure: None,
+                    files: Default::default(),
+                    has_text: false,
+                    slash: false,
+                }
+            });
+        if draft.enter_sends != enter_sends {
+            draft.enter_sends = enter_sends;
+            draft.input.update(cx, |input, cx| {
+                input.set_submit_on_enter(enter_sends, cx);
+                input.set_placeholder(hint(enter_sends), window, cx);
+            });
+        }
+        draft
+    }
+
+    // A file draft and a message action cannot share a send target.
+    pub(super) fn can_act(&self, id: &str, draft: &Draft) -> bool {
+        self.ready_to_post(id, draft) && draft.files.empty()
+    }
+
+    fn ready_to_post(&self, id: &str, draft: &Draft) -> bool {
+        matches!(
+            self.status,
+            Status::Ready {
+                thread_offline: false
+            }
+        ) && !self.inbox_offline
+            && self.selected.as_deref() == Some(id)
+            && self.has_composer()
+            && draft.sending.is_none()
+            && draft.files.staging.is_none()
+    }
+
+    fn can_send(&self, id: &str, draft: &Draft) -> bool {
+        self.ready_to_post(id, draft)
+            && (draft.files.error.is_none() || draft.composing_response())
+            && (draft.target.is_none() || (draft.files.empty() && draft.composing_response()))
+            && (draft.has_text || !draft.files.empty())
+            && (!draft.slash || draft.editing())
+    }
+
+    fn send(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts.get(id) else {
+            return;
+        };
+        if !self.can_send(id, draft) {
+            return;
+        }
+        let body = draft.input.read(cx).value();
+        if !draft.files.empty() {
+            self.upload_next(id, body, window, cx);
+            return;
+        }
+        if body.trim().is_empty() {
+            return;
+        }
+        let request = if let Some(target) = &draft.target {
+            let Some(request) = target.request(id, body.to_string()) else {
+                return;
+            };
+            request
+        } else {
+            Request::Send {
+                id: id.to_owned(),
+                body: body.to_string(),
+            }
+        };
+        self.dispatch(id, request, Some(body), window, cx);
+    }
+
+    pub(super) fn dispatch(
+        &mut self,
+        id: &str,
+        request: Request,
+        body: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let uploading = matches!(request, Request::Upload { .. });
+        let sample = Sample::start(&request);
+        let draft = self.drafts.get_mut(id).unwrap();
+        let id = id.to_owned();
+        if body.is_some() {
+            draft.failure = None;
+            draft.files.error = None;
+        } else {
+            draft.action_failure = None;
+        }
+        let backend = self.backend.clone().expect("live composer");
+        draft.sending = Some(Pending::start(
+            cx,
+            |tx| async move {
+                let _ = tx.try_send(backend.request(request, sample).await);
+            },
+            |rx, cx| {
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Ok((result, sample)) = rx.recv().await {
+                        let _ = this.update_in(cx, |inbox, window, cx| {
+                            inbox.samples.extend(sample);
+                            let draft = inbox.drafts.get_mut(&id).unwrap();
+                            let confirmed = uploading && matches!(result, Ok(Page::Sent));
+                            draft.finish(body.as_deref(), result, window, cx);
+                            if confirmed && draft.files.confirm_first(cx) {
+                                // Only the first file carries the caption. A successful post
+                                // advances this draft even if another chat is now selected.
+                                inbox.upload_next(&id, "".into(), window, cx);
+                                return;
+                            }
+                            // A lost reply does not mean the service rejected the send.
+                            inbox.reload(inbox.selected.as_ref() == Some(&id), cx);
+                            cx.notify();
+                        });
+                    }
+                })
+            },
+        ));
+        cx.notify();
+    }
+
+    pub fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.drafts.values().any(|draft| draft.sending.is_some()) {
+            self.confirm_quit = true;
+            cx.notify();
+            return false;
+        }
+        self.save_session();
+        true
+    }
+
+    pub(super) fn quit_notice(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .bg(cx.theme().muted)
+            .child(
+                div().flex_1().child(
+                    "A send was pending. Quitting can interrupt delivery and discards drafts.",
+                ),
+            )
+            .child(
+                Button::new("stay")
+                    .label("Stay")
+                    .on_click(cx.listener(|inbox, _, _, cx| {
+                        inbox.confirm_quit = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("quit-now")
+                    .label("Quit anyway")
+                    .on_click(cx.listener(|inbox, _, _, cx| {
+                        inbox.save_session();
+                        cx.quit();
+                    })),
+            )
+    }
+
+    pub(super) fn composer(
+        &self,
+        chat: &Conversation,
+        draft: &Draft,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let id = chat.id.clone();
+        let sending = draft.sending.is_some();
+        let paste_chat = chat.id.clone();
+        let view = cx.weak_entity();
+        let button = Button::new("send")
+            .primary()
+            .label(if sending {
+                "Sending…"
+            } else if draft.editing() {
+                "Save edit"
+            } else {
+                "Send"
+            })
+            .disabled(!self.can_send(&id, draft))
+            .on_click(cx.listener(move |inbox, _, window, cx| inbox.send(&id, window, cx)));
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .children(self.file_tray(chat, draft, cx))
+            .when_some(draft.target.as_ref(), |view, target| {
+                view.child(self.action_panel(chat, draft, target, cx))
+            })
+            .when(draft.slash && !draft.editing(), |view| {
+                view.child("Keybase runs slash commands. Add a leading space to send this as text.")
+            })
+            .when_some(draft.action_failure, |view, reason| {
+                let id = chat.id.clone();
+                let notice = if reason == UNCONFIRMED {
+                    "Action unconfirmed. Check the chat before trying again.".to_owned()
+                } else {
+                    format!("Message action failed. {reason}")
+                };
+                view.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(theme.danger)
+                                .child(notice),
+                        )
+                        .child(
+                            Button::new("dismiss-action-error")
+                                .small()
+                                .ghost()
+                                .label("Dismiss")
+                                .on_click(cx.listener(move |inbox, _, _, cx| {
+                                    if let Some(draft) = inbox.drafts.get_mut(&id) {
+                                        draft.action_failure = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+            })
+            .when_some(draft.failure, |view, reason| {
+                view.child(div().text_sm().text_color(theme.danger).child(reason))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_2()
+                    .child(self.attach_button(chat, draft, cx))
+                    .child(
+                        div()
+                            .id("composer")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Textarea::new(&draft.input)
+                                    .aria_label("Message")
+                                    .readonly(sending)
+                                    .on_paste(move |item, _, cx| {
+                                        let Some(files) = files::pasted(item) else {
+                                            return false;
+                                        };
+                                        let _ = view
+                                            .update(cx, |s, cx| s.stage(&paste_chat, files, cx));
+                                        true
+                                    }),
+                            ),
+                    )
+                    .child(button),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{chat::Page, inbox::Inbox, init, preview};
+    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn action_errors_are_visible_without_changing_draft_delivery(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.selected = Some("api".into());
+                inbox.draft("api", window, cx);
+                let draft = inbox.drafts.get_mut("api").unwrap();
+                draft.replace("pending", window, cx);
+                draft.finish(None, Err("Unavailable"), window, cx);
+                assert_eq!(draft.label(), Some("Draft"));
+                draft.finish(Some("pending"), Err(crate::chat::UNCONFIRMED), window, cx);
+                draft.finish(None, Ok(Page::Sent), window, cx);
+                assert_eq!(draft.action_failure, None);
+                assert_eq!(draft.label(), Some("Unconfirmed"));
+                draft.finish(None, Err("Unavailable"), window, cx);
+                assert_eq!(draft.action_failure, Some("Unavailable"));
+                assert_eq!(draft.label(), Some("Unconfirmed"));
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("dismiss-action-error").visible());
+            window.click("dismiss-action-error", cx);
+            let draft = &entity.unwrap().read(cx).drafts["api"];
+            assert_eq!(draft.action_failure, None);
+            assert_eq!(draft.label(), Some("Unconfirmed"));
+            assert_eq!(draft.input.read(cx).value(), "pending");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn delivery_confirmation_only_clears_the_original_unchanged_text(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                for (id, body) in [("api", "first"), ("builds", "second")] {
+                    inbox.draft(id, window, cx).input.update(cx, |input, cx| {
+                        input.set_value(body, window, cx);
+                    });
+                }
+                inbox.selected = Some("builds".into());
+                let first = inbox.drafts.get_mut("api").unwrap();
+                // Toggling a reaction or confirming deletion never consumes the text draft.
+                first.finish(None, Ok(Page::Sent), window, cx);
+                assert_eq!(first.input.read(cx).value(), "first");
+                first.finish(Some("first"), Err("No connection"), window, cx);
+                assert_eq!(first.label(), Some("Not sent"));
+                first.finish(Some("first"), Err(crate::chat::UNCONFIRMED), window, cx);
+                assert_eq!(first.label(), Some("Unconfirmed"));
+                assert_eq!(first.input.read(cx).value(), "first");
+                first.finish(Some("older"), Ok(Page::Sent), window, cx);
+                assert_eq!(first.input.read(cx).value(), "first");
+                first.finish(Some("first"), Ok(Page::Sent), window, cx);
+                assert!(first.input.read(cx).value().is_empty());
+                assert_eq!(inbox.drafts["builds"].input.read(cx).value(), "second");
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn enter_respects_the_preference_in_existing_drafts(cx: &mut TestAppContext) {
+        cx.update(init);
+        for plain in [true, false] {
+            let mut entity = None;
+            let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+                let view = cx.new(|cx| {
+                    let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                    inbox.backend = Some(crate::backend::Backend::Live("unused".into()));
+                    inbox.status = super::Status::Ready {
+                        thread_offline: false,
+                    };
+                    inbox.selected = Some("api".into());
+                    inbox.settings.enter_sends = !plain;
+                    inbox.draft("api", window, cx);
+                    inbox.settings.enter_sends = plain;
+                    inbox
+                });
+                entity = Some(view.clone());
+                Root::new(view, window, cx)
+            });
+            let view = entity.unwrap();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.click("composer", cx);
+                window.input("hello", cx);
+                window.press("shift-enter", cx);
+            })
+            .unwrap();
+            cx.update_window(handle.into(), |_, window, cx| {
+                let draft = &view.read(cx).drafts["api"];
+                assert!(draft.sending.is_none() && draft.failure.is_none());
+                assert_eq!(draft.input.read(cx).value(), "hello\n");
+                window.press("enter", cx);
+            })
+            .unwrap();
+            if !plain {
+                cx.update_window(handle.into(), |_, window, cx| {
+                    let draft = &view.read(cx).drafts["api"];
+                    assert!(draft.sending.is_none() && draft.failure.is_none());
+                    assert_eq!(draft.input.read(cx).value(), "hello\n\n");
+                    window.press(
+                        if cfg!(target_os = "macos") {
+                            "cmd-enter"
+                        } else {
+                            "ctrl-enter"
+                        },
+                        cx,
+                    );
+                })
+                .unwrap();
+            }
+            cx.read(|cx| {
+                let draft = &view.read(cx).drafts["api"];
+                assert!(draft.sending.is_some() || draft.failure.is_some());
+                assert_eq!(
+                    draft.input.read(cx).value(),
+                    if plain { "hello\n" } else { "hello\n\n" }
+                );
+            });
+        }
+    }
+}

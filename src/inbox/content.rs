@@ -1,0 +1,381 @@
+use super::Inbox;
+use crate::{
+    chat::Message,
+    content::{self, Block, Link},
+};
+use gpui_kit::{
+    base::{SelectableText, TextView},
+    component::{ActiveTheme, InteractiveElementExt as _, Sizable, button::Button, label::Label},
+    prelude::*,
+    *,
+};
+use std::{ops::Range, sync::LazyLock};
+use syntect::{
+    easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet, util::LinesWithEndings,
+};
+
+type Highlights = Vec<(Range<usize>, HighlightStyle)>;
+
+impl Inbox {
+    pub(super) fn message_content(&self, msg: &Message, cx: &App) -> impl IntoElement + use<> {
+        let settings = &self.settings;
+        let blocks = if settings.code_blocks {
+            content::blocks(&msg.body)
+        } else {
+            vec![Block::Prose(&msg.body)]
+        };
+        let mut view = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0()
+            .when(!settings.font_family.is_empty(), |view| {
+                view.font_family(settings.font_family.clone())
+            });
+        for (i, block) in blocks.into_iter().enumerate() {
+            // Give each fence an independent scroll position and copy target.
+            let row = div().id(("part", i)).test_support().min_w_0();
+            view = view.child(match block {
+                Block::Code { language, source } => row.child(snippet(
+                    language,
+                    source,
+                    settings.syntax,
+                    settings.diffs,
+                    cx,
+                )),
+                Block::Prose(text) => {
+                    let links = if settings.links {
+                        content::links(text, &settings.repository)
+                    } else {
+                        Vec::new()
+                    };
+                    if links.is_empty() {
+                        row.child(Label::new(text.to_owned()).selectable(true))
+                    } else if aligned(text) {
+                        // TextView collapses whitespace. Keep the original log selectable
+                        // and put its clickable references on a separate line.
+                        let targets = links.iter().enumerate().map(|(i, link)| {
+                            let url = link.url.clone();
+                            Button::new(("log-link", i))
+                                .xsmall()
+                                .label(text[link.range.clone()].to_owned())
+                                .on_click(move |_, _, cx| cx.open_url(url.as_str()))
+                        });
+                        row.child(SelectableText::new("log", text.to_owned()).in_paint_order())
+                            .child(div().flex().flex_wrap().gap_1().children(targets))
+                    } else {
+                        row.child(
+                            TextView::html("links", linked_text(text, &links)).selectable(true),
+                        )
+                    }
+                }
+            });
+        }
+        view
+    }
+}
+
+fn aligned(text: &str) -> bool {
+    text.contains("  ") || text.contains('\t') || text.lines().any(|line| line.starts_with(' '))
+}
+
+/// Build only text and validated web anchors. User markup must stay literal,
+/// in particular image tags which TextView would otherwise load automatically.
+fn linked_text(text: &str, links: &[Link]) -> String {
+    fn escape(out: &mut String, value: &str) {
+        for ch in value.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\n' => out.push_str("<br>"),
+                _ => out.push(ch),
+            }
+        }
+    }
+    let mut out = String::from("<p>");
+    let mut offset = 0;
+    for link in links {
+        escape(&mut out, &text[offset..link.range.start]);
+        out.push_str("<a href=\"");
+        escape(&mut out, link.url.as_str());
+        out.push_str("\">");
+        escape(&mut out, &text[link.range.clone()]);
+        out.push_str("</a>");
+        offset = link.range.end;
+    }
+    escape(&mut out, &text[offset..]);
+    out.push_str("</p>");
+    out
+}
+
+fn snippet(
+    language: &str,
+    source: &str,
+    syntax: bool,
+    diffs: bool,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let language = language.to_ascii_lowercase();
+    let patch = matches!(language.as_str(), "diff" | "patch");
+    let code: SharedString = source.to_owned().into();
+    let clipboard = code.clone();
+    let copy = Button::new("copy")
+        .small()
+        .label("Copy")
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(clipboard.to_string()));
+        });
+    let dark = theme.is_dark();
+    let content = if syntax && !patch && !language.is_empty() && source.len() <= 32 * 1024 {
+        Syntax {
+            code,
+            language: language.clone(),
+            dark,
+        }
+        .into_any_element()
+    } else {
+        let ranges = if diffs && patch {
+            diff_styles(source, dark)
+        } else {
+            Vec::new()
+        };
+        SelectableText::new("selection", code)
+            .in_paint_order()
+            .highlights(ranges)
+            .into_any_element()
+    };
+    div()
+        .mt_1()
+        .rounded_md()
+        .p_3()
+        .bg(theme.muted)
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .items_center()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(language)
+                .child(copy),
+        )
+        .child(
+            div()
+                .id("code")
+                .flex()
+                .overflow_x_scroll()
+                .lock_scroll_axis()
+                .test_support()
+                .font_family(theme.mono_font_family.clone())
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .id("snippet")
+                        .test_support()
+                        .line_height(rems(1.25))
+                        .flex_shrink_0()
+                        .role(Role::Label)
+                        .aria_value(source.to_owned())
+                        .child(content),
+                ),
+        )
+}
+
+fn diff_styles(source: &str, dark: bool) -> Highlights {
+    let mut start = 0;
+    let mut spans = Vec::new();
+    for line in source.split_inclusive('\n') {
+        let end = start + line.trim_end_matches(['\r', '\n']).len();
+        let colors = match line.as_bytes()[0] {
+            b'+' => Some((0x116329, 0xacf2bd)),
+            b'-' => Some((0xa40e26, 0xffb3ad)),
+            b'@' if line.starts_with("@@") => Some((0x0550ae, 0x90c5ff)),
+            _ => None,
+        };
+        if let Some((light, night)) = colors {
+            let color: Hsla = rgb(if dark { night } else { light }).into();
+            spans.push((
+                start..end,
+                HighlightStyle {
+                    color: Some(color),
+                    background_color: Some(color.opacity(0.10)),
+                    ..Default::default()
+                },
+            ));
+        }
+        start += line.len();
+    }
+    spans
+}
+
+#[derive(IntoElement, Clone, PartialEq)]
+struct Syntax {
+    code: SharedString,
+    language: String,
+    dark: bool,
+}
+
+struct CachedSyntax {
+    input: Syntax,
+    highlights: Highlights,
+    _task: Task<()>,
+}
+
+impl RenderOnce for Syntax {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Highlight only visible snippets. Keep regex compilation and parsing
+        // off the UI thread, and drop the cache when the row leaves the list.
+        let state = window.use_state(cx, |_, _| None::<CachedSyntax>);
+        if state.read(cx).as_ref().is_none_or(|s| s.input != self) {
+            state.update(cx, |state, cx| {
+                let input = self.clone();
+                let worker = cx
+                    .background_executor()
+                    .spawn(async move { input.highlight() });
+                let task = cx.spawn(async move |this, cx| {
+                    let highlights = worker.await;
+                    let _ = this.update(cx, |state, cx| {
+                        if let Some(state) = state {
+                            state.highlights = highlights;
+                            cx.notify();
+                        }
+                    });
+                });
+                *state = Some(CachedSyntax {
+                    input: self.clone(),
+                    highlights: Vec::new(),
+                    _task: task,
+                });
+            });
+        }
+        SelectableText::new("selection", self.code)
+            .in_paint_order()
+            .highlights(state.read(cx).as_ref().unwrap().highlights.iter().cloned())
+    }
+}
+
+impl Syntax {
+    fn highlight(&self) -> Highlights {
+        static SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+        static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+        let tag = match self.language.as_str() {
+            "shell" | "bash" => "sh",
+            "ts" | "tsx" | "jsx" | "typescript" => "js",
+            other => other,
+        };
+        let Some(syntax) = SET.find_syntax_by_token(tag) else {
+            return Vec::new();
+        };
+        let theme = if self.dark {
+            "base16-ocean.dark"
+        } else {
+            "InspiredGitHub"
+        };
+        let mut highlighter = HighlightLines::new(syntax, &THEMES.themes[theme]);
+        let mut spans = Vec::new();
+        let mut start = 0;
+        for line in LinesWithEndings::from(&self.code) {
+            let Ok(parts) = highlighter.highlight_line(line, &SET) else {
+                break;
+            };
+            for (style, text) in parts {
+                let c = style.foreground;
+                let color = rgb(u32::from_be_bytes([0, c.r, c.g, c.b]));
+                spans.push((
+                    start..start + text.len(),
+                    HighlightStyle {
+                        color: Some(color.into()),
+                        ..Default::default()
+                    },
+                ));
+                start += text.len();
+            }
+        }
+        spans
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Syntax, diff_styles, linked_text};
+    use crate::content::links;
+
+    #[gpui_kit::test]
+    fn link_click_opens_only_the_resolved_web_target(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext, base::Root, point, px, size, test::TestWindowExt};
+        cx.update(crate::init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let mut chats = crate::preview::conversations();
+            chats.truncate(1);
+            chats[0].messages.truncate(1);
+            chats[0].messages[0].body = "owner/project#42".into();
+            let view = cx.new(|cx| {
+                let mut inbox = super::Inbox::new(chats, window, cx);
+                inbox.settings.links = true;
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.opened_url().is_none());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click_at(("part", 0usize), point(px(8.), px(9.)), cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/owner/project/issues/42")
+        );
+    }
+
+    #[test]
+    fn preserve_log_whitespace_with_links() {
+        assert!(super::aligned("  check https://example.org"));
+        assert!(super::aligned("ok  https://example.org"));
+        assert!(super::aligned("ok\n https://example.org"));
+        assert!(!super::aligned("check https://example.org"));
+    }
+
+    #[test]
+    fn only_generated_anchors_are_markup() {
+        let text = "https://example.org/?a=1&b=2\n<img src=\"hidden\">";
+        let html = linked_text(text, &links(text, ""));
+        assert!(html.contains("href=\"https://example.org/?a=1&amp;b=2\""));
+        assert!(html.contains("<br>&lt;img src=&quot;hidden&quot;&gt;"));
+    }
+
+    #[test]
+    fn diff_preserves_context_and_utf8_offsets() {
+        let text = "@@ -1 +1 @@\n context\n-🔧 old\n+🎉 new";
+        let spans = diff_styles(text, true);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(&text[spans[1].0.clone()], "-🔧 old");
+        assert_eq!(&text[spans[2].0.clone()], "+🎉 new");
+        assert_ne!(spans[1].1.color, spans[2].1.color);
+    }
+
+    #[test]
+    fn syntax_spans_cover_multiline_unicode_source() {
+        let input = Syntax {
+            code: "fn main() {\n  let s = \"🪴\";\n}".into(),
+            language: "rs".into(),
+            dark: false,
+        };
+        let spans = input.highlight();
+        let fragments: String = spans
+            .iter()
+            .map(|(range, _)| &input.code[range.clone()])
+            .collect();
+        assert_eq!(fragments, input.code.as_ref());
+        assert!(
+            spans
+                .windows(2)
+                .any(|parts| parts[0].1.color != parts[1].1.color)
+        );
+    }
+}

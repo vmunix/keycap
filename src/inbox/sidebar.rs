@@ -1,0 +1,695 @@
+use super::*;
+use crate::{
+    chat::ChatKind,
+    settings::{ChatOrder, Grouping},
+};
+use gpui_kit::component::{
+    menu::{DropdownMenu, PopupMenuItem},
+    resizable::{resizable_panel, v_resizable},
+};
+use std::cmp::Reverse;
+
+impl Settings {
+    fn section(&self, chat: &Conversation) -> (usize, &'static str) {
+        if self.pins.contains(&chat.id) {
+            return (0, "Pinned");
+        }
+        match (self.grouping, chat.kind) {
+            (Grouping::Combined, _) => (1, "Conversations"),
+            (Grouping::ChannelsFirst, ChatKind::Channel) => (1, "Channels"),
+            (Grouping::DmsFirst, ChatKind::Channel) => (2, "Channels"),
+            (Grouping::DmsFirst, ChatKind::Direct) => (1, "Direct messages"),
+            (Grouping::ChannelsFirst, ChatKind::Direct) => (2, "Direct messages"),
+        }
+    }
+
+    // Sort once per inbox or preference change. Filtering and keyboard
+    // navigation then operate on the same sequence as the sidebar.
+    pub(super) fn arrange(&self, chats: &mut [Conversation]) {
+        chats.sort_by_cached_key(|chat| {
+            let (group, _) = self.section(chat);
+            let pin = self.pins.iter().position(|id| id == &chat.id);
+            let read = self.order == ChatOrder::Unread && chat.read >= chat.latest;
+            let recent = (self.order != ChatOrder::Alphabetical).then_some(Reverse(chat.activity));
+            (
+                group,
+                pin,
+                read,
+                recent,
+                chat.name.to_lowercase(),
+                chat.id.clone(),
+            )
+        });
+    }
+}
+
+impl Inbox {
+    pub(super) fn arrange(&mut self, cx: &mut Context<Self>) {
+        for scroll in &self.list_scroll {
+            scroll.scroll_to_item(0);
+        }
+        self.apply_sidebar(cx);
+    }
+
+    fn apply_sidebar(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.status, Status::Preview) && self.selected.is_none() {
+            let (chats, i) = self.visible(cx);
+            self.selected = chats.get(i).map(|c| c.id.clone());
+        }
+        self.settings.arrange(&mut self.chats);
+        self.save_settings(cx);
+    }
+
+    pub(super) fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
+        let pins = &mut self.settings.pins;
+        if let Some(i) = pins.iter().position(|p| p == id) {
+            pins.remove(i);
+        } else {
+            pins.push(id.to_owned());
+        }
+        self.apply_sidebar(cx);
+    }
+
+    fn sidebar_menu<T: Copy + PartialEq + 'static>(
+        id: &'static str,
+        tooltip: &'static str,
+        choices: [(T, &'static str); 3],
+        current: T,
+        set: fn(&mut Settings, T),
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<T> {
+        let view = cx.weak_entity();
+        let label = choices
+            .iter()
+            .find(|(value, _)| *value == current)
+            .unwrap()
+            .1;
+        Button::new(id)
+            .small()
+            .ghost()
+            .compact()
+            .tab_stop(false)
+            .label(label)
+            .child(Icon::new(IconName::ChevronDown).xsmall())
+            .tooltip(tooltip)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (value, label) in choices {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(current == value)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |s, cx| {
+                                    set(&mut s.settings, value);
+                                    s.arrange(cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    fn sidebar_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let group = Self::sidebar_menu(
+            "group-chats",
+            "Group conversations",
+            [
+                (Grouping::ChannelsFirst, "Channels first"),
+                (Grouping::DmsFirst, "DMs first"),
+                (Grouping::Combined, "Combined"),
+            ],
+            self.settings.grouping,
+            |s, g| s.grouping = g,
+            cx,
+        );
+        let sort = Self::sidebar_menu(
+            "sort-chats",
+            "Sort unpinned conversations",
+            [
+                (ChatOrder::Recent, "Recent"),
+                (ChatOrder::Unread, "Unread first"),
+                (ChatOrder::Alphabetical, "A–Z"),
+            ],
+            self.settings.order,
+            |s, o| s.order = o,
+            cx,
+        );
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .pb_2()
+            .text_color(cx.theme().muted_foreground)
+            .child(group)
+            .child(sort)
+    }
+
+    fn row(
+        &self,
+        chat: &Conversation,
+        active: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let hover = theme.sidebar_accent;
+        let id = chat.id.clone();
+        let pinned = self.settings.pins.contains(&id);
+        let target = id.clone();
+        let pin = Button::new(SharedString::from(format!("pin-{id}")))
+            .ghost()
+            .xsmall()
+            .compact()
+            .tab_stop(false)
+            .icon(
+                Icon::new(if pinned {
+                    IconName::StarFill
+                } else {
+                    IconName::Star
+                })
+                .text_color(if pinned {
+                    rgb(0xd39a19).into()
+                } else {
+                    theme.muted_foreground
+                }),
+            )
+            .tooltip(if pinned {
+                "Unpin conversation"
+            } else {
+                "Pin conversation"
+            })
+            .on_click(cx.listener(move |s, _, _, cx| {
+                cx.stop_propagation();
+                s.toggle_pin(&target, cx);
+            }));
+        let last = chat
+            .messages
+            .last()
+            .filter(|_| matches!(self.status, Status::Preview));
+        div()
+            .id(id.clone())
+            .role(Role::Button)
+            .aria_label(chat.name.clone())
+            .test_support()
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .px_3()
+            .py(px(if self.settings.compact { 3. } else { 6. }))
+            .rounded_lg()
+            .when(active, |row| row.bg(theme.background).shadow_sm())
+            .when(!active, |row| row.hover(move |row| row.bg(hover)))
+            .on_click(cx.listener(move |inbox, _, window, cx| inbox.select(id.clone(), window, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(chat.read < chat.latest, |row| {
+                        row.child(
+                            div()
+                                .size_2()
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(0x3288e6)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(chat.name.clone()),
+                    )
+                    .when_some(
+                        self.drafts.get(&chat.id).and_then(Draft::label),
+                        |row, label| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(label),
+                            )
+                        },
+                    )
+                    .when_some(last, |row, msg| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(msg.time.clone()),
+                        )
+                    })
+                    .child(pin),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .truncate()
+                    .text_color(theme.muted_foreground)
+                    .child(last.map_or(&chat.topic, |msg| &msg.body).clone()),
+            )
+    }
+
+    // In combined mode pins share the same scroll area as the other chats.
+    fn pane_index(&self, chat: &Conversation) -> usize {
+        if self.settings.grouping == Grouping::Combined {
+            0
+        } else {
+            self.settings.section(chat).0
+        }
+    }
+
+    pub(super) fn reveal_chat(&self, cx: &App) {
+        let (chats, i) = self.visible(cx);
+        if let Some(chat) = chats.get(i) {
+            let pane = self.pane_index(chat);
+            let first = chats.partition_point(|c| self.pane_index(c) < pane);
+            self.list_scroll[pane].scroll_to_item(i - first);
+        }
+    }
+
+    fn chat_lists(&self, chats: &[&Conversation], active: usize, cx: &Context<Self>) -> Div {
+        let lists = div().flex_1().min_h_0().flex().flex_col().px_2();
+        let heading = |name: &'static str| {
+            div()
+                .id(name)
+                .test_support()
+                .flex_shrink_0()
+                .px_3()
+                .pt_2()
+                .pb_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().muted_foreground)
+                .child(name)
+        };
+        let scroll = |index: usize| {
+            div()
+                .id(("chat-list", index))
+                .test_support()
+                .track_scroll(&self.list_scroll[index])
+                .min_h_0()
+                .overflow_y_scroll()
+        };
+
+        if self.settings.grouping == Grouping::Combined {
+            // Keep one scroll child per conversation for scroll_to_item.
+            return lists.child(scroll(0).flex_1().children(chats.iter().enumerate().map(
+                |(i, chat)| {
+                    let section = self.settings.section(chat);
+                    div()
+                        .when(
+                            i == 0 || self.settings.section(chats[i - 1]) != section,
+                            |row| row.child(heading(section.1)),
+                        )
+                        .child(self.row(chat, i == active, cx))
+                },
+            )));
+        }
+
+        let (pins, rest) = chats.split_at(chats.partition_point(|c| self.pane_index(c) == 0));
+        let (top, bottom) = rest.split_at(rest.partition_point(|c| self.pane_index(c) == 1));
+        let selected = chats.get(active).map(|c| &c.id);
+        let pane = |rows: &[&Conversation]| {
+            let (index, name) = self.settings.section(rows[0]);
+            div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(heading(name))
+                .child(
+                    scroll(index).children(
+                        rows.iter()
+                            .map(|chat| self.row(chat, Some(&chat.id) == selected, cx)),
+                    ),
+                )
+        };
+        if rest.is_empty() {
+            return lists.when(!pins.is_empty(), |v| v.child(pane(pins).flex_1()));
+        }
+        let lists = lists.when(!pins.is_empty(), |v| {
+            v.child(pane(pins).max_h(relative(0.33)).flex_shrink_0())
+        });
+        if top.is_empty() || bottom.is_empty() {
+            return lists.child(pane(rest).flex_1());
+        }
+        // Each ordering has its own splitter so a change of order restores
+        // the saved channel height instead of keeping the top panel's height.
+        let channels_first = self.settings.grouping == Grouping::ChannelsFirst;
+        let share = self.settings.channel_share.clamp(0., 1.);
+        let top_share = if channels_first { share } else { 1. - share };
+        let panel = |rows: &[&Conversation], fraction| {
+            resizable_panel()
+                .size_range(px(60.)..Pixels::MAX)
+                .h(relative(fraction))
+                .child(pane(rows).size_full())
+        };
+        let view = cx.weak_entity();
+        let id = if channels_first {
+            "channels-top"
+        } else {
+            "dms-top"
+        };
+        let split = v_resizable(id)
+            .child(panel(top, top_share))
+            .child(panel(bottom, 1. - top_share))
+            .on_resize(move |state, _, cx| {
+                let sizes = state.read(cx).sizes();
+                let channel_share = sizes[usize::from(!channels_first)] / (sizes[0] + sizes[1]);
+                let _ = view.update(cx, |inbox, cx| {
+                    inbox.settings.channel_share = channel_share;
+                    inbox.save_settings(cx);
+                });
+            });
+        lists.child(div().flex_1().min_h_0().child(split))
+    }
+
+    pub(super) fn sidebar(
+        &self,
+        chats: &[&Conversation],
+        active: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let logo = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size_8()
+            .rounded_lg()
+            .bg(rgb(0xbaf370))
+            .text_color(rgb(0x203016))
+            .border_b_4()
+            .border_color(rgb(0x81b34a))
+            .font_weight(FontWeight::BOLD)
+            .child("K");
+        let search = Input::new(&self.search)
+            .id("search")
+            .aria_label("Filter conversations by name")
+            .prefix(Icon::new(IconName::Search).small())
+            .cleanable(true);
+        div()
+            .w(rems(16.5))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                div()
+                    .px_4()
+                    .pt_4()
+                    .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .child(logo)
+                            .child(div().flex_1().child("Keycap"))
+                            .child(
+                                Button::new("commands")
+                                    .ghost()
+                                    .small()
+                                    .label(">_")
+                                    .tooltip("Commands")
+                                    .on_click(cx.listener(|inbox, _, window, cx| {
+                                        inbox.show_panel(Panel::Commands, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings")
+                                    .ghost()
+                                    .small()
+                                    .label("⚙")
+                                    .tooltip("Preferences")
+                                    .on_click(cx.listener(|inbox, _, window, cx| {
+                                        inbox.show_panel(Panel::Settings, window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(search),
+            )
+            .child(self.sidebar_controls(cx))
+            .when(
+                self.settings.read_only || self.settings_error == Some(crate::settings::SAVE_ERROR),
+                |v| {
+                    v.child(div().px_4().text_xs().text_color(theme.danger).child(
+                        if self.settings.read_only {
+                            "Cannot read settings.json. Changes are temporary."
+                        } else {
+                            crate::settings::SAVE_ERROR
+                        },
+                    ))
+                },
+            )
+            .child(self.chat_lists(chats, active, cx))
+            .child(
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(self.connection_label())
+                    .when(!matches!(self.status, Status::Preview), |bar| {
+                        bar.child(Button::new("refresh").small().label("Refresh").on_click(
+                            cx.listener(|inbox, _, window, cx| inbox.refresh(&Refresh, window, cx)),
+                        ))
+                    }),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AppContext, ChatOrder, Conversation, Grouping, Inbox, Settings, TestAppContext, px, size,
+    };
+    use crate::{init, preview};
+    use gpui_kit::{ScrollDelta, base::Root, point, test::TestWindowExt};
+
+    fn names(chats: &[Conversation]) -> Vec<&str> {
+        chats.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    #[test]
+    fn group_and_sort_without_moving_pins() {
+        let mut chats = preview::conversations();
+        chats.reverse();
+        let mut settings = Settings::default();
+        settings.arrange(&mut chats);
+        assert_eq!(names(&chats), ["api", "builds", "dm-1", "dm-2"]);
+        settings.grouping = Grouping::DmsFirst;
+        settings.order = ChatOrder::Alphabetical;
+        settings.arrange(&mut chats);
+        assert_eq!(names(&chats), ["dm-2", "dm-1", "api", "builds"]);
+        settings.grouping = Grouping::Combined;
+        settings.order = ChatOrder::Recent;
+        settings.arrange(&mut chats);
+        assert_eq!(names(&chats), ["api", "dm-1", "builds", "dm-2"]);
+        chats[2].read = 0;
+        chats[3].read = 0;
+        settings.order = ChatOrder::Unread;
+        settings.arrange(&mut chats);
+        assert_eq!(names(&chats), ["builds", "dm-2", "api", "dm-1"]);
+        settings.pins = vec!["dm-1".into(), "api".into()];
+        settings.channel_share = 0.75;
+        let mut restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(restored.channel_share, 0.75);
+        restored.arrange(&mut chats);
+        assert_eq!(names(&chats), ["dm-1", "api", "builds", "dm-2"]);
+        restored.grouping = Grouping::DmsFirst;
+        chats[1].activity += 1_000_000;
+        restored.arrange(&mut chats);
+        assert_eq!(names(&chats), ["dm-1", "api", "dm-2", "builds"]);
+    }
+
+    #[gpui_kit::test]
+    fn dragging_preserves_channel_share_when_reordering(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let inbox = cx.new(|cx| Inbox::new(preview::conversations(), window, cx));
+            entity = Some(inbox.clone());
+            Root::new(inbox, window, cx)
+        });
+        let inbox = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = window.find("Direct messages").bounds();
+            let start = point(bounds.center().x, bounds.top());
+            window.drag(start, start - point(px(0.), px(60.)), cx);
+            window.render_frame(cx);
+            let height = window.find("Direct messages").bounds().top()
+                - window.find("Channels").bounds().top();
+            assert!(window.find("Direct messages").bounds().top() < bounds.top() - px(50.));
+            let share = inbox.read(cx).settings.channel_share;
+            assert!(share < 0.4, "share {share}");
+            inbox.update(cx, |inbox, cx| {
+                inbox.settings.grouping = Grouping::DmsFirst;
+                inbox.arrange(cx);
+            });
+            window.render_frame(cx);
+            let dm_height = window.find("Channels").bounds().top()
+                - window.find("Direct messages").bounds().top();
+            assert!(
+                (dm_height * share - height * (1. - share)).abs() < px(2.),
+                "dm={dm_height:?} channels={height:?} share={share}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pins_and_both_chat_groups_scroll_independently(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let inbox = cx.new(|cx| {
+                let mut chats = Vec::new();
+                let mut pins = Vec::new();
+                for i in 0..8 {
+                    for mut chat in preview::conversations() {
+                        chat.id = format!("{}-{i}", chat.id);
+                        if chat.id.starts_with("builds") {
+                            pins.push(chat.id.clone());
+                        }
+                        chats.push(chat);
+                    }
+                }
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.settings.pins = pins;
+                inbox.settings.arrange(&mut inbox.chats);
+                inbox
+            });
+            entity = Some(inbox.clone());
+            Root::new(inbox, window, cx)
+        });
+        let inbox = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("Direct messages").visible());
+            assert!(window.find("Channels").visible());
+            let channels_height = window.find(("chat-list", 1usize)).bounds().size.height;
+            for i in 0..2usize {
+                window.scroll(
+                    ("chat-list", i),
+                    ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(inbox.read(cx).list_scroll[i].offset().y < px(0.));
+                assert_eq!(inbox.read(cx).list_scroll[i + 1].offset().y, px(0.));
+            }
+            window.press("ctrl-shift-tab", cx);
+            assert!(inbox.read(cx).list_scroll[2].offset().y < px(0.));
+            window.press("ctrl-tab", cx);
+            assert_eq!(inbox.read(cx).list_scroll[0].offset().y, px(0.));
+            window.click("search", cx);
+            window.input("forge", cx);
+            assert!(window.try_find("Direct messages").is_none());
+            assert!(
+                window.find(("chat-list", 1usize)).bounds().size.height > channels_height * 1.9
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_can_pin_combine_and_sort(cx: &mut TestAppContext) {
+        cx.update(init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let inbox = cx.new(|cx| Inbox::new(preview::conversations(), window, cx));
+            Root::new(inbox, window, cx)
+        });
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-shift-p"
+        } else {
+            "ctrl-shift-p"
+        };
+        for q in ["pin", "combine", "alphabet"] {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.press(shortcut, cx);
+                window.input(q, cx);
+            })
+            .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.press("enter", cx);
+            })
+            .unwrap();
+        }
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("Pinned").visible());
+            assert!(window.find("Conversations").visible());
+            assert!(window.find("api").bounds().top() < window.find("dm-2").bounds().top());
+            window.press("ctrl-tab", cx);
+            assert_eq!(window.find("thread").label(), Some("eli"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pinning_another_result_keeps_find_on_the_highlighted_chat(cx: &mut TestAppContext) {
+        cx.update(init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let inbox = cx.new(|cx| Inbox::new(preview::conversations(), window, cx));
+            Root::new(inbox, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("dm-2", cx);
+            window.click("search", cx);
+            window.input("forge", cx);
+            window.click("find-message", cx);
+            window.input("421", cx);
+            window.click("pin-builds", cx);
+            assert_eq!(window.find("thread").label(), Some("forge #api"));
+            window.click("prev-hit", cx);
+            assert_eq!(window.find("thread").label(), Some("forge #api"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pin_does_not_open_the_chat_and_navigation_follows_rows(cx: &mut TestAppContext) {
+        cx.update(init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let inbox = cx.new(|cx| Inbox::new(preview::conversations(), window, cx));
+            Root::new(inbox, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("Channels").visible());
+            assert!(window.find("Direct messages").visible());
+            window.click("pin-dm-2", cx);
+            assert_eq!(window.find("thread").label(), Some("forge #api"));
+            assert!(window.find("Pinned").visible());
+            assert!(window.find("dm-2").bounds().top() < window.find("api").bounds().top());
+            window.press("ctrl-shift-tab", cx);
+            assert_eq!(window.find("thread").label(), Some("eli"));
+            window.click("pin-dm-2", cx);
+            assert!(window.try_find("Pinned").is_none());
+            assert_eq!(window.find("thread").label(), Some("eli"));
+            window.click("search", cx);
+            window.input("BUILDS forge", cx);
+            assert!(window.try_find("Direct messages").is_none());
+            assert_eq!(window.find("thread").label(), Some("forge #builds"));
+        })
+        .unwrap();
+    }
+}

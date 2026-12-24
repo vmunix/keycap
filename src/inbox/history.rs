@@ -1,0 +1,685 @@
+mod identity;
+
+use super::*;
+use crate::{
+    chat::{Goal, HistoryQuery, ThreadPage},
+    settings::{Position, Session},
+};
+
+#[derive(Default)]
+pub(super) struct Timeline {
+    pub next: Option<Vec<u8>>,
+    pub positions: HashMap<String, Position>,
+    pub last: Option<String>,
+    pub newest: u32,
+    pub galleries: gallery::Galleries,
+    opening_read: Option<u32>,
+    pub loading_older: bool,
+    pub seek: Option<Goal>,
+    pub older_error: bool,
+    seam: Option<(usize, Pixels)>,
+}
+
+impl Timeline {
+    // After catching up, keep the starting point for this visit. If new
+    // messages arrive while reading history, jump to the actual unread gap.
+    pub(super) fn read_boundary(&self, chat: &Conversation) -> u32 {
+        if chat.read < chat.latest {
+            chat.read
+        } else {
+            self.opening_read.unwrap_or(chat.read)
+        }
+    }
+
+    pub fn restore(session: Session) -> Self {
+        let mut state = Self {
+            last: session.chat,
+            ..Default::default()
+        };
+        if let (Some(id), Some(p)) = (&state.last, session.position) {
+            state.positions.insert(id.clone(), p);
+        }
+        state
+    }
+}
+
+impl Inbox {
+    fn position(&self, chat: &Conversation) -> Option<Position> {
+        // An offline cache can end before the saved row. Keep that target
+        // until it loads or the reader moves away from the clipped top.
+        let top = self.history.logical_scroll_top();
+        if matches!(
+            self.status,
+            Status::Ready {
+                thread_offline: true
+            }
+        ) && top.item_ix == 0
+            && let Some(saved) = self.timeline.positions.get(&chat.id)
+            && chat.messages.first().is_some_and(|m| saved.message < m.id)
+        {
+            return Some(*saved);
+        }
+        if self.history.is_following_tail() {
+            return None;
+        }
+        let message = chat.messages.get(top.item_ix)?.id;
+        Some(Position {
+            message,
+            offset: f32::from(top.offset_in_item),
+        })
+    }
+
+    pub(super) fn remember_position(&mut self) {
+        let Some(id) = self.selected.as_ref() else {
+            return;
+        };
+        let Some(chat) = self.chats.iter().find(|c| &c.id == id) else {
+            return;
+        };
+        if chat.messages.is_empty() {
+            return;
+        }
+        if let Some(p) = self.position(chat) {
+            self.timeline.positions.insert(id.clone(), p);
+        } else {
+            self.timeline.positions.remove(id);
+        }
+    }
+
+    pub(super) fn reset_history(&mut self, cx: &mut Context<Self>) {
+        self.history = ListState::new(0, ListAlignment::Bottom, px(220.));
+        self.history.set_follow_mode(FollowMode::Tail);
+        self.reads.cancel();
+        self.timeline.newest = 0;
+        self.timeline.galleries = Default::default();
+        self.timeline.opening_read = self
+            .chats
+            .iter()
+            .find(|chat| Some(&chat.id) == self.selected.as_ref() && chat.read < chat.latest)
+            .map(|chat| chat.read);
+        self.timeline.seam = None;
+        self.timeline.next = None;
+        self.timeline.loading_older = false;
+        self.timeline.seek = None;
+        self.timeline.older_error = false;
+        self.find_hit = None;
+        self.find_hits.clear();
+        self.sync_media(cx);
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let this = cx.weak_entity();
+        self.history.set_scroll_handler(move |event, _, cx| {
+            if !event.is_following_tail {
+                let near_top = event.visible_range.start <= 3;
+                let this = this.clone();
+                let id = id.clone();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |inbox, cx| {
+                        if inbox.selected.as_ref() == Some(&id) {
+                            inbox.reads.cancel();
+                            if near_top && !inbox.timeline.older_error {
+                                inbox.older(cx);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    pub(super) fn history_query(&self) -> HistoryQuery {
+        if self.timeline.loading_older {
+            return HistoryQuery {
+                next: self.timeline.next.clone(),
+                goal: self.timeline.seek.clone(),
+                ..Default::default()
+            };
+        }
+        let chat = self
+            .chats
+            .iter()
+            .find(|c| Some(&c.id) == self.selected.as_ref());
+        let through = chat.and_then(|c| {
+            if c.messages.is_empty() {
+                self.timeline.positions.get(&c.id).map(|p| p.message)
+            } else {
+                self.position(c).map(|p| p.message)
+            }
+        });
+        HistoryQuery {
+            goal: through.map(Goal::Through),
+            count: if through.is_some() {
+                160
+            } else {
+                crate::chat::PAGE_SIZE
+            },
+            next: None,
+        }
+    }
+
+    // The user can scroll or start Find while a tail refresh is in flight.
+    // If the new viewport is outside that response, request the current window.
+    pub(super) fn refresh_missed_view(&self, page: &ThreadPage) -> bool {
+        if self.timeline.loading_older || page.offline || page.next.is_none() {
+            return false;
+        }
+        matches!(self.history_query().goal, Some(Goal::Through(id))
+            if page.messages.first().is_none_or(|m| m.id > id))
+    }
+
+    pub(super) fn accept_history(&mut self, mut page: ThreadPage, cx: &mut Context<Self>) {
+        let id = self.selected.as_ref().expect("selected thread");
+        let index = self.chats.iter().position(|c| &c.id == id).unwrap();
+        let chat = &self.chats[index];
+        let first = chat.messages.is_empty();
+        let anchor = if first {
+            self.timeline.positions.get(id).copied()
+        } else {
+            self.position(chat)
+        };
+        let adding = self.timeline.loading_older;
+        let seek = self.timeline.seek.take();
+        self.timeline.loading_older = false;
+        if page.offline && (page.events == 0 || (!adding && !first)) {
+            self.timeline.older_error = adding;
+            self.status = Status::Ready {
+                thread_offline: true,
+            };
+            return;
+        }
+        self.timeline.older_error = false;
+        // The service cursor includes control events that aren't rendered.
+        let galleries = self.has_composer();
+        let chat = &mut self.chats[index];
+        let mut jump = None;
+        if adding {
+            if let Some(first) = chat.messages.first() {
+                page.messages.retain(|m| m.id < first.id);
+            }
+            let n = page.messages.len();
+            if let Some(goal @ Goal::Find(_)) = &seek {
+                jump = page.messages.iter().rposition(|m| goal.reached(m));
+                self.find_hit = jump.map(|i| page.messages[i].id);
+            }
+            page.messages.append(&mut chat.messages);
+            chat.messages = page.messages;
+            if let Some(Goal::Through(read)) = seek {
+                jump = Some(chat.messages.partition_point(|m| m.id <= read));
+            }
+            // The old first row may lose its day and author headings when we
+            // discover its predecessor. Anchor its bottom edge through reflow.
+            if n > 0
+                && seek.is_none()
+                && self.history.logical_scroll_top().item_ix == 0
+                && let Some(row) = self.history.bounds_for_item(0)
+            {
+                self.timeline.seam = Some((n, row.bottom()));
+            }
+            self.history.splice(0..0, n);
+            if n > 0 && n < chat.messages.len() {
+                self.history
+                    .remeasure_items(n..gallery::Galleries::seam_end(&chat.messages, n));
+            }
+        } else {
+            self.timeline.newest = page.newest;
+            chat.messages = page.messages;
+            self.history.reset(chat.messages.len());
+        }
+        if galleries {
+            self.timeline.galleries.layout(&chat.messages);
+            if adding && let Some((i, _)) = self.timeline.seam.as_mut() {
+                *i = self.timeline.galleries.row(*i);
+            }
+        }
+        self.timeline.next = page.next;
+        if let Some(i) = jump {
+            self.history.scroll_to(ListOffset {
+                item_ix: self.timeline.galleries.row(i),
+                offset_in_item: px(0.),
+            });
+        } else if let Some(position) = anchor {
+            let i = chat.messages.partition_point(|m| m.id < position.message);
+            if i < chat.messages.len() {
+                self.history.scroll_to(ListOffset {
+                    item_ix: self.timeline.galleries.row(i),
+                    offset_in_item: if self.timeline.galleries.row(i) == i
+                        && chat.messages[i].id == position.message
+                    {
+                        px(position.offset)
+                    } else {
+                        px(0.)
+                    },
+                });
+            }
+        } else if !adding {
+            self.history.set_follow_mode(FollowMode::Tail);
+        }
+        if !adding || page.offline {
+            self.status = Status::Ready {
+                thread_offline: page.offline,
+            };
+        }
+        self.update_hits(cx);
+        self.sync_media(cx);
+    }
+
+    pub(super) fn finish_prepend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((index, bottom)) = self.timeline.seam.take() {
+            let history = self.history.clone();
+            cx.on_next_frame(window, move |_, _, cx| {
+                if history.logical_scroll_top().item_ix == index
+                    && let Some(row) = history.bounds_for_item(index)
+                {
+                    history.scroll_by(row.bottom() - bottom);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub(super) fn message(
+        &self,
+        chat: &Conversation,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let Some(msg) = chat.messages.get(index) else {
+            return div().into_any_element();
+        };
+        let range = self.timeline.galleries.range(index);
+        if range.start != index {
+            return div().h(px(0.)).into_any_element();
+        }
+        let gallery = range.len() > 1;
+        let last = &chat.messages[range.end - 1];
+        let theme = cx.theme();
+        let prev = index.checked_sub(1).and_then(|i| chat.messages.get(i));
+        let day = !msg.day.is_empty() && prev.is_none_or(|m| m.day != msg.day);
+        let read = self.timeline.read_boundary(chat);
+        let unread = read < last.id
+            && read < chat.latest
+            && prev.map_or(
+                self.timeline.next.is_none() || msg.id <= read.saturating_add(1),
+                |m| m.id <= read,
+            );
+        let grouped = !day && !unread && prev.is_some_and(|m| msg.grouped_with(m));
+        let compact = self.settings.compact;
+        let size = px(if compact { 24. } else { 32. });
+        let mut gutter = div().w(size).flex_shrink_0().into_any_element();
+        let mut body = div().min_w_0().flex_1();
+        if !grouped {
+            // Use just the username for identity, but keep any device warning visible.
+            let name = msg.author.split_whitespace().next().unwrap_or_default();
+            let (ink, tint) = identity::colors(name, theme.mode.is_dark());
+            let badge = div()
+                .w(size)
+                .flex_shrink_0()
+                .h(size)
+                .rounded_md()
+                .bg(rgb(tint))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(if compact { 11. } else { 13. }))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(ink));
+            gutter = self.sender_badge(badge, name, identity::initials(name), ink, cx);
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ink))
+                            .child(msg.author.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(msg.time.clone()),
+                    ),
+            );
+        }
+        let body = if gallery {
+            body.child(self.gallery(chat, &chat.messages[range.clone()], cx))
+        } else {
+            body.child(self.message_context(chat, msg, cx))
+                .child(self.message_content(msg, cx))
+                .child(self.media_row(chat, msg, cx))
+        };
+        div()
+            .id(("message", msg.id as usize))
+            .when(
+                self.has_composer()
+                    && self.settings.mark_read
+                    && range.end == chat.messages.len()
+                    && chat.read < chat.latest,
+                |row| row.child(self.read_marker(chat, cx)),
+            )
+            .test_support()
+            .w_full()
+            .px(px(if compact { 12. } else { 20. }))
+            .text_size(self.settings.message_size())
+            .when(day, |v| {
+                let rule = || div().flex_1().h(px(1.)).bg(theme.border);
+                v.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .mt_3()
+                        .mb_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(rule())
+                        .child(msg.day.clone())
+                        .child(rule()),
+                )
+            })
+            .when(unread, |v| {
+                v.child(
+                    div()
+                        .id("unread")
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_color(if theme.mode.is_dark() {
+                            rgb(0x75b7ff)
+                        } else {
+                            rgb(0x1463b8)
+                        })
+                        .mt_2()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .child(div().flex_1().h(px(1.)).bg(rgb(0x3288e6)))
+                        .child(if chat.read < last.id {
+                            "Unread"
+                        } else {
+                            "New since last visit"
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(if compact { 8. } else { 12. }))
+                    .pt(px(if grouped {
+                        1.
+                    } else if compact {
+                        4.
+                    } else {
+                        8.
+                    }))
+                    .pb(px(if compact { 1. } else { 3. }))
+                    .when(self.find_hit == Some(msg.id), |r| r.bg(theme.accent))
+                    .child(gutter)
+                    .child(body)
+                    .when(!gallery, |row| {
+                        row.child(self.message_actions(chat, msg, cx))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn message_list(&self, chat: &Conversation, cx: &Context<Self>) -> AnyElement {
+        let container = div()
+            .id((ElementId::from("history"), chat.id.clone()))
+            .test_support()
+            .flex_1()
+            .min_h_0();
+        if matches!(self.status, Status::Preview) {
+            return container
+                .track_scroll(&self.preview_scroll)
+                .overflow_y_scroll()
+                .children((0..chat.messages.len()).map(|i| self.message(chat, i, cx)))
+                .into_any_element();
+        }
+        if self.selected.as_ref() != Some(&chat.id) {
+            return container.into_any_element();
+        }
+        let this = cx.entity();
+        let id = chat.id.clone();
+        let index = self.chats.iter().position(|c| c.id == id).unwrap();
+        container
+            .child(
+                list(self.history.clone(), move |i, _, cx| {
+                    this.update(cx, |inbox, cx| {
+                        match inbox.chats.get(index).filter(|c| c.id == id) {
+                            Some(chat) => inbox.message(chat, i, cx),
+                            None => div().into_any_element(),
+                        }
+                    })
+                })
+                .size_full(),
+            )
+            .into_any_element()
+    }
+}
+
+impl Inbox {
+    pub(super) fn save_session(&mut self) {
+        if !cfg!(test) && matches!(self.backend, Some(Backend::Live(_))) && self.selected.is_some()
+        {
+            self.remember_position();
+            let position = self
+                .selected
+                .as_ref()
+                .and_then(|id| self.timeline.positions.get(id).copied());
+            Session {
+                chat: self.selected.clone(),
+                position,
+            }
+            .save();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Inbox, Session, Status, ThreadPage};
+    use crate::{
+        chat::{Goal, Message},
+        init, preview,
+    };
+    use gpui_kit::{
+        AppContext, ListOffset, TestAppContext, base::Root, px, size, test::TestWindowExt,
+    };
+
+    fn page(range: std::ops::RangeInclusive<u32>) -> ThreadPage {
+        let first = *range.start();
+        let messages: Vec<_> = range
+            .map(|id| Message {
+                id,
+                author: "maya".into(),
+                time: "09:30".into(),
+                day: "Today".into(),
+                timestamp: i64::from(id) * 1000,
+                body: format!("Message {id}"),
+                ..Default::default()
+            })
+            .collect();
+        ThreadPage {
+            newest: messages.last().unwrap().id,
+            events: messages.len(),
+            messages,
+            next: (first > 1).then(|| first.to_be_bytes().to_vec()),
+            offline: false,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn prepend_refresh_and_offline_preserve_the_reading_position(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.selected = Some("api".into());
+                inbox.status = Status::Loading;
+                inbox.chats[0].messages.clear();
+                inbox.chats[0].read = 1002;
+                inbox.chats[0].latest = 2000;
+                inbox.reset_history(cx);
+                inbox.accept_history(page(1001..=2000), cx);
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(("message", 2000usize)).visible());
+            assert!(window.try_find(("message", 1001usize)).is_none());
+            entity.update(cx, |inbox, cx| {
+                assert!(inbox.history.is_following_tail());
+                inbox.history.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(4.),
+                });
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("unread").visible());
+            let marker = window.find(("message", 1003usize)).bounds().top();
+            entity.update(cx, |inbox, cx| {
+                assert!(matches!(
+                    inbox.history_query().goal,
+                    Some(Goal::Through(1001))
+                ));
+                inbox.timeline.loading_older = true;
+                inbox.accept_history(page(961..=1000), cx);
+                assert_eq!(inbox.history.item_count(), 1040);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.find(("message", 1003usize)).bounds().top(), marker);
+            entity.update(cx, |inbox, cx| {
+                inbox.accept_history(page(961..=2001), cx);
+                let next = inbox.timeline.next.clone();
+                let mut partial = page(1963..=2002);
+                assert!(inbox.refresh_missed_view(&partial));
+                partial.offline = true;
+                assert!(!inbox.refresh_missed_view(&partial));
+                inbox.accept_history(partial, cx);
+                assert_eq!(inbox.chats[0].messages.len(), 1041);
+                assert_eq!(inbox.timeline.next, next);
+                inbox.timeline.loading_older = true;
+                inbox.accept_history(
+                    ThreadPage {
+                        newest: 0,
+                        events: 0,
+                        messages: vec![],
+                        next: None,
+                        offline: true,
+                    },
+                    cx,
+                );
+                assert_eq!(inbox.timeline.next, next);
+                assert!(inbox.timeline.older_error);
+                assert_eq!(inbox.chats[0].messages.len(), 1041);
+                assert!(matches!(
+                    inbox.status,
+                    Status::Ready {
+                        thread_offline: true
+                    }
+                ));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find(("message", 1003usize)).bounds().top(), marker);
+            entity.update(cx, |inbox, cx| {
+                inbox.remember_position();
+                let pos = inbox.timeline.positions["api"];
+                assert!(pos.message <= 1001);
+                let session = Session {
+                    chat: inbox.selected.clone(),
+                    position: Some(pos),
+                };
+                inbox.timeline = super::Timeline::restore(session);
+                inbox.chats[0].messages.clear();
+                inbox.reset_history(cx);
+                let mut cached = page(1843..=2002);
+                cached.offline = true;
+                inbox.accept_history(cached, cx);
+                inbox.remember_position();
+                assert_eq!(inbox.timeline.positions["api"].message, pos.message);
+                assert!(matches!(inbox.history_query().goal, Some(Goal::Through(id)) if id == pos.message));
+                inbox.accept_history(page(900..=2002), cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find(("message", 1003usize)).bounds().top(), marker);
+            entity.update(cx, |inbox, cx| inbox.jump_latest(cx));
+            window.render_frame(cx);
+            assert!(window.find(("message", 2002usize)).visible());
+            assert!(entity.read(cx).history_query().goal.is_none());
+            entity.update(cx, |inbox, cx| {
+                inbox.panel = Some(super::Panel::Find);
+                assert!(inbox.history_query().goal.is_none());
+                inbox.history.scroll_to(ListOffset {
+                    item_ix: 5,
+                    offset_in_item: px(0.),
+                });
+                assert!(matches!(
+                    inbox.history_query().goal,
+                    Some(Goal::Through(905))
+                ));
+                cx.notify();
+            });
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn new_unread_messages_take_priority_over_the_opening_divider() {
+        let timeline = super::Timeline {
+            opening_read: Some(10),
+            ..Default::default()
+        };
+        let mut chat = preview::conversations().remove(0);
+        chat.read = 20;
+        chat.latest = 20;
+        assert_eq!(timeline.read_boundary(&chat), 10);
+        chat.latest = 21;
+        assert_eq!(timeline.read_boundary(&chat), 20);
+    }
+
+    #[test]
+    fn groups_only_close_messages_from_the_same_author_and_day() {
+        let first = Message {
+            author: "sam".into(),
+            day: "Monday".into(),
+            ..Default::default()
+        };
+        let mut next = Message {
+            author: "sam".into(),
+            day: "Monday".into(),
+            timestamp: 299999,
+            ..Default::default()
+        };
+        assert!(next.grouped_with(&first));
+        next.timestamp = 300000;
+        assert!(!next.grouped_with(&first));
+        next.timestamp = 1000;
+        next.day = "Tuesday".into();
+        assert!(!next.grouped_with(&first));
+        next.day = first.day.clone();
+        next.author = "lee".into();
+        assert!(!next.grouped_with(&first));
+    }
+}

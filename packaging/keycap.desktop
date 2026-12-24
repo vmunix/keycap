@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Keycap
+Comment=Chat on Keybase
+Exec=keycap
+TryExec=keycap
+Icon=internet-chat
+Terminal=false
+Categories=Network;InstantMessaging;

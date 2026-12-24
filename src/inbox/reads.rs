@@ -1,0 +1,253 @@
+use super::*;
+use crate::worker::Pending;
+use std::time::Duration;
+
+#[derive(Default)]
+pub(super) struct Reads {
+    dwell: Option<(u32, Task<()>)>,
+    pending: HashMap<String, Pending>,
+    accepted: HashMap<String, u32>,
+    pub failed: HashMap<String, u32>,
+}
+
+impl Reads {
+    pub fn cancel(&mut self) {
+        self.dwell = None;
+    }
+
+    // Keybase accepts a local read before the inbox echoes the server cursor.
+    // Retire the overlay on confirmation so a later manual unread still wins.
+    pub fn reconcile(&mut self, chats: &mut [Conversation], offline: bool) {
+        for chat in chats {
+            if let Some(&seen) = self.accepted.get(&chat.id) {
+                if !offline && chat.read >= seen {
+                    self.accepted.remove(&chat.id);
+                } else {
+                    chat.read = chat.read.max(seen);
+                }
+            }
+            if self.failed.get(&chat.id).is_some_and(|&id| chat.read >= id) {
+                self.failed.remove(&chat.id);
+            }
+        }
+    }
+}
+
+impl Inbox {
+    fn read_target(&self, window: &Window, cx: &App) -> Option<u32> {
+        if !self.settings.mark_read
+            || !self.has_composer()
+            || self.inbox_offline
+            || !matches!(
+                self.status,
+                Status::Ready {
+                    thread_offline: false
+                }
+            )
+            || self.panel.is_some()
+            || !self.search.read(cx).value().trim().is_empty()
+            || !window.is_window_active()
+            || !window.is_visible()
+            || !self.history.is_following_tail()
+        {
+            return None;
+        }
+        let id = self.selected.as_ref()?;
+        let chat = self.chats.iter().find(|c| &c.id == id)?;
+        // A busy channel can advance several times during one dwell. Finish
+        // through the painted ID, then let the next dwell cover new arrivals.
+        let through = self.reads.dwell.as_ref().map_or(chat.latest, |(id, _)| *id);
+        (chat.read < through
+            && through <= chat.latest
+            && through <= self.timeline.newest
+            && !chat.messages.is_empty()
+            && !self.reads.pending.contains_key(id)
+            && self.reads.failed.get(id) != Some(&through))
+        .then_some(through)
+    }
+
+    pub(super) fn check_dwell(&mut self, window: &Window, cx: &App) {
+        if let Some((target, _)) = &self.reads.dwell
+            && self.read_target(window, cx) != Some(*target)
+        {
+            self.reads.cancel();
+        }
+    }
+
+    // The virtual list also builds rows outside the viewport. Start the timer
+    // only when the bottom edge of the last row has actually been painted.
+    pub(super) fn read_marker(
+        &self,
+        chat: &Conversation,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        let id = chat.id.clone();
+        let latest = chat.latest;
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let visible = bounds.intersects(&window.content_mask().bounds);
+                window.defer(cx, move |window, cx| {
+                    let _ = this.update(cx, |inbox, cx| {
+                        if inbox.selected.as_ref() != Some(&id) {
+                            return;
+                        }
+                        if !visible {
+                            inbox.reads.cancel();
+                        } else if inbox.reads.dwell.is_none()
+                            && inbox.read_target(window, cx) == Some(latest)
+                        {
+                            let delay = cx.background_executor().timer(Duration::from_secs(1));
+                            let task = cx.spawn_in(window, async move |this, cx| {
+                                delay.await;
+                                let _ = this.update_in(cx, |s, w, cx| {
+                                    let ready = s.selected.as_ref() == Some(&id)
+                                        && s.read_target(w, cx) == Some(latest);
+                                    s.reads.cancel();
+                                    if ready {
+                                        s.push_read(id, latest, cx);
+                                    }
+                                });
+                            });
+                            inbox.reads.dwell = Some((latest, task));
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .bottom_0()
+        .size(px(1.))
+    }
+
+    fn push_read(&mut self, id: String, through: u32, cx: &mut Context<Self>) {
+        let backend = self.backend.clone().expect("live thread");
+        let target = id.clone();
+        let key = id.clone();
+        let pending = Pending::start(
+            cx,
+            |tx| async move {
+                let _ = tx.try_send(backend.mark_read(&target, through).await);
+            },
+            |rx, cx| {
+                cx.spawn(async move |this, cx| {
+                    if let Ok(result) = rx.recv().await {
+                        let _ = this.update(cx, |s, cx| {
+                            s.reads.pending.remove(&id);
+                            s.reads.failed.remove(&id);
+                            if let Some(chat) = s.chats.iter_mut().find(|c| c.id == id)
+                                && chat.read < through
+                            {
+                                if result.is_ok() {
+                                    chat.read = through;
+                                    if s.selected.as_ref() == Some(&id) {
+                                        s.history.remeasure();
+                                    }
+                                    s.reads.accepted.insert(id, through);
+                                    s.settings.arrange(&mut s.chats);
+                                } else {
+                                    s.reads.failed.insert(id, through);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+            },
+        );
+        self.reads.pending.insert(key, pending);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reads;
+    #[test]
+    fn stale_inbox_cannot_resurrect_dots_or_hide_new_messages() {
+        let mut reads = Reads::default();
+        let mut chats = crate::preview::conversations();
+        let id = chats[0].id.clone();
+        chats[0].read = 3;
+        chats[0].latest = 6;
+        reads.accepted.insert(id.clone(), 5);
+        reads.reconcile(&mut chats, false);
+        assert_eq!(chats[0].read, 5);
+        reads.reconcile(&mut chats, true);
+        assert!(reads.accepted.contains_key(&id));
+        reads.reconcile(&mut chats, false);
+        assert!(!reads.accepted.contains_key(&id));
+        chats[0].read = 2;
+        reads.reconcile(&mut chats, false);
+        assert_eq!(chats[0].read, 2);
+    }
+
+    #[gpui_kit::test]
+    fn painted_tail_waits_a_second_and_cancels_in_find(cx: &mut gpui_kit::TestAppContext) {
+        use super::{Backend, Duration, Inbox, Panel, Status};
+        use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+        cx.update(crate::init);
+        let mut view = None;
+        let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let entity = cx.new(|cx| {
+                let mut chats = crate::preview::conversations();
+                chats.truncate(1);
+                chats[0].id = "dead".into();
+                chats[0].read = 1;
+                let mut s = Inbox::new(chats, window, cx);
+                s.backend = Some(Backend::Live("unused".into()));
+                s.selected = Some("dead".into());
+                s.status = Status::Ready {
+                    thread_offline: false,
+                };
+                s.reset_history(cx);
+                s.history.reset(5);
+                s.timeline.newest = 5;
+                s
+            });
+            view = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(handle.into(), |_, w, _| w.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        let paint = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        paint(cx);
+        cx.executor().advance_clock(Duration::from_millis(900));
+        view.update(cx, |s, cx| {
+            assert!(s.reads.dwell.is_some());
+            assert!(s.reads.pending.is_empty() && s.reads.failed.is_empty());
+            s.panel = Some(Panel::Find);
+            cx.notify();
+        });
+        paint(cx);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        view.update(cx, |s, cx| {
+            assert!(s.reads.dwell.is_none());
+            assert!(s.reads.failed.is_empty());
+            s.panel = None;
+            cx.notify();
+        });
+        paint(cx);
+        cx.executor().advance_clock(Duration::from_millis(700));
+        view.update(cx, |s, cx| {
+            s.chats[0].latest = 6;
+            s.timeline.newest = 6;
+            cx.notify();
+        });
+        paint(cx);
+        cx.executor().advance_clock(Duration::from_millis(310));
+        cx.run_until_parked();
+        view.update(cx, |s, _| {
+            // The synthetic socket does not exist. Only the first painted ID
+            // should have been submitted. Never advance on an RPC failure.
+            assert_eq!(s.reads.failed.get("dead"), Some(&5));
+            assert_eq!(s.chats[0].read, 1);
+        });
+    }
+}
