@@ -40,6 +40,13 @@ name="keycap-$version-$platform-$(uname -m)"
 if [[ $platform = macos ]]; then
     app="$stage/Keycap.app"
     sed "s/@VERSION@/$version/g" packaging/Info.plist > "$app/Contents/Info.plist"
+    icons="$stage/Keycap.iconset"
+    mkdir -p "$icons" "$app/Contents/Resources"
+    for size in 16 32 128 256 512; do
+        sips -Z "$size" packaging/keycap.png --out "$icons/icon_${size}x${size}.png" >/dev/null
+        sips -Z "$((size * 2))" packaging/keycap.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$icons" -o "$app/Contents/Resources/Keycap.icns"
     plutil -lint "$app/Contents/Info.plist"
     codesign --force --sign - "$stage/$bin/keycap-service"
     codesign --force --sign - "$app"
@@ -48,7 +55,10 @@ if [[ $platform = macos ]]; then
     ditto -c -k --keepParent "$app" "$stage/$archive"
 else
     mkdir -p "$stage/keycap/share/applications"
-    cp packaging/keycap.desktop "$stage/keycap/share/applications/"
+    cp packaging/keycap.desktop "$stage/keycap/share/applications/app.keycap.chat.desktop"
+    icons="$stage/keycap/share/icons/hicolor/scalable/apps"
+    mkdir -p "$icons"
+    cp packaging/keycap.svg "$icons/app.keycap.chat.svg"
     archive="$name.tar.gz"
     tar -C "$stage" -czf "$stage/$archive" keycap
 fi

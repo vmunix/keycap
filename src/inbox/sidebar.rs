@@ -434,18 +434,10 @@ impl Inbox {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let logo = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size_8()
-            .rounded_lg()
-            .bg(rgb(0xbaf370))
-            .text_color(rgb(0x203016))
-            .border_b_4()
-            .border_color(rgb(0x81b34a))
-            .font_weight(FontWeight::BOLD)
-            .child("K");
+        static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
+            std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, crate::ICON.to_vec()))
+        });
+        let logo = img(LOGO.clone()).size_10();
         let search = Input::new(&self.search)
             .id("search")
             .aria_label("Filter conversations by name")

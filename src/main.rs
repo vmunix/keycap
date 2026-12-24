@@ -29,6 +29,22 @@ actions!(
     ]
 );
 
+const ICON: &[u8] = include_bytes!("../packaging/keycap.png");
+const APP_ID: &str = "app.keycap.chat";
+
+// Cargo launches a bare executable. Packaged builds use the bundle icon.
+#[cfg(all(target_os = "macos", not(keycap_bundled)))]
+fn set_dock_icon() {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let icon = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(ICON)).unwrap();
+    // SAFETY: AppKit requires a non-null NSImage here.
+    unsafe { app.setApplicationIconImage(Some(&icon)) };
+}
+
 fn init(cx: &mut App) {
     gpui_kit::init(cx);
     let mac = cfg!(target_os = "macos");
@@ -79,6 +95,7 @@ fn main() {
                     cx.on_action(|_: &Quit, cx| cx.quit());
                     let bounds = Bounds::centered(None, size(px(520.), px(210.)), cx);
                     let options = WindowOptions {
+                        app_id: Some(APP_ID.into()),
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         ..Default::default()
                     };
@@ -132,8 +149,12 @@ fn run() -> Result<(), &'static str> {
                 })
                 .detach();
             }
+            #[cfg(all(target_os = "macos", not(keycap_bundled)))]
+            set_dock_icon();
+            cx.set_app_identity(APP_ID, "Keycap");
             let bounds = Bounds::centered(None, size(px(940.), px(620.)), cx);
             let options = WindowOptions {
+                app_id: Some(APP_ID.into()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(720.), px(440.))),
                 ..Default::default()

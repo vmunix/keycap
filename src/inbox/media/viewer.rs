@@ -115,6 +115,7 @@ pub(super) fn open(
     let display = window.display(cx).map(|d| d.id());
     let bounds = Bounds::centered(display, size(px(1080.), px(720.)), cx);
     let options = WindowOptions {
+        app_id: Some(crate::APP_ID.into()),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(380.), px(240.))),
         is_resizable: true,

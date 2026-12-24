@@ -6,6 +6,7 @@
     <key>CFBundleName</key><string>Keycap</string>
     <key>CFBundleDisplayName</key><string>Keycap</string>
     <key>CFBundleExecutable</key><string>keycap</string>
+    <key>CFBundleIconFile</key><string>Keycap.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>@VERSION@</string>
     <key>CFBundleVersion</key><string>@VERSION@</string>

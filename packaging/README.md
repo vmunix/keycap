@@ -11,9 +11,11 @@ still needs Developer ID signing and notarization.
 
 On Linux, extract the archive and run `keycap/bin/keycap`. To use the
 desktop launcher, install both binaries in the same directory on your
-desktop session's PATH and copy `keycap/share/applications/keycap.desktop`
-to `~/.local/share/applications/`. The binaries use the system libraries
-and Vulkan driver on the target machine. HTTPS previews and remote avatars
+desktop session's PATH. Copy the contents of `keycap/share/` into
+`~/.local/share/` to install the launcher and icon. Remove the old
+`keycap.desktop` launcher if you installed it previously.
+
+The binaries use the system libraries and Vulkan driver on the target machine. HTTPS previews and remote avatars
 use the system certificate store. On Debian and Ubuntu, install
 `ca-certificates`.
 
