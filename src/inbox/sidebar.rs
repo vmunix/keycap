@@ -157,7 +157,7 @@ impl Inbox {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let hover = theme.sidebar_accent;
+        let hover = theme.sidebar_accent.opacity(0.55);
         let id = chat.id.clone();
         let pinned = self.settings.pins.contains(&id);
         let target = id.clone();
@@ -195,6 +195,7 @@ impl Inbox {
             .id(id.clone())
             .role(Role::Button)
             .aria_label(chat.name.clone())
+            .aria_selected(active)
             .test_support()
             .w_full()
             .cursor_pointer()
@@ -204,7 +205,18 @@ impl Inbox {
             .px_3()
             .py(px(if self.settings.compact { 3. } else { 6. }))
             .rounded_lg()
-            .when(active, |row| row.bg(theme.background).shadow_sm())
+            .when(active, |row| {
+                row.bg(theme.sidebar_accent).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_2()
+                        .bottom_2()
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(rgb(if theme.is_dark() { 0xbaf370 } else { 0x568a24 })),
+                )
+            })
             .when(!active, |row| row.hover(move |row| row.bg(hover)))
             .on_click(cx.listener(move |inbox, _, window, cx| inbox.select(id.clone(), window, cx)))
             .child(
@@ -434,6 +446,7 @@ impl Inbox {
                                     .ghost()
                                     .small()
                                     .label(">_")
+                                    .accessibility_label("Commands")
                                     .tooltip("Commands")
                                     .on_click(cx.listener(|inbox, _, window, cx| {
                                         inbox.show_panel(Panel::Commands, window, cx)
@@ -444,6 +457,7 @@ impl Inbox {
                                     .ghost()
                                     .small()
                                     .label("⚙")
+                                    .accessibility_label("Preferences")
                                     .tooltip("Preferences")
                                     .on_click(cx.listener(|inbox, _, window, cx| {
                                         inbox.show_panel(Panel::Settings, window, cx)
@@ -751,10 +765,13 @@ mod tests {
                 assert_eq!(window.find(id).bounds().size.width, pane.size.width);
             }
             window.click("pin-dm-2", cx);
+            assert_eq!(window.find("api").selected(), Some(true));
+            assert_eq!(window.find("dm-2").selected(), Some(false));
             assert_eq!(window.find("thread").label(), Some("forge #api"));
             assert!(window.find("Pinned").visible());
             assert!(window.find("dm-2").bounds().top() < window.find("api").bounds().top());
             window.press("ctrl-shift-tab", cx);
+            assert_eq!(window.find("dm-2").selected(), Some(true));
             assert_eq!(window.find("thread").label(), Some("eli"));
             window.click("pin-dm-2", cx);
             assert!(window.try_find("Pinned").is_none());

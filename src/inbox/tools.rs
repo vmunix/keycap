@@ -1,6 +1,7 @@
 use super::*;
 use crate::chat::Goal;
 use crate::settings::{ChatOrder, Grouping};
+use gpui_kit::component::Disableable;
 mod preferences;
 pub(super) use preferences::FontPicker;
 
@@ -114,8 +115,15 @@ impl Inbox {
         } else {
             String::new()
         };
-        self.tool_input
-            .update(cx, |input, cx| input.set_value(value, window, cx));
+        let placeholder = match panel {
+            Panel::Find => "Find in loaded messages",
+            Panel::Commands => "Filter commands",
+            Panel::Settings => "owner/repo",
+        };
+        self.tool_input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+            input.set_value(value, window, cx);
+        });
         if panel == Panel::Settings {
             self.open_font_picker(window, cx);
             self.focus.focus(window, cx)
@@ -264,6 +272,8 @@ impl Inbox {
                     .children(self.commands(cx).enumerate().map(|(i, (cmd, label))| {
                         div()
                             .id(("command", i))
+                            .role(Role::Button)
+                            .aria_selected(i == self.command_index)
                             .test_support()
                             .aria_label(label)
                             .mt_1()
@@ -305,6 +315,14 @@ impl Inbox {
         }
     }
 
+    fn hit_index(&self, chat: &Conversation) -> Option<usize> {
+        let id = self.find_hit?;
+        // Hits follow the thread's ascending message IDs.
+        self.find_hits
+            .binary_search_by_key(&id, |&i| chat.messages[i].id)
+            .ok()
+    }
+
     fn find_next(&mut self, backwards: bool, cx: &mut Context<Self>) {
         let Some(chat) = self.active_chat(cx) else {
             return;
@@ -315,10 +333,7 @@ impl Inbox {
             cx.notify();
             return;
         }
-        let index = match hits
-            .iter()
-            .position(|i| Some(chat.messages[*i].id) == self.find_hit)
-        {
+        let index = match self.hit_index(chat) {
             None => hits.len() - 1,
             Some(i) if backwards => (i + 1) % hits.len(),
             Some(i) => (i + hits.len() - 1) % hits.len(),
@@ -336,8 +351,9 @@ impl Inbox {
         cx.notify();
     }
 
-    pub(super) fn find_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let hits = &self.find_hits;
+    pub(super) fn find_bar(&self, chat: &Conversation, cx: &Context<Self>) -> impl IntoElement {
+        let count = self.find_hits.len();
+        let searching = !self.tool_input.read(cx).value().trim().is_empty();
         div()
             .flex()
             .items_center()
@@ -352,32 +368,47 @@ impl Inbox {
                         .aria_label("Find in loaded messages"),
                 ),
             )
-            .child(div().text_xs().child(format!("{} loaded", hits.len())))
-            .when(
-                self.timeline.next.is_some() && !self.tool_input.read(cx).value().trim().is_empty(),
-                |v| {
-                    v.child(
-                        Button::new("search-older")
-                            .small()
-                            .label(if self.timeline.seek.is_some() {
-                                "Stop"
+            .when(searching, |bar| {
+                let status = match self.hit_index(chat) {
+                    Some(i) => format!("{} of {count}", i + 1),
+                    None if count == 0 => "No matches".to_owned(),
+                    None if count == 1 => "1 match".to_owned(),
+                    None => format!("{count} matches"),
+                };
+                bar.child(
+                    div()
+                        .id("find-status")
+                        .role(Role::Status)
+                        .test_support()
+                        .aria_label(status.clone())
+                        .text_xs()
+                        .child(status),
+                )
+            })
+            .when(self.timeline.next.is_some() && searching, |v| {
+                v.child(
+                    Button::new("search-older")
+                        .small()
+                        .label(if self.timeline.seek.is_some() {
+                            "Stop"
+                        } else {
+                            "Search older"
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if s.timeline.seek.is_some() {
+                                s.cancel_seek(cx);
                             } else {
-                                "Search older"
-                            })
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                if s.timeline.seek.is_some() {
-                                    s.cancel_seek(cx);
-                                } else {
-                                    let q = s.tool_input.read(cx).value().trim().to_lowercase();
-                                    s.load_older(Some(Goal::Find(q)), cx);
-                                }
-                            })),
-                    )
-                },
-            )
+                                let q = s.tool_input.read(cx).value().trim().to_lowercase();
+                                s.load_older(Some(Goal::Find(q)), cx);
+                            }
+                        })),
+                )
+            })
             .child(
                 Button::new("prev-hit")
                     .small()
+                    .disabled(count == 0)
+                    .accessibility_label("Older match")
                     .label("↑")
                     .tooltip("Older match")
                     .on_click(cx.listener(|s, _, _, cx| s.find_next(false, cx))),
@@ -385,6 +416,8 @@ impl Inbox {
             .child(
                 Button::new("next-hit")
                     .small()
+                    .disabled(count == 0)
+                    .accessibility_label("Newer match")
                     .label("↓")
                     .tooltip("Newer match")
                     .on_click(cx.listener(|s, _, _, cx| s.find_next(true, cx))),
@@ -420,6 +453,7 @@ mod tests {
                 cx,
             );
             assert!(window.try_find("command-query").is_some());
+            assert_eq!(window.find(("command", 0usize)).selected(), Some(true));
             window.press("down", cx);
             window.press("enter", cx);
         })
@@ -427,27 +461,50 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("find-query").is_some());
+            assert!(window.try_find("find-status").is_none());
+            assert_eq!(window.find("prev-hit").disabled(), Some(true));
             window.input("PAGE", cx);
         })
         .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
             assert_eq!(entity.read(cx).find_hits, [1, 2, 3]);
             assert_eq!(entity.read(cx).find_hit, Some(4));
+            assert_eq!(window.find("find-status").label(), Some("3 of 3"));
             window.press("enter", cx);
         })
         .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
             assert_eq!(entity.read(cx).find_hit, Some(3));
+            assert_eq!(window.find("find-status").label(), Some("2 of 3"));
             entity.update(cx, |inbox, cx| {
                 inbox.chats[0].messages[2].body = "edited".into();
                 inbox.update_hits(cx);
                 assert_eq!(inbox.find_hits, [1, 3]);
                 assert_eq!(inbox.find_hit, None);
             });
+            window.render_frame(cx);
+            assert_eq!(window.find("find-status").label(), Some("2 matches"));
+            entity.update(cx, |inbox, cx| {
+                inbox.chats[0].messages.truncate(2);
+                inbox.update_hits(cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("find-status").label(), Some("1 match"));
+            window.input("xyz", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("find-status").label(), Some("No matches"));
+            assert_eq!(window.find("next-hit").disabled(), Some(true));
             window.press("escape", cx);
             assert!(entity.read(cx).panel.is_none());
             window.click("settings", cx);
             assert!(matches!(entity.read(cx).panel, Some(Panel::Settings)));
+            assert_eq!(
+                window.find("Compact spacing").label(),
+                Some("Compact spacing")
+            );
             window.click("Compact spacing", cx);
             assert!(entity.read(cx).settings.compact);
             window.click("close-panel", cx);
