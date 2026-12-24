@@ -229,7 +229,7 @@ impl Inbox {
         if chats.iter().any(|c| {
             !c.muted
                 && !(watching && self.selected.as_ref() == Some(&c.id))
-                && c.latest > c.read
+                && self.settings.signals_unread(c)
                 && current
                     .get(&c.id)
                     .is_none_or(|previous| c.latest > *previous)
@@ -288,7 +288,9 @@ impl Inbox {
                     && let Some(first) = self
                         .chats
                         .iter()
-                        .find(|c| !self.settings.collapsed(c))
+                        .find(|c| {
+                            !self.settings.collapsed(c) && !self.settings.quiet.contains(&c.id)
+                        })
                         .or_else(|| self.chats.first())
                 {
                     let id = self

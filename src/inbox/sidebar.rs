@@ -11,39 +11,76 @@ use std::cmp::Reverse;
 
 enum Row {
     Heading(&'static str),
-    Personal(usize, usize),
+    Section(Group, usize),
     Chat(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Group {
+    Pinned,
+    Personal(usize),
+    Feeds,
+    Regular(usize, &'static str),
+}
+
+impl Group {
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Pinned => "Pinned",
+            Self::Regular(_, name) => name,
+            _ => unreachable!(),
+        }
+    }
+}
+
 impl Settings {
-    fn section(&self, chat: &Conversation) -> (usize, &'static str) {
-        if self.pins.contains(&chat.id) {
-            return (0, "Pinned");
+    fn section(&self, chat: &Conversation) -> Group {
+        let id = &chat.id;
+        let kind = chat.kind;
+        if self.pins.contains(id) {
+            return Group::Pinned;
         }
-        if let Some(i) = self.personal(&chat.id) {
-            return (i + 1, "");
+        if let Some(i) = self.personal(id) {
+            return Group::Personal(i);
         }
-        let (pane, name) = match (self.grouping, chat.kind) {
-            (Grouping::Combined, _) => (1, "Conversations"),
-            (Grouping::ChannelsFirst, ChatKind::Channel) => (1, "Channels"),
-            (Grouping::DmsFirst, ChatKind::Channel) => (2, "Channels"),
-            (Grouping::DmsFirst, ChatKind::Direct) => (1, "Direct messages"),
-            (Grouping::ChannelsFirst, ChatKind::Direct) => (2, "Direct messages"),
-        };
-        (pane + self.sections.len(), name)
+        if self.quiet.contains(id) {
+            return Group::Feeds;
+        }
+        match (self.grouping, kind) {
+            (Grouping::Combined, _) => Group::Regular(1, "Conversations"),
+            (Grouping::ChannelsFirst, ChatKind::Channel) => Group::Regular(1, "Channels"),
+            (Grouping::DmsFirst, ChatKind::Channel) => Group::Regular(2, "Channels"),
+            (Grouping::DmsFirst, ChatKind::Direct) => Group::Regular(1, "Direct messages"),
+            (Grouping::ChannelsFirst, ChatKind::Direct) => Group::Regular(2, "Direct messages"),
+        }
+    }
+
+    pub(super) fn collapsed(&self, chat: &Conversation) -> bool {
+        match self.section(chat) {
+            Group::Personal(i) => self.sections[i].collapsed,
+            Group::Feeds => self.feeds_collapsed,
+            _ => false,
+        }
+    }
+
+    pub(super) fn signals_unread(&self, chat: &Conversation) -> bool {
+        chat.read < chat.latest && !self.quiet.contains(&chat.id)
     }
 
     // Sort once per inbox or preference change. Filtering and keyboard
     // navigation then operate on the same sequence as the sidebar.
     pub(super) fn arrange(&self, chats: &mut [Conversation], username: Option<&str>) {
         chats.sort_by_cached_key(|chat| {
-            let (group, _) = self.section(chat);
+            let group = self.section(chat);
+            let quiet = self.quiet.contains(&chat.id);
             let pin = self.pins.iter().position(|id| id == &chat.id);
-            let read = self.order == ChatOrder::Unread && chat.read >= chat.latest;
-            let recent = (self.order != ChatOrder::Alphabetical).then_some(Reverse(chat.activity));
+            let read = self.order == ChatOrder::Unread && !self.signals_unread(chat);
+            let recent =
+                (!quiet && self.order != ChatOrder::Alphabetical).then_some(Reverse(chat.activity));
             (
                 group,
                 pin,
+                quiet && self.order != ChatOrder::Alphabetical,
                 read,
                 recent,
                 chat.display_name(username).to_lowercase(),
@@ -235,7 +272,7 @@ impl Inbox {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .when(chat.read < chat.latest, |row| {
+                    .when(self.settings.signals_unread(chat), |row| {
                         row.child(
                             div()
                                 .size_2()
@@ -278,7 +315,14 @@ impl Inbox {
                     .text_xs()
                     .truncate()
                     .text_color(theme.muted_foreground)
-                    .child(last.map_or(&chat.topic, |msg| &msg.body).clone()),
+                    .child({
+                        let topic = last.map_or(&chat.topic, |msg| &msg.body);
+                        if self.settings.quiet.contains(&chat.id) {
+                            format!("Quiet · {topic}")
+                        } else {
+                            topic.clone()
+                        }
+                    }),
             )
     }
 
@@ -303,34 +347,30 @@ impl Inbox {
         // Filtering preserves the section order established by Settings::arrange.
         let mut remaining = chats.as_slice();
         while let Some(&first) = remaining.first() {
-            let (section, name) = self.settings.section(&self.chats[first]);
+            let section = self.settings.section(&self.chats[first]);
             let count =
-                remaining.partition_point(|&i| self.settings.section(&self.chats[i]).0 == section);
+                remaining.partition_point(|&i| self.settings.section(&self.chats[i]) == section);
             let (group, rest) = remaining.split_at(count);
             remaining = rest;
-            let pane = if combined {
-                0
-            } else {
-                section.saturating_sub(self.settings.sections.len())
+            let pane = match section {
+                Group::Regular(index, _) if !combined => index,
+                _ => 0,
             };
             let rows = &mut panes[pane];
-            let personal = section > 0 && section <= self.settings.sections.len();
+            let personal = matches!(section, Group::Personal(_) | Group::Feeds);
             if personal {
                 let unread = group
                     .iter()
-                    .filter(|&&j| {
-                        let c = &self.chats[j];
-                        c.read < c.latest
-                    })
+                    .filter(|&&j| self.settings.signals_unread(&self.chats[j]))
                     .count();
-                rows.push(Row::Personal(section - 1, unread));
-                if self.settings.sections[section - 1].collapsed
+                rows.push(Row::Section(section, unread));
+                if self.settings.collapsed(&self.chats[first])
                     && self.search.read(cx).value().trim().is_empty()
                 {
                     continue;
                 }
             } else if combined {
-                rows.push(Row::Heading(name));
+                rows.push(Row::Heading(section.heading()));
             }
             for &i in group {
                 if self.reveal_active && Some(i) == active {
@@ -347,8 +387,10 @@ impl Inbox {
         let pane = |index: usize, rows: Vec<Row>| {
             let mut container = div().flex().flex_col().min_h_0();
             if !combined && let Some(Row::Chat(i)) = rows.first() {
-                container =
-                    container.child(Self::heading(self.settings.section(&self.chats[*i]).1, cx));
+                container = container.child(Self::heading(
+                    self.settings.section(&self.chats[*i]).heading(),
+                    cx,
+                ));
             }
             let measure = rows.iter().position(|row| matches!(row, Row::Chat(_)));
             let list = uniform_list(
@@ -358,7 +400,7 @@ impl Inbox {
                     rows[range]
                         .iter()
                         .map(|row| match *row {
-                            Row::Personal(i, unread) => {
+                            Row::Section(i, unread) => {
                                 inbox.section_heading(i, unread, cx).into_any_element()
                             }
                             Row::Heading(name) => div()
@@ -521,15 +563,33 @@ impl Inbox {
                     .child(search),
             )
             .child(
-                div().flex().items_center().px_3().pb_1().child(
-                    Button::new("sections")
-                        .ghost()
-                        .small()
-                        .compact()
-                        .label("Sections")
-                        .tooltip("Organize personal sections")
-                        .on_click(cx.listener(|s, _, w, cx| s.show_panel(Panel::Sections, w, cx))),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .pb_1()
+                    .child(
+                        Button::new("sections")
+                            .tab_stop(false)
+                            .ghost()
+                            .small()
+                            .compact()
+                            .label("Sections")
+                            .tooltip("Organize personal sections")
+                            .on_click(
+                                cx.listener(|s, _, w, cx| s.show_panel(Panel::Sections, w, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("quiet-feeds")
+                            .tab_stop(false)
+                            .ghost()
+                            .small()
+                            .compact()
+                            .label("Quiet feeds")
+                            .tooltip("Manage quiet conversations")
+                            .on_click(cx.listener(|s, _, w, cx| s.show_panel(Panel::Feeds, w, cx))),
+                    ),
             )
             .child(self.sidebar_controls(cx))
             .when(
