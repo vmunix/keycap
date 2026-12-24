@@ -4,6 +4,7 @@ mod content;
 mod gallery;
 mod history;
 mod media;
+mod reactions;
 mod reads;
 mod sidebar;
 mod tools;
@@ -45,6 +46,8 @@ pub struct Inbox {
     updates: Updates,
     reads: reads::Reads,
     drafts: HashMap<String, Draft>,
+    picker: Option<reactions::Picker>,
+    recent_reactions: Vec<&'static str>,
     confirm_quit: bool,
     samples: Vec<Sample>,
     list_scroll: [UniformListScrollHandle; 3],
@@ -134,6 +137,8 @@ impl Inbox {
             updates: Updates::default(),
             reads: Default::default(),
             drafts: HashMap::new(),
+            picker: None,
+            recent_reactions: Vec::new(),
             confirm_quit: false,
             samples: Vec::new(),
             list_scroll: Default::default(),
@@ -184,6 +189,7 @@ impl Inbox {
             cx.notify();
             return;
         }
+        self.picker = None;
         self.remember_position();
         let old = self.selected.replace(id.clone());
         if let Some(previous) = old.as_ref()
@@ -506,7 +512,8 @@ impl Render for Inbox {
             .flex()
             .flex_col()
             .when(self.confirm_quit, |root| root.child(self.quit_notice(cx)))
-            .child(view.min_h_0().flex_1());
+            .child(view.min_h_0().flex_1())
+            .children(self.picker_view(cx));
         if let Some(start) = building {
             let view_time = start.elapsed();
             for sample in self.samples.drain(..) {

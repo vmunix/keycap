@@ -92,6 +92,7 @@ impl Inbox {
     }
 
     pub(super) fn show_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
         if self.panel == Some(panel) {
             self.close_panel(window, cx);
             return;

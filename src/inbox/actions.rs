@@ -5,28 +5,14 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, IconName, Sizable,
+        ActiveTheme, Disableable, IconName, Selectable, Sizable,
         button::{Button, ButtonVariants},
     },
     prelude::*,
     *,
 };
 
-const EMOJI: &[(&str, &str)] = &[
-    (":+1:", "👍"),
-    (":heart:", "❤️"),
-    (":eyes:", "👀"),
-    (":tada:", "🎉"),
-    (":joy:", "😂"),
-    (":rocket:", "🚀"),
-];
-
-fn emoji(name: &str) -> &str {
-    EMOJI
-        .iter()
-        .find(|(key, _)| *key == name)
-        .map_or(name, |(_, value)| *value)
-}
+use super::reactions::{COMMON, glyph};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
@@ -89,7 +75,7 @@ impl Inbox {
     ) -> impl IntoElement + use<> {
         let id = chat.id.clone();
         let target = msg.id;
-        let visible = target != 0 && (msg.meta.text || msg.meta.attachment) && self.has_composer();
+        let visible = msg.can_react() && self.has_composer();
         div().flex_shrink_0().when(visible, |row| {
             let disabled = !self
                 .drafts
@@ -142,15 +128,18 @@ impl Inbox {
                         .gap_1()
                         .when(msg.meta.edited, |row| row.child("edited"))
                         .children(msg.meta.reactions.iter().enumerate().map(
-                            |(i, (name, count))| {
-                                let label = format!("{} {count}", emoji(name));
+                            |(i, (name, users))| {
+                                let label = format!("{} {}", glyph(name), users.len());
+                                let mine =
+                                    self.username.as_ref().is_some_and(|me| users.contains(me));
                                 let id = chat.id.clone();
                                 let name = name.clone();
                                 Button::new(("reaction", i))
                                     .xsmall()
                                     .compact()
                                     .label(label)
-                                    .tooltip(format!("Toggle {name}"))
+                                    .selected(mine)
+                                    .tooltip(format!("Toggle {name} · {}", users.join(", ")))
                                     .disabled(!active)
                                     .on_click(cx.listener(move |inbox, _, window, cx| {
                                         inbox.perform(
@@ -166,7 +155,13 @@ impl Inbox {
             })
     }
 
-    fn perform(&mut self, id: &str, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn perform(
+        &mut self,
+        id: &str,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(draft) = self.drafts.get(id) else {
             return;
         };
@@ -290,19 +285,31 @@ impl Inbox {
                     .items_center()
                     .gap_1()
                     .child(button("reply", "Reply", Some(Mode::Reply)).primary())
-                    .children(EMOJI.iter().map(|&(name, symbol)| {
+                    .children(COMMON[..6].iter().map(|&name| {
                         let id = chat.id.clone();
                         Button::new(name)
                             .small()
                             .compact()
                             .ghost()
-                            .label(symbol)
+                            .label(glyph(name))
                             .tooltip(format!("Toggle {name}"))
                             .disabled(disabled)
                             .on_click(cx.listener(move |inbox, _, window, cx| {
-                                inbox.perform(&id, Action::React(message, name.into()), window, cx)
+                                inbox.toggle_emoji(&id, message, name, window, cx)
                             }))
                     }))
+                    .child({
+                        let id = chat.id.clone();
+                        Button::new("more-reactions")
+                            .small()
+                            .ghost()
+                            .label("More…")
+                            .tooltip("All reactions · Double-click a message")
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
+                                s.pick_reaction(&id, message, e.position(), window, cx);
+                            }))
+                    })
                     .when_some(own, |row, msg| {
                         let busy = !draft.input.read(cx).value().is_empty();
                         row.when(msg.meta.text, |row| {

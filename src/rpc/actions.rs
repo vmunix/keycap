@@ -56,7 +56,7 @@ pub(super) fn meta(valid: &Valid) -> Meta {
         .into_iter()
         .flatten()
         .filter(|(_, users)| !users.is_empty())
-        .map(|(name, users)| (name.clone(), users.len()))
+        .map(|(name, users)| (name.clone(), users.keys().cloned().collect()))
         .collect();
     Meta {
         text,
@@ -109,7 +109,13 @@ mod tests {
         };
         let metadata = decode(&value);
         assert_eq!(metadata.quote.as_deref(), Some("eli  hi"));
-        assert_eq!(metadata.reactions, vec![(":+1:".to_string(), 2)]);
+        assert_eq!(
+            metadata.reactions,
+            vec![(
+                ":+1:".to_string(),
+                vec!["eli".to_string(), "sam".to_string()]
+            )]
+        );
         assert!(metadata.edited);
         value["replyTo"]["valid"]["clientHeader"]["em"] = json!({});
         assert_eq!(decode(&value).quote.as_deref(), Some("[Exploding message]"));

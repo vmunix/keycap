@@ -2,7 +2,10 @@ module keycap.local/service
 
 go 1.26.0
 
-require github.com/keybase/client/go v0.0.0-20261222191837-5004df86d540
+require (
+	github.com/keybase/client/go v0.0.0-20261222191837-5004df86d540
+	github.com/kyokomi/emoji/v2 v2.2.14
+)
 
 require (
 	bazil.org/fuse v0.0.0-20200424023519-3c101025617f // indirect
@@ -52,7 +55,6 @@ require (
 	github.com/keybase/saltpack v0.0.0-20260909171118-5bef7952e563 // indirect
 	github.com/keybase/stellarnet v0.0.0-20200311180805-6c05850f9050 // indirect
 	github.com/kr/text v0.2.0 // indirect
-	github.com/kyokomi/emoji/v2 v2.2.14 // indirect
 	github.com/lib/pq v1.10.9 // indirect
 	github.com/manucorporat/sse v0.0.0-20160126180136-ee05b128a739 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect

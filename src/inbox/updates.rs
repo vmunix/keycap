@@ -274,6 +274,7 @@ impl Inbox {
                         }
                         new.messages = std::mem::take(&mut old.messages);
                     } else {
+                        self.picker = None;
                         self.selected = None;
                         self.updates.thread = Load::default();
                         self.reset_history(cx);

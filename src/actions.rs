@@ -13,7 +13,7 @@ pub struct Meta {
     pub attachment: bool,
     pub edited: bool,
     pub quote: Option<String>,
-    pub reactions: Vec<(String, usize)>,
+    pub reactions: Vec<(String, Vec<String>)>,
 }
 
 pub fn excerpt(author: &str, body: &str) -> String {
