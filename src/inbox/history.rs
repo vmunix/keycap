@@ -333,6 +333,9 @@ impl Inbox {
         let size = px(if compact { 24. } else { 32. });
         let mut gutter = div().w(size).flex_shrink_0().into_any_element();
         let mut body = div().min_w_0().flex_1();
+        if !gallery {
+            body = body.children(self.reaction_highlight(chat, msg, cx));
+        }
         if !grouped {
             let name = identity::username(&msg.author);
             let account = if matches!(self.status, Status::Preview) {
@@ -404,7 +407,13 @@ impl Inbox {
                             MouseButton::Right,
                             cx.listener(move |s, e: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                s.pick_reaction(&chat, target, e.position, window, cx);
+                                s.pick_reaction(
+                                    &chat,
+                                    target,
+                                    reactions::Origin::Message(e.position),
+                                    window,
+                                    cx,
+                                );
                             }),
                         )
                     })

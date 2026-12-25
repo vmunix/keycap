@@ -301,7 +301,13 @@ impl Inbox {
                             .tooltip("All reactions · Right-click a message")
                             .disabled(disabled)
                             .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
-                                s.pick_reaction(&id, message, e.position(), window, cx);
+                                s.pick_reaction(
+                                    &id,
+                                    message,
+                                    super::reactions::Origin::Actions(e.position()),
+                                    window,
+                                    cx,
+                                );
                             }))
                     })
                     .when_some(own, |row, msg| {
