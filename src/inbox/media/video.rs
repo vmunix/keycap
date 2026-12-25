@@ -32,9 +32,12 @@ impl Video {
             })
             .detach();
             let quit = cx.on_app_quit(|player, _| {
-                // macOS can terminate without dropping entities. Drain the frame
-                // channel so the cancelled decoder drops and kills ffmpeg first.
-                let frames = player.stop();
+                // macOS can terminate without dropping entities. Leave audio to its
+                // own Pending quit handler so GPUI still drains ffplay before exit.
+                player.load = None;
+                player.paused = true;
+                player.tick = None;
+                let frames = player.decoder.take().map(|decoder| decoder.frames);
                 async move {
                     if let Some(frames) = frames {
                         while frames.recv().await.is_ok() {}

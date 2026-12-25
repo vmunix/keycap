@@ -37,13 +37,23 @@ pub struct Section {
     pub collapsed: bool,
 }
 
+fn null_channel_share<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?.unwrap_or(0.5))
+}
+
+fn null_sidebar_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?.unwrap_or(16.5))
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
     #[serde(skip)]
     pub read_only: bool,
     pub grouping: Grouping,
+    #[serde(deserialize_with = "null_channel_share")]
     pub channel_share: f32,
+    #[serde(deserialize_with = "null_sidebar_width")]
     pub sidebar_width_rem: f32,
     pub order: ChatOrder,
     pub sections: Vec<Section>,
@@ -273,15 +283,20 @@ mod tests {
         assert!(restored.compact);
         assert_eq!((restored.font_size, restored.ui_scale), (16, 110));
 
-        // Overflowing floats (parsed as inf) reset to defaults.
-        fs::write(&path, br#"{"channel_share":1e40,"sidebar_width_rem":1e40}"#).unwrap();
-        let sanitized = Settings::load_from_dir(dir.path());
-        assert!(!sanitized.read_only);
-        assert_eq!(sanitized.channel_share, Settings::default().channel_share);
-        assert_eq!(
-            sanitized.sidebar_width_rem,
-            Settings::default().sidebar_width_rem
-        );
+        // Null (from legacy NaN serialization) or overflowing floats reset to defaults.
+        for bad in [
+            &br#"{"channel_share":null,"sidebar_width_rem":null}"#[..],
+            &br#"{"channel_share":1e40,"sidebar_width_rem":1e40}"#[..],
+        ] {
+            fs::write(&path, bad).unwrap();
+            let sanitized = Settings::load_from_dir(dir.path());
+            assert!(!sanitized.read_only);
+            assert_eq!(sanitized.channel_share, Settings::default().channel_share);
+            assert_eq!(
+                sanitized.sidebar_width_rem,
+                Settings::default().sidebar_width_rem
+            );
+        }
 
         // Corrupt JSON switches to read-only and refuses to overwrite the file.
         fs::write(&path, b"{not valid json").unwrap();

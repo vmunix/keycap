@@ -203,7 +203,7 @@ impl Inbox {
             };
             return;
         }
-        self.timeline.older_error = false;
+        self.timeline.older_error = page.offline && adding;
         // The service cursor includes control events that aren't rendered.
         let galleries = self.has_composer();
         let chat = &mut self.chats[index];
@@ -224,7 +224,9 @@ impl Inbox {
             }
             page.messages.append(&mut chat.messages);
             chat.messages = page.messages;
-            if let Some(Goal::Through(read)) = seek {
+            if let Some(Goal::Through(read)) = seek
+                && (!page.offline || chat.messages.first().is_some_and(|m| m.id <= read))
+            {
                 jump = Some(chat.messages.partition_point(|m| m.id <= read));
             }
             // The old first row may lose its day and author headings when we

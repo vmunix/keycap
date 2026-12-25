@@ -228,11 +228,9 @@ pub(super) fn receipt(bytes: &[u8]) -> Result<Page, &'static str> {
         #[serde(rename = "messageID")]
         _id: std::num::NonZeroU32,
     }
-    match reply::<Receipt>(2, bytes) {
-        Ok(_) => Ok(Page::Sent),
-        Err(SIGNED_OUT) => Err(SIGNED_OUT),
-        Err(_) => Err(UNCONFIRMED),
-    }
+    reply::<Receipt>(2, bytes)
+        .map(|_| Page::Sent)
+        .map_err(|_| UNCONFIRMED)
 }
 
 #[cfg(test)]
@@ -458,6 +456,7 @@ mod tests {
         for frame in [
             json!([1,2,null,{"messageID":0}]),
             json!([1,2,null,{"outboxID":"queued"}]),
+            json!([1,2,{"code":201},{"messageID":23}]),
             json!([1,1,null,{"messageID":23}]),
         ] {
             assert!(matches!(
@@ -465,10 +464,6 @@ mod tests {
                 Err(UNCONFIRMED)
             ));
         }
-        assert!(matches!(
-            receipt(&rmp_serde::to_vec(&json!([1,2,{"code":201},{"messageID":23}])).unwrap()),
-            Err(SIGNED_OUT)
-        ));
     }
 
     #[test]

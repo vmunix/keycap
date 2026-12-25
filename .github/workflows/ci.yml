@@ -62,6 +62,7 @@ jobs:
         run: cargo test --locked video -- --ignored
       - name: Verify packaged bundle
         run: |
+          set -o pipefail
           archive=$(./scripts/package-release.sh | tail -n 1)
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
