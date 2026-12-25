@@ -230,6 +230,7 @@ impl Inbox {
         );
         tile.child(frame)
             .children(self.message_footer(chat, msg, cx))
+            .children(self.reaction_highlight(chat, msg, cx))
     }
 }
 

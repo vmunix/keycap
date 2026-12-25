@@ -2,7 +2,7 @@
 use super::*;
 use crate::actions::Action;
 use gpui_kit::component::tooltip::Tooltip;
-use std::sync::LazyLock;
+use std::{cell::Cell, rc::Rc, sync::LazyLock};
 
 const COLUMNS: usize = 8;
 pub(super) const COMMON: &[&str] = &[
@@ -112,10 +112,17 @@ fn results(query: &str, recent: &[&str]) -> Vec<&'static Emoji> {
     matches
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Origin {
+    Message(Point<Pixels>),
+    Actions(Point<Pixels>),
+}
+
 pub(super) struct Picker {
     chat: String,
     message: u32,
-    point: Point<Pixels>,
+    origin: Origin,
+    anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     input: Entity<InputState>,
     _events: Subscription,
     choices: Vec<&'static Emoji>,
@@ -128,7 +135,7 @@ impl Inbox {
         &mut self,
         chat: &str,
         message: u32,
-        point: Point<Pixels>,
+        origin: Origin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -160,7 +167,8 @@ impl Inbox {
         self.picker = Some(Picker {
             chat: chat.into(),
             message,
-            point,
+            origin,
+            anchor: Rc::default(),
             input,
             _events: events,
             choices: results("", &self.recent_reactions),
@@ -253,6 +261,43 @@ impl Inbox {
         }
         cx.notify();
         true
+    }
+
+    pub(super) fn reaction_highlight(
+        &self,
+        chat: &Conversation,
+        msg: &crate::chat::Message,
+        cx: &App,
+    ) -> Option<impl IntoElement + use<>> {
+        let p = self.picker.as_ref()?;
+        if p.chat != chat.id || p.message != msg.id {
+            return None;
+        }
+        let anchor = p.anchor.clone();
+        Some(
+            div()
+                .id("reaction-highlight")
+                .test_support()
+                .absolute()
+                .inset(px(-1.))
+                .when(msg.attachment.is_none(), |highlight| {
+                    highlight.left(px(-6.)).right(px(-6.)).px(px(5.))
+                })
+                .rounded_md()
+                .bg(cx.theme().primary.opacity(0.055))
+                .border_1()
+                .border_color(cx.theme().primary.opacity(0.35))
+                .child(
+                    canvas(
+                        move |bounds, window, _| {
+                            let visible = bounds.intersect(&window.content_mask().bounds);
+                            anchor.set((!visible.is_empty()).then_some(visible));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full(),
+                ),
+        )
     }
 
     pub(super) fn picker_view(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -350,14 +395,60 @@ impl Inbox {
                     )),
             );
         }
+        // The virtual list measures the target during prepaint. Place the popover
+        // afterwards so it follows scrolling, resized rows and incoming messages.
+        let anchor = p.anchor.clone();
+        let origin = p.origin;
+        let this = cx.weak_entity();
         Some(
-            deferred(
-                anchored()
-                    .position(p.point)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(box_view),
+            canvas(
+                move |_, window, cx| {
+                    // More… is also available when the target has scrolled out of view.
+                    let mut bounds = match (anchor.take(), origin) {
+                        (Some(bounds), _) => bounds,
+                        (None, Origin::Actions(click)) => Bounds::new(click, Size::default()),
+                        (None, Origin::Message(_)) => {
+                            window.defer(cx, move |window, cx| {
+                                let _ = this.update(cx, |s, cx| {
+                                    if s.picker
+                                        .as_ref()
+                                        .is_some_and(|p| Rc::ptr_eq(&anchor, &p.anchor))
+                                    {
+                                        s.close_picker(None, window, cx);
+                                    }
+                                });
+                            });
+                            return;
+                        }
+                    };
+                    let middle = window.viewport_size().height / 2.;
+                    // Keep the clicked line visible even on a screenful of text.
+                    if let Origin::Message(click) = origin
+                        && bounds.size.height > middle
+                        && bounds.contains(&click)
+                    {
+                        bounds.origin.y = click.y - px(12.);
+                        bounds.size.height = px(24.);
+                    }
+                    let above = bounds.center().y > middle;
+                    let (from, to) = if above {
+                        (Anchor::BottomLeft, Anchor::TopLeft)
+                    } else {
+                        (Anchor::TopLeft, Anchor::BottomLeft)
+                    };
+                    let mut overlay = anchored()
+                        .anchor(from)
+                        .attach(bounds, to)
+                        .offset(point(px(0.), px(if above { -6. } else { 6. })))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(box_view)
+                        .into_any_element();
+                    overlay.layout_as_root(AvailableSpace::min_size(), window, cx);
+                    window.defer_draw(overlay, Point::default(), 2, None);
+                },
+                |_, _, _, _| {},
             )
-            .with_priority(2)
+            .absolute()
             .into_any_element(),
         )
     }
@@ -514,6 +605,65 @@ mod tests {
                 draft.sending.as_ref().unwrap().reaction,
                 Some((31, ":man-running:".into()))
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_a_right_clicked_message_away_dismisses_the_picker(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            view.update(cx, |s, cx| {
+                s.chats[0].messages[0].body = "Earlier text\n".repeat(50);
+                s.history.reset(5);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.within(("message", 4usize)).click("message-actions", cx);
+            w.within(("message", 5usize))
+                .right_click("reaction-target", cx);
+            assert!(w.find("emoji-picker").visible());
+            view.read(cx).history.scroll_to(Default::default());
+            w.render_frame(cx);
+            assert!(w.try_find("emoji-picker").is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(view.read(cx).picker.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn picker_tracks_the_message_above_and_below_without_covering_it(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            view.update(cx, |s, cx| {
+                let messages = &mut s.chats[0].messages;
+                for (i, msg) in messages.iter_mut().enumerate() {
+                    msg.id = i as u32 + 1;
+                    msg.body = "Test message".into();
+                }
+                s.history.reset(messages.len());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            for id in [1usize, 5] {
+                let row = ("message", id);
+                let text = w.within(row).find("reaction-target").bounds();
+                w.within(row).right_click("reaction-target", cx);
+                let target = w.within(row).find("reaction-highlight").bounds();
+                let picker = w.find("emoji-picker").bounds();
+                assert!(target.contains(&text.center()));
+                assert_eq!(picker.left(), text.left());
+                if id == 1 {
+                    assert!(picker.top() > target.bottom(), "{picker:?} {target:?}");
+                } else {
+                    assert!(picker.bottom() < target.top(), "{picker:?} {target:?}");
+                }
+                w.press("escape", cx);
+                assert!(w.try_find("reaction-highlight").is_none());
+            }
         })
         .unwrap();
     }
