@@ -1,4 +1,4 @@
-//! A local to-do list. Read receipts and explicit dismissal have separate lifetimes.
+//! Unread activity for this account. Done hides an item without marking the chat read.
 use super::*;
 use crate::{
     chat::{Goal, HistoryQuery, Message, Page, Request},
@@ -55,6 +55,8 @@ impl Hit {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Progress {
+    #[serde(default)]
+    read: u32,
     through: u32,
     target: u32,
     quiet: bool,
@@ -65,21 +67,24 @@ struct Progress {
 }
 
 impl Progress {
-    fn observe(&mut self, read: u32, latest: u32, quiet: bool) {
-        // Capture the unread boundary before a dwell or another device moves it.
-        if self.through == self.target {
-            self.through = self.through.max(read);
-        }
-        if quiet != self.quiet {
-            self.quiet = quiet;
+    fn observe(&mut self, read: u32, latest: u32, quiet: bool) -> bool {
+        let scanning = self.through < self.target;
+        let changed = self.read != read || self.quiet != quiet;
+        // A manual mark-unread or a feed change needs a fresh scan. Advancing
+        // past the scan's start also invalidates its saved and in-flight pages.
+        if read < self.read || read > self.through || quiet != self.quiet {
             self.walk = None;
-            if !quiet {
-                self.pending.retain(|_, h| h.reason != Reason::Feed);
-            }
-            self.through = self.through.min(read);
+            self.through = read;
         }
-        self.target = self.target.max(latest).max(self.through);
-        self.dismissed.retain(|id| *id > read || *id > self.through);
+        if changed {
+            self.read = read;
+            self.quiet = quiet;
+            self.pending
+                .retain(|id, hit| *id > read && (quiet || hit.reason != Reason::Feed));
+            self.dismissed.retain(|id| *id > read);
+        }
+        self.target = latest.max(self.through);
+        changed || scanning != (self.through < self.target)
     }
 
     fn finish(&mut self, through: u32, hits: Vec<(u32, Hit)>) {
@@ -91,13 +96,13 @@ impl Progress {
         self.through = through;
     }
 
-    fn reclassify(&mut self, read: u32, bots: &BTreeSet<String>) {
+    fn reclassify(&mut self, bots: &BTreeSet<String>) {
         self.walk = None;
-        self.through = self.through.min(read);
+        self.through = self.read;
         // Sender names live in memory only. Rebuild restored unread feed hits
         // from the service with the new list.
         self.pending
-            .retain(|id, h| *id <= read || h.reason != Reason::Feed || !h.author.is_empty());
+            .retain(|_, h| h.reason != Reason::Feed || !h.author.is_empty());
         self.exclude_bots(bots);
     }
 
@@ -185,7 +190,6 @@ impl Scan {
 pub(super) struct Attention {
     uid: Vec<u8>,
     index: BTreeMap<String, Progress>,
-    before_login: HashMap<String, u32>,
     queue: VecDeque<String>,
     active: Option<Pending>,
     summaries: Option<Pending>,
@@ -196,6 +200,32 @@ pub(super) struct Attention {
 }
 
 impl Attention {
+    pub(super) fn observe<'a>(
+        &mut self,
+        chats: impl IntoIterator<Item = &'a Conversation>,
+        settings: &Settings,
+    ) {
+        if self.uid.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for chat in chats {
+            if chat.read >= chat.latest && !self.index.contains_key(&chat.id) {
+                continue;
+            }
+            let p = self.index.entry(chat.id.clone()).or_default();
+            changed |= p.observe(chat.read, chat.latest, settings.quiet.contains(&chat.id));
+            if p.through >= p.target {
+                self.failed.remove(&chat.id);
+            } else if !self.queue.contains(&chat.id) {
+                self.queue.push_back(chat.id.clone());
+            }
+        }
+        if changed {
+            self.save();
+        }
+    }
+
     fn apply_page(&mut self, id: String, walk: Scan, result: Step) {
         self.active = None;
         let p = self.index.get_mut(&id).unwrap();
@@ -270,10 +300,10 @@ impl Inbox {
     }
 
     pub(super) fn attention_account(&mut self, uid: Vec<u8>, cx: &mut Context<Self>) {
-        if uid != self.attention.uid {
+        let changed = uid != self.attention.uid;
+        if changed {
             let mut state = Attention {
                 uid,
-                before_login: std::mem::take(&mut self.attention.before_login),
                 ..Default::default()
             };
             if !state.uid.is_empty() && !cfg!(test) {
@@ -283,51 +313,23 @@ impl Inbox {
                 }
             }
             self.attention = state;
-            if self.panel == Some(Panel::Attention) {
-                self.load_summaries(cx);
-            }
         }
         self.scan_attention(cx);
+        if changed && self.panel == Some(Panel::Attention) {
+            self.load_summaries(cx);
+        }
     }
 
     pub(super) fn scan_attention(&mut self, cx: &mut Context<Self>) {
         if self.inbox_offline || self.chats.is_empty() {
             return;
         }
-        let state = &mut self.attention;
-        let mut changed = false;
-        for c in &self.chats {
-            // The first inbox can arrive before account identification.
-            if state.uid.is_empty() {
-                if c.read < c.latest {
-                    state.before_login.entry(c.id.clone()).or_insert(c.read);
-                }
-                continue;
-            }
-            let read = state.before_login.remove(&c.id).unwrap_or(c.read);
-            if read >= c.latest && !state.index.contains_key(&c.id) {
-                continue;
-            }
-            let quiet = self.settings.quiet.contains(&c.id);
-            let p = state.index.entry(c.id.clone()).or_insert_with(|| Progress {
-                quiet,
-                ..Default::default()
-            });
-            let before = (p.through, p.through < p.target, p.quiet, p.dismissed.len());
-            p.observe(read, c.latest, quiet);
-            changed |= before != (p.through, p.through < p.target, p.quiet, p.dismissed.len());
-            if p.through < p.target && !state.queue.contains(&c.id) {
-                state.queue.push_back(c.id.clone());
-            }
-        }
-        if changed {
-            state.save();
-        }
+        self.attention.observe(&self.chats, &self.settings);
         self.next_scan(cx);
     }
 
     // Process one page per chat, round-robin. The cursor stays in memory.
-    fn next_scan(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn next_scan(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.attention;
         if state.active.is_some() || self.inbox_offline {
             return;
@@ -393,7 +395,7 @@ impl Inbox {
             if let Some(p) = self.attention.index.get_mut(&c.id)
                 && p.quiet
             {
-                p.reclassify(c.read, &self.settings.bots);
+                p.reclassify(&self.settings.bots);
             }
         }
         self.attention.save();
@@ -565,7 +567,7 @@ impl Inbox {
                     .child(self.close_button(cx)),
             )
             .child(div().text_sm().text_color(muted).child(
-                "Mentions, replies to you and people in quiet feeds. Done clears only this list.",
+                "Unread mentions, replies and messages from people in quiet feeds. Done hides an item without marking it read.",
             ));
         if state.read_only || state.save_failed {
             panel = panel.child(

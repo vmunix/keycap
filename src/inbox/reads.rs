@@ -134,29 +134,35 @@ impl Inbox {
                 cx.spawn(async move |this, cx| {
                     if let Ok(result) = rx.recv().await {
                         let _ = this.update(cx, |s, cx| {
-                            s.reads.pending.remove(&id);
-                            s.reads.failed.remove(&id);
-                            if let Some(chat) = s.chats.iter_mut().find(|c| c.id == id)
-                                && chat.read < through
-                            {
-                                if result.is_ok() {
-                                    chat.read = through;
-                                    if s.selected.as_ref() == Some(&id) {
-                                        s.history.remeasure();
-                                    }
-                                    s.reads.accepted.insert(id, through);
-                                    s.sort_chats();
-                                } else {
-                                    s.reads.failed.insert(id, through);
-                                }
-                            }
-                            cx.notify();
+                            s.finish_read(id, through, result.is_ok(), cx);
                         });
                     }
                 })
             },
         );
         self.reads.pending.insert(key, pending);
+    }
+
+    fn finish_read(&mut self, id: String, through: u32, accepted: bool, cx: &mut Context<Self>) {
+        self.reads.pending.remove(&id);
+        self.reads.failed.remove(&id);
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.id == id)
+            && chat.read < through
+        {
+            if accepted {
+                chat.read = through;
+                self.attention.observe([&*chat], &self.settings);
+                self.next_scan(cx);
+                if self.selected.as_ref() == Some(&id) {
+                    self.history.remeasure();
+                }
+                self.reads.accepted.insert(id, through);
+                self.sort_chats();
+            } else {
+                self.reads.failed.insert(id, through);
+            }
+        }
+        cx.notify();
     }
 }
 
@@ -180,6 +186,30 @@ mod tests {
         chats[0].read = 2;
         reads.reconcile(&mut chats, false);
         assert_eq!(chats[0].read, 2);
+    }
+
+    #[gpui_kit::test]
+    fn only_an_accepted_read_clears_needs_me_before_the_inbox_echo(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext, base::Root, px, size};
+        cx.update(crate::init);
+        cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut s = super::Inbox::new(crate::preview::conversations(), window, cx);
+                s.attention_account(vec![1], cx);
+                s.chats[0].read = 2;
+                s.preview_attention();
+                assert_eq!(s.attention.count(&s.chats), 2);
+                s.finish_read("api".into(), 5, false, cx);
+                assert_eq!(s.attention.count(&s.chats), 2);
+                s.finish_read("api".into(), 5, true, cx);
+                assert_eq!(s.attention.count(&s.chats), 1);
+                assert_eq!(s.reads.accepted["api"], 5);
+                s
+            });
+            Root::new(view, window, cx)
+        });
     }
 
     #[gpui_kit::test]
