@@ -31,6 +31,84 @@ struct Emoji {
     keywords: String,
 }
 
+impl Emoji {
+    // Search hints only. Keybase aliases and reaction keys still come from the service.
+    fn phrases(&self) -> &'static [&'static str] {
+        match self.code {
+            ":joy:" => &["lol", "haha", "funny", "laugh", "tears of joy"],
+            ":rolling_on_the_floor_laughing:" => &["lmao", "lmfao", "hilarious"],
+            ":laughing:" => &["hehe", "laugh out loud"],
+            ":sweat_smile:" => &["phew", "nervous", "awkward"],
+            ":pray:" => &["thanks", "thank you", "thx", "ty", "please", "grateful"],
+            ":raised_hands:" => &["yay", "hooray", "high five", "praise"],
+            ":clap:" => &["applause", "bravo", "well done", "nice work"],
+            ":tada:" => &[
+                "congrats",
+                "congratulations",
+                "celebrate",
+                "party",
+                "woohoo",
+            ],
+            ":+1:" => &["yes", "yep", "agree", "like", "lgtm", "sounds good"],
+            ":-1:" => &["no", "nope", "disagree", "dislike"],
+            ":white_check_mark:" => &["check", "done", "approved", "fixed", "complete"],
+            ":x:" => &["wrong", "reject", "cancel"],
+            ":rocket:" => &["ship it", "shipit", "launch", "deploy"],
+            ":eyes:" => &["looking", "watching", "seen", "reviewing"],
+            ":saluting_face:" => &["ack", "on it", "got it", "salute"],
+            ":handshake:" => &["deal", "agreed"],
+            ":heart:" => &["love", "red heart"],
+            ":heart_hands:" => &["appreciate", "gratitude"],
+            ":hugging_face:" => &["hug", "support"],
+            ":wave:" => &["hi", "hello", "bye"],
+            ":cry:" => &["sad", "tear"],
+            ":sob:" => &["crying", "bawling"],
+            ":exploding_head:" => &["mind blown", "mindblown", "wow"],
+            ":thinking_face:" => &["hmm", "wonder", "ponder"],
+            ":face_palm:" => &["oops", "doh", "smh"],
+            ":shrug:" => &["idk", "dunno", "no idea"],
+            ":fire:" => &["hot", "lit", "awesome"],
+            ":bulb:" => &["idea", "lightbulb"],
+            ":beers:" => &["cheers"],
+            ":crossed_fingers:" => &["good luck", "hope"],
+            _ => &[],
+        }
+    }
+
+    fn rank(&self, query: &str) -> Option<(u8, usize)> {
+        if self.glyph == query {
+            return Some((0, 0));
+        }
+        let names = self
+            .keywords
+            .split(':')
+            .map(str::trim)
+            .filter(|name| name.contains(query))
+            .map(|name| {
+                let rank = if name == query {
+                    0
+                } else if name.starts_with(query) {
+                    2
+                } else {
+                    4
+                };
+                (rank, name.len())
+            });
+        let hints = self
+            .phrases()
+            .iter()
+            .copied()
+            .filter(|hint| hint.starts_with(query))
+            .map(|hint| (if hint == query { 1 } else { 3 }, hint.len()));
+        names.chain(hints).min().or_else(|| {
+            query
+                .split_whitespace()
+                .all(|word| self.keywords.contains(word))
+                .then_some((5, self.keywords.len()))
+        })
+    }
+}
+
 static CATALOG: LazyLock<Vec<Emoji>> = LazyLock::new(|| {
     include_str!(concat!(env!("OUT_DIR"), "/emoji.tsv"))
         .lines()
@@ -78,18 +156,15 @@ fn results(query: &str, recent: &[&str]) -> Vec<&'static Emoji> {
         .trim()
         .trim_matches(':')
         .to_lowercase()
-        .replace('_', " ");
-    let mut matches = CATALOG
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let available = CATALOG
         .iter()
-        .filter(|e| {
-            !e.code.starts_with(":skin-tone-")
-                && (e.glyph == query
-                    || query
-                        .split_whitespace()
-                        .all(|word| e.keywords.contains(word)))
-        })
-        .collect::<Vec<_>>();
+        .filter(|e| !e.code.starts_with(":skin-tone-"));
     if query.is_empty() {
+        let mut matches = available.collect::<Vec<_>>();
         matches.sort_by_cached_key(|e| {
             recent
                 .iter()
@@ -98,18 +173,13 @@ fn results(query: &str, recent: &[&str]) -> Vec<&'static Emoji> {
                 .position(|c| c == e.code)
                 .unwrap_or(usize::MAX)
         });
-    } else {
-        matches.sort_by_cached_key(|e| {
-            e.keywords
-                .split(':')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|name| (name != query, !name.starts_with(&query), name.len()))
-                .min()
-                .unwrap()
-        });
+        return matches;
     }
-    matches
+    let mut matches = available
+        .filter_map(|e| e.rank(&query).map(|rank| (rank, e)))
+        .collect::<Vec<_>>();
+    matches.sort_by_key(|(rank, _)| *rank);
+    matches.into_iter().map(|(_, e)| e).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -485,6 +555,30 @@ mod tests {
         }
         assert_eq!(recent, [":runner:", ":wave:"]);
         assert_eq!(results("", &recent)[0].code, ":runner:");
+    }
+
+    #[test]
+    fn common_phrases_rank_ahead_of_partial_matches_without_changing_shortcodes() {
+        for (query, expected) in [
+            ("LOL", ":joy:"),
+            ("lollipop", ":lollipop:"),
+            ("thanks", ":pray:"),
+            ("  thank   you ", ":pray:"),
+            ("thx", ":pray:"),
+            ("sounds_good", ":+1:"),
+            ("lgtm", ":+1:"),
+            ("ship it", ":rocket:"),
+            ("ship", ":ship:"),
+            ("mind blown", ":exploding_head:"),
+            ("high five", ":raised_hands:"),
+            ("love", ":heart:"),
+            ("jo", ":joy:"),
+            ("hands raised", ":raised_hands:"),
+        ] {
+            assert_eq!(results(query, &[])[0].code, expected, "{query}");
+        }
+        assert_eq!(glyph(":lol:"), ":lol:");
+        assert!(results("not-an-emoji", &[]).is_empty());
     }
 
     fn fixture(cx: &mut TestAppContext) -> (gpui_kit::WindowHandle<Root>, gpui_kit::Entity<Inbox>) {
