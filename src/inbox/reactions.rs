@@ -1,6 +1,7 @@
 //! Pick a Keybase shortcode without touching the composer or its draft.
 use super::*;
 use crate::actions::Action;
+use emojis::Group;
 use gpui_kit::component::tooltip::Tooltip;
 use std::{cell::Cell, rc::Rc, sync::LazyLock};
 
@@ -24,6 +25,43 @@ pub(super) const COMMON: &[&str] = &[
     ":clap:",
     ":wave:",
     ":-1:",
+    ":grin:",
+    ":blush:",
+    ":wink:",
+    ":heart_eyes:",
+    ":sunglasses:",
+    ":rolling_on_the_floor_laughing:",
+    ":exploding_head:",
+    ":saluting_face:",
+    ":cry:",
+    ":sob:",
+    ":scream:",
+    ":skull:",
+    ":face_palm:",
+    ":shrug:",
+    ":ok_hand:",
+    ":crossed_fingers:",
+    ":handshake:",
+    ":muscle:",
+    ":heart_hands:",
+    ":white_check_mark:",
+    ":x:",
+    ":bulb:",
+    ":sparkles:",
+    ":beers:",
+];
+
+const CATEGORIES: &[(Option<Group>, &str, &str)] = &[
+    (None, "⭐", "Frequently used"),
+    (Some(Group::SmileysAndEmotion), "😀", "Smileys & emotion"),
+    (Some(Group::PeopleAndBody), "👋", "People & body"),
+    (Some(Group::AnimalsAndNature), "🐶", "Animals & nature"),
+    (Some(Group::FoodAndDrink), "🍎", "Food & drink"),
+    (Some(Group::TravelAndPlaces), "🚗", "Travel & places"),
+    (Some(Group::Activities), "⚽", "Activities"),
+    (Some(Group::Objects), "💡", "Objects"),
+    (Some(Group::Symbols), "🔣", "Symbols"),
+    (Some(Group::Flags), "🏁", "Flags"),
 ];
 
 struct Emoji {
@@ -145,15 +183,40 @@ pub(super) fn glyph(code: &str) -> &str {
     LOOKUP.get(code).map_or(code, |e| e.glyph)
 }
 
-pub(super) fn remember(recent: &mut Vec<&'static str>, code: &str) {
-    if let Some(emoji) = LOOKUP.get(code) {
-        recent.retain(|&c| c != emoji.code);
-        recent.insert(0, emoji.code);
-        recent.truncate(COLUMNS);
+fn browse(group: Option<Group>, frequent: &[String]) -> Vec<&'static Emoji> {
+    if let Some(group) = group {
+        // Unicode supplies the order. Only offer Keybase reactions.
+        return group
+            .emojis()
+            .filter_map(|emoji| {
+                let key = match emoji.as_str() {
+                    "Ⓜ️" => ":m:", // Keybase uses a lowercase circled m.
+                    glyph => glyph,
+                };
+                LOOKUP.get(key).copied()
+            })
+            .collect();
     }
+    let mut choices = Vec::new();
+    for code in frequent
+        .iter()
+        .map(String::as_str)
+        .chain(COMMON.iter().copied())
+    {
+        if let Some(&emoji) = LOOKUP.get(code)
+            && !emoji.code.starts_with(":skin-tone-")
+            && !choices.iter().any(|e: &&Emoji| e.code == emoji.code)
+        {
+            choices.push(emoji);
+            if choices.len() == COMMON.len() {
+                break;
+            }
+        }
+    }
+    choices
 }
 
-fn results(query: &str, recent: &[&str]) -> Vec<&'static Emoji> {
+fn results(query: &str) -> Vec<&'static Emoji> {
     let query = query
         .trim()
         .trim_matches(':')
@@ -165,18 +228,6 @@ fn results(query: &str, recent: &[&str]) -> Vec<&'static Emoji> {
     let available = CATALOG
         .iter()
         .filter(|e| !e.code.starts_with(":skin-tone-"));
-    if query.is_empty() {
-        let mut matches = available.collect::<Vec<_>>();
-        matches.sort_by_cached_key(|e| {
-            recent
-                .iter()
-                .copied()
-                .chain(COMMON.iter().copied())
-                .position(|c| c == e.code)
-                .unwrap_or(usize::MAX)
-        });
-        return matches;
-    }
     let mut matches = available
         .filter_map(|e| e.rank(&query).map(|rank| (rank, e)))
         .collect::<Vec<_>>();
@@ -197,9 +248,29 @@ pub(super) struct Picker {
     anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     input: Entity<InputState>,
     _events: Subscription,
+    category: usize,
     choices: Vec<&'static Emoji>,
     index: usize,
     scroll: UniformListScrollHandle,
+}
+
+fn browsing(query: &str) -> bool {
+    query
+        .chars()
+        .all(|c| c.is_whitespace() || matches!(c, ':' | '_'))
+}
+
+impl Picker {
+    fn reset(&mut self, choices: Vec<&'static Emoji>) {
+        self.choices = choices;
+        self.index = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn select(&mut self, category: usize, frequent: &[String]) {
+        self.category = category;
+        self.reset(browse(CATEGORIES[category].0, frequent));
+    }
 }
 
 impl Inbox {
@@ -222,9 +293,12 @@ impl Inbox {
             };
             match event {
                 InputEvent::Change => {
-                    picker.choices = results(&input.read(cx).value(), &inbox.recent_reactions);
-                    picker.index = 0;
-                    picker.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    let query = input.read(cx).value();
+                    if browsing(&query) {
+                        picker.select(picker.category, &inbox.frequent_reactions);
+                    } else {
+                        picker.reset(results(&query));
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -243,7 +317,8 @@ impl Inbox {
             anchor: Rc::default(),
             input,
             _events: events,
-            choices: results("", &self.recent_reactions),
+            category: 0,
+            choices: browse(None, &self.frequent_reactions),
             index: 0,
             scroll: UniformListScrollHandle::default(),
         });
@@ -303,6 +378,16 @@ impl Inbox {
             self.toggle_emoji(&picker.chat, picker.message, code, window, cx);
         }
         cx.notify();
+    }
+
+    fn step_category(&mut self, step: isize, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.picker
+            && browsing(&p.input.read(cx).value())
+        {
+            let category = (p.category as isize + step).rem_euclid(CATEGORIES.len() as isize);
+            p.select(category as usize, &self.frequent_reactions);
+            cx.notify();
+        }
     }
 
     fn picker_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -378,6 +463,11 @@ impl Inbox {
             .id("emoji-picker")
             .test_support()
             .occlude()
+            .key_context("EmojiPicker")
+            .on_action(cx.listener(|s, _: &crate::NextEmojiCategory, _, cx| s.step_category(1, cx)))
+            .on_action(
+                cx.listener(|s, _: &crate::PreviousEmojiCategory, _, cx| s.step_category(-1, cx)),
+            )
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.modifiers == Modifiers::default()
                     && s.picker_key(&e.keystroke.key, window, cx)
@@ -409,6 +499,45 @@ impl Inbox {
                         .cleanable(true),
                 ),
             );
+        let browsing = browsing(&p.input.read(cx).value());
+        if browsing {
+            let mut tabs = div().flex().flex_shrink_0();
+            for (i, &(_, icon, label)) in CATEGORIES.iter().enumerate() {
+                tabs = tabs.child(
+                    div()
+                        .id(("emoji-category", i))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .aria_selected(i == p.category)
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(i == p.category, |b| {
+                            b.bg(cx.theme().accent)
+                                .border_1()
+                                .border_color(cx.theme().primary)
+                        })
+                        .hover(|b| b.bg(cx.theme().muted))
+                        .text_size(px(16.))
+                        .child(icon)
+                        .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+                        .on_click(cx.listener(move |s, _, window, cx| {
+                            if let Some(p) = &mut s.picker {
+                                p.select(i, &s.frequent_reactions);
+                                p.input.read(cx).focus_handle(cx).focus(window, cx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            box_view = box_view.child(tabs);
+        }
         if p.choices.is_empty() {
             box_view = box_view.child(div().p_3().text_sm().child("No matching emoji"));
         } else {
@@ -502,12 +631,12 @@ impl Inbox {
                     let gap = px(6.);
                     let margin = px(8.);
                     let space = |b: Bounds<Pixels>| b.top().max(height - b.bottom()) - gap - margin;
-                    // Leave room for search, hints and two rows when a long message
-                    // fills the window. Keep the clicked line or More… button clear.
-                    if space(bounds) < window.rem_size() * 6. + px(CELL * 2.) {
+                    // Reserve the toolbar even when filtering so typing never flips
+                    // the picker across a tall message. Keep the clicked line clear.
+                    if space(bounds) < window.rem_size() * 6. + px(28. + CELL) {
                         let y = match origin {
                             Origin::Message(click) => click.y.clamp(bounds.top(), bounds.bottom()),
-                            Origin::Actions(click) => click.y,
+                            Origin::Actions(_) => bounds.center().y,
                         };
                         bounds.origin.y = y - px(12.);
                         bounds.size.height = px(24.);
@@ -523,7 +652,12 @@ impl Inbox {
                         .attach(bounds, to)
                         .offset(point(px(0.), if above { -gap } else { gap }))
                         .snap_to_window_with_margin(margin)
-                        .child(box_view.max_h(space(bounds)))
+                        // Keep the search field at the fixed edge as results shrink.
+                        .child(
+                            box_view
+                                .when(above, |v| v.flex_col_reverse())
+                                .max_h(space(bounds)),
+                        )
                         .into_any_element();
                     overlay.layout_as_root(AvailableSpace::min_size(), window, cx);
                     window.defer_draw(overlay, Point::default(), 2, None);
@@ -556,17 +690,47 @@ mod tests {
                 .iter()
                 .all(|&code| CATALOG.iter().any(|e| e.code == code))
         );
-        assert_eq!(results("Germany", &[])[0].code, ":de:");
-        assert_eq!(results("running", &[])[0].code, ":runner:");
-        assert_eq!(results("party popper", &[])[0].code, ":tada:");
-        assert_eq!(results(":thumbsup:", &[])[0].code, ":+1:");
-        assert_eq!(results("🚀", &[])[0].code, ":rocket:");
-        let mut recent = Vec::new();
-        for code in [":runner:", ":wave:", ":man-running:"] {
-            super::remember(&mut recent, code);
+        assert_eq!(results("Germany")[0].code, ":de:");
+        assert_eq!(results("running")[0].code, ":runner:");
+        assert_eq!(results("party popper")[0].code, ":tada:");
+        assert_eq!(results(":thumbsup:")[0].code, ":+1:");
+        assert_eq!(results("🚀")[0].code, ":rocket:");
+    }
+
+    #[test]
+    fn every_supported_reaction_is_in_one_category() {
+        let mut expected = CATALOG
+            .iter()
+            .map(|e| e.code)
+            .filter(|code| !code.starts_with(":skin-tone-"))
+            .collect::<Vec<_>>();
+        let mut actual = Vec::new();
+        for &(group, _, _) in &super::CATEGORIES[1..] {
+            let entries = super::browse(group, &[]);
+            assert!(!entries.is_empty());
+            actual.extend(entries.iter().map(|e| e.code));
         }
-        assert_eq!(recent, [":runner:", ":wave:"]);
-        assert_eq!(results("", &recent)[0].code, ":runner:");
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn frequent_reactions_preserve_service_order_and_fill_one_grid() {
+        let frequent = [
+            ":man-running:",
+            ":heart:",
+            ":runner:",
+            ":custom:",
+            ":skin-tone-2:",
+            ":wave:",
+        ]
+        .map(String::from);
+        let choices = super::browse(None, &frequent);
+        let codes = choices.iter().map(|e| e.code).collect::<Vec<_>>();
+        assert_eq!(&codes[..4], &[":runner:", ":heart:", ":wave:", ":+1:"]);
+        assert_eq!(codes.len(), super::COLUMNS * super::MAX_ROWS);
+        assert_eq!(codes.iter().filter(|&&c| c == ":heart:").count(), 1);
     }
 
     #[test]
@@ -587,10 +751,10 @@ mod tests {
             ("jo", ":joy:"),
             ("hands raised", ":raised_hands:"),
         ] {
-            assert_eq!(results(query, &[])[0].code, expected, "{query}");
+            assert_eq!(results(query)[0].code, expected, "{query}");
         }
         assert_eq!(glyph(":lol:"), ":lol:");
-        assert!(results("not-an-emoji", &[]).is_empty());
+        assert!(results("not-an-emoji").is_empty());
     }
 
     fn fixture(cx: &mut TestAppContext) -> (gpui_kit::WindowHandle<Root>, gpui_kit::Entity<Inbox>) {
@@ -624,6 +788,66 @@ mod tests {
             Root::new(view, window, cx)
         });
         (window, entity.unwrap())
+    }
+
+    #[gpui_kit::test]
+    fn a_new_ranking_waits_for_the_next_picker(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.right_click("reaction-target", cx);
+            assert_eq!(w.find(("emoji", 0usize)).label(), Some(":+1:"));
+            view.update(cx, |s, cx| {
+                s.frequent_reactions = vec![":wave:".into()];
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find(("emoji", 0usize)).label(), Some(":+1:"));
+            w.press("escape", cx);
+            w.right_click("reaction-target", cx);
+            assert_eq!(w.find(("emoji", 0usize)).label(), Some(":wave:"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn category_navigation_search_and_clear(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.right_click("reaction-target", cx);
+            let initial = w.find("emoji-picker").bounds();
+            w.press("shift-tab", cx);
+            assert_eq!(w.find(("emoji-category", 9usize)).selected(), Some(true));
+            w.press("tab", cx);
+            assert_eq!(w.find(("emoji-category", 0usize)).selected(), Some(true));
+            w.press("right", cx);
+            w.click(("emoji-category", 1usize), cx);
+            assert_eq!(w.find("emoji-picker").bounds(), initial);
+            assert_eq!(w.find(("emoji", 0usize)).selected(), Some(true));
+            assert_eq!(w.find(("emoji", 0usize)).label(), Some(":grinning:"));
+            w.input("thanks", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(("emoji", 0usize)).label(), Some(":pray:"));
+            assert!(w.try_find(("emoji-category", 1usize)).is_none());
+            for _ in 0..6 {
+                w.press("backspace", cx);
+            }
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(("emoji-category", 1usize)).selected(), Some(true));
+            assert_eq!(w.find(("emoji", 0usize)).label(), Some(":grinning:"));
+            w.press("escape", cx);
+            assert!(view.read(cx).drafts["api"].sending.is_none());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -758,6 +982,7 @@ mod tests {
                 let row = ("message", id);
                 let text = w.within(row).find("reaction-target").bounds();
                 w.within(row).right_click("reaction-target", cx);
+                w.click(("emoji-category", 1usize), cx);
                 let target = w.within(row).find("reaction-highlight").bounds();
                 let picker = w.find("emoji-picker").bounds();
                 assert!(target.contains(&text.center()));
@@ -783,24 +1008,63 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn more_keeps_a_visible_target_clear_at_minimum_height(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = fixture(cx);
+        cx.simulate_window_resize(window.into(), size(px(800.), px(440.)));
+        cx.update_window(window.into(), |_, w, cx| {
+            view.update(cx, |s, cx| {
+                let messages = &mut s.chats[0].messages;
+                messages[1].id = 32;
+                messages[1].author = "eli".into();
+                messages[1].body = "Next".into();
+                s.history.reset(2);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.within(("message", 31usize)).click("message-actions", cx);
+            w.click("more-reactions", cx);
+            let msg = w.find("reaction-highlight").bounds();
+            let picker = w.find("emoji-picker").bounds();
+            assert!(
+                picker.bottom() < msg.top() || picker.top() > msg.bottom(),
+                "{msg:?} {picker:?}"
+            );
+            let first = w.find(("emoji", 0usize)).bounds();
+            assert!(picker.contains(&first.center()));
+            assert!(
+                picker.bottom() <= w.viewport_size().height - px(7.),
+                "{picker:?}"
+            );
+            let search = w.find("emoji-search").bounds();
+            w.input("thanks", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("emoji-search").bounds(), search);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn picker_shrinks_for_one_result_and_expands_on_clear(cx: &mut TestAppContext) {
         cx.update(init);
         let (window, _) = fixture(cx);
-        let initial = cx
+        let (initial, search) = cx
             .update_window(window.into(), |_, w, cx| {
                 w.render_frame(cx);
                 w.right_click("reaction-target", cx);
                 let bounds = w.find("emoji-picker").bounds();
+                let search = w.find("emoji-search").bounds();
                 w.input("raised hands", cx);
-                bounds
+                (bounds, search)
             })
             .unwrap();
         cx.update_window(window.into(), |_, w, cx| {
             w.render_frame(cx);
             let single = w.find("emoji-picker").bounds();
-            assert_eq!(
-                initial.size.height - single.size.height,
-                px(super::CELL * (super::MAX_ROWS - 1) as f32)
+            assert_eq!(w.find("emoji-search").bounds(), search);
+            assert!(
+                initial.size.height - single.size.height
+                    >= px(super::CELL * (super::MAX_ROWS - 1) as f32)
             );
             assert_eq!(single.size.width, initial.size.width);
             assert!(w.find(("emoji", 0usize)).visible());
