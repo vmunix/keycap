@@ -23,6 +23,8 @@ actions!(
         FindChat,
         NextChat,
         PreviousChat,
+        NextEmojiCategory,
+        PreviousEmojiCategory,
         Refresh,
         Commands,
         Preferences,
@@ -76,6 +78,8 @@ fn init(cx: &mut App) {
         KeyBinding::new("escape", CloseWindow, Some("ImageViewer")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-w", CloseWindow, Some("ImageViewer")),
+        KeyBinding::new("tab", NextEmojiCategory, Some("EmojiPicker")),
+        KeyBinding::new("shift-tab", PreviousEmojiCategory, Some("EmojiPicker")),
         KeyBinding::new("ctrl-tab", NextChat, None),
         KeyBinding::new("ctrl-shift-tab", PreviousChat, None),
     ]);

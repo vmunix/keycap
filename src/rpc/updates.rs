@@ -11,6 +11,15 @@ struct Event {
 struct Activity {
     #[serde(rename = "incomingMessage")]
     incoming: Option<Incoming>,
+    #[serde(rename = "reactionUpdate")]
+    reactions: Option<ReactionUpdate>,
+}
+#[derive(Deserialize)]
+struct ReactionUpdate {
+    #[serde(rename = "convID", with = "serde_bytes")]
+    id: Vec<u8>,
+    #[serde(rename = "userReacjis")]
+    user: UserReacjis,
 }
 #[derive(Deserialize)]
 struct Incoming {
@@ -46,8 +55,15 @@ fn notification(frame: &[u8]) -> Result<Option<Change>, &'static str> {
     };
     Ok(match method.as_str() {
         "chat.1.NotifyChat.NewChatActivity" => {
-            Some(match event.activity.and_then(|a| a.incoming) {
-                Some(msg) => {
+            Some(match event.activity {
+                Some(Activity {
+                    reactions: Some(update),
+                    ..
+                }) => Change::Reactions(hex::encode(update.id), update.user.names()),
+                Some(Activity {
+                    incoming: Some(msg),
+                    ..
+                }) => {
                     let id = hex::encode(msg.id);
                     // Appends and reactions do not invalidate old excerpts.
                     match msg
@@ -60,7 +76,7 @@ fn notification(frame: &[u8]) -> Result<Option<Change>, &'static str> {
                         _ => Change::Thread(id),
                     }
                 }
-                None => Change::Resync,
+                _ => Change::Resync,
             })
         }
         "chat.1.NotifyChat.ChatInboxStale"
@@ -200,6 +216,19 @@ mod tests {
         ))
         .unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn reaction_update_carries_account_ranking_for_the_affected_chat() {
+        let frame = json!([2,"chat.1.NotifyChat.NewChatActivity",[{"activity":{"reactionUpdate":{
+            "convID":[171,205],"userReacjis":{"topReacjis":[{"name":":joy:"}]}
+        }}}]]);
+        let change = notification(&rmp_serde::to_vec(&frame).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(change.affects("abcd"));
+        assert!(!change.affects("other"));
+        assert!(matches!(change, Change::Reactions(_, codes) if codes == [":joy:"]));
     }
 
     #[test]

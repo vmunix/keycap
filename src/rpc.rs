@@ -103,29 +103,61 @@ async fn inbox(stream: &mut Async<UnixStream>, seq: u32) -> Result<Vec<u8>, &'st
     .await
 }
 
-pub async fn account(path: &Path) -> Result<(String, Vec<u8>), &'static str> {
-    #[derive(Deserialize)]
-    struct Current {
-        user: Option<User>,
+#[derive(Deserialize)]
+struct UserReacjis {
+    #[serde(rename = "topReacjis", deserialize_with = "nullable_list")]
+    top: Vec<Reacji>,
+}
+
+#[derive(Deserialize)]
+struct Reacji {
+    name: String,
+}
+
+impl UserReacjis {
+    fn names(self) -> Vec<String> {
+        self.top.into_iter().map(|r| r.name).collect()
     }
+}
+
+pub struct Account {
+    pub username: String,
+    pub uid: Vec<u8>,
+    pub frequent: Vec<String>,
+}
+
+fn decode_account(data: &[u8]) -> Result<Account, &'static str> {
     #[derive(Deserialize)]
-    struct User {
+    #[serde(rename_all = "camelCase")]
+    struct Bootstrap {
+        logged_in: bool,
         username: String,
         uid: String,
+        user_reacjis: UserReacjis,
     }
+    let account: Bootstrap = reply(1, data)?;
+    if !account.logged_in {
+        return Err(SIGNED_OUT);
+    }
+    Ok(Account {
+        username: account.username,
+        uid: hex::decode(account.uid).map_err(|_| INVALID)?,
+        frequent: account.user_reacjis.names(),
+    })
+}
+
+pub async fn account(path: &Path) -> Result<Account, &'static str> {
     let mut socket = Async::<UnixStream>::connect(path)
         .await
         .map_err(|_| TRANSPORT)?;
     let data = call(
         &mut socket,
         1,
-        "keybase.1.config.getCurrentStatus",
+        "keybase.1.config.getBootstrapStatus",
         json!({"sessionID":0}),
     )
     .await?;
-    let current: Current = reply(1, &data)?;
-    let user = current.user.ok_or(SIGNED_OUT)?;
-    Ok((user.username, hex::decode(user.uid).map_err(|_| INVALID)?))
+    decode_account(&data)
 }
 
 async fn thread(
@@ -588,6 +620,32 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_supplies_account_and_ranked_reactions() {
+        let packet = |logged_in: bool, top: serde_json::Value| {
+            rmp_serde::to_vec(&json!([1,1,null,{
+                "loggedIn": logged_in, "username":"sam","uid":"abcd",
+                "userReacjis":{"topReacjis":top}
+            }]))
+            .unwrap()
+        };
+        let user =
+            decode_account(&packet(true, json!([{"name":":wave:"},{"name":":heart:"}]))).unwrap();
+        assert_eq!(user.username, "sam");
+        assert_eq!(user.uid, [0xab, 0xcd]);
+        assert_eq!(user.frequent, [":wave:", ":heart:"]);
+        assert!(
+            decode_account(&packet(true, json!(null)))
+                .unwrap()
+                .frequent
+                .is_empty()
+        );
+        assert!(matches!(
+            decode_account(&packet(false, json!(null))),
+            Err(SIGNED_OUT)
+        ));
+    }
+
+    #[test]
     fn missing_inbox_is_not_an_empty_inbox() {
         let packet = |body| rmp_serde::to_vec(&json!([1, 1, null, body])).unwrap();
         let missing = packet(json!({"offline":false}));
@@ -716,7 +774,12 @@ mod tests {
             chats.first().expect("need a chat")
         };
         let id = chat.id.clone();
-        assert!(!block_on(account(Path::new(&path))).unwrap().0.is_empty());
+        assert!(
+            !block_on(account(Path::new(&path)))
+                .unwrap()
+                .username
+                .is_empty()
+        );
         let mut verify = block_on(Async::<UnixStream>::connect(&path)).unwrap();
         block_on(send::resolve(&mut verify, &id)).unwrap();
         let mut listener = block_on(Async::<UnixStream>::connect(&path)).unwrap();

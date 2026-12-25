@@ -279,12 +279,6 @@ impl Inbox {
                         let _ = this.update_in(cx, |inbox, window, cx| {
                             inbox.samples.extend(sample);
                             let draft = inbox.drafts.get_mut(&id).unwrap();
-                            if matches!(result, Ok(Page::Sent))
-                                && let Some((_, code)) =
-                                    draft.sending.as_mut().unwrap().reaction.take()
-                            {
-                                super::reactions::remember(&mut inbox.recent_reactions, &code);
-                            }
                             let confirmed = uploading && matches!(result, Ok(Page::Sent));
                             draft.finish(body.as_deref(), result, window, cx);
                             if confirmed && draft.files.confirm_first(cx) {

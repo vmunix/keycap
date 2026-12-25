@@ -42,6 +42,7 @@ if [[ $platform = macos ]]; then
     sed "s/@VERSION@/$version/g" packaging/Info.plist > "$app/Contents/Info.plist"
     icons="$stage/Keycap.iconset"
     mkdir -p "$icons" "$app/Contents/Resources"
+    cp packaging/LICENSE-UNICODE "$app/Contents/Resources/"
     for size in 16 32 128 256 512; do
         sips -Z "$size" packaging/keycap.png --out "$icons/icon_${size}x${size}.png" >/dev/null
         sips -Z "$((size * 2))" packaging/keycap.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
@@ -54,7 +55,8 @@ if [[ $platform = macos ]]; then
     archive="$name.zip"
     ditto -c -k --keepParent "$app" "$stage/$archive"
 else
-    mkdir -p "$stage/keycap/share/applications"
+    mkdir -p "$stage/keycap/share/applications" "$stage/keycap/share/doc/keycap"
+    cp packaging/LICENSE-UNICODE "$stage/keycap/share/doc/keycap/"
     cp packaging/keycap.desktop "$stage/keycap/share/applications/app.keycap.chat.desktop"
     icons="$stage/keycap/share/icons/hicolor/scalable/apps"
     mkdir -p "$icons"

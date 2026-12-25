@@ -1,7 +1,7 @@
 use super::{Inbox, Status};
 use crate::{
     backend::Backend,
-    chat::{Page, Request},
+    chat::{Change, Page, Request},
     timing::Sample,
     worker::Pending,
 };
@@ -20,6 +20,7 @@ pub(super) struct Updates {
     account: Option<Pending>,
     registered: bool,
     received_inbox: bool,
+    received_ranking: bool,
     list: Load,
     thread: Load,
     list_error: Option<&'static str>,
@@ -30,6 +31,7 @@ impl Inbox {
         let Some(Backend(path)) = self.backend.clone() else {
             return;
         };
+        self.updates.received_ranking = false;
         self.updates.account = Some(Pending::start(
             cx,
             |tx| async move {
@@ -39,8 +41,14 @@ impl Inbox {
                 cx.spawn(async move |this, cx| {
                     if let Ok(account) = rx.recv().await {
                         let _ = this.update(cx, |inbox, cx| {
-                            let (name, uid) =
-                                account.map_or((None, Vec::new()), |(name, uid)| (Some(name), uid));
+                            let (name, uid, frequent) = account
+                                .map_or_else(Default::default, |a| {
+                                    (Some(a.username), a.uid, a.frequent)
+                                });
+                            // A live reaction update can overtake the bootstrap reply.
+                            if !inbox.updates.received_ranking {
+                                inbox.frequent_reactions = frequent;
+                            }
                             inbox.set_username(name);
                             inbox.attention_account(uid, cx);
                             cx.notify();
@@ -82,8 +90,13 @@ impl Inbox {
                                 inbox.updates.registered = true;
                                 let selected =
                                     inbox.selected.as_ref().is_some_and(|id| change.affects(id));
-                                if !matches!(change, crate::chat::Change::Posted(_)) {
-                                    inbox.refresh_summaries(&change, cx);
+                                match change {
+                                    Change::Reactions(_, frequent) => {
+                                        inbox.updates.received_ranking = true;
+                                        inbox.frequent_reactions = frequent;
+                                    }
+                                    Change::Posted(_) => {}
+                                    _ => inbox.refresh_summaries(&change, cx),
                                 }
                                 inbox.reload(selected, cx);
                             });

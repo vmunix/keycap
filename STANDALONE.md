@@ -65,8 +65,9 @@ badges use `keybase.1.avatars.loadUserAvatars` and the service avatar cache.
 
 Older pages use the opaque
 pagination cursor. A refresh can span several pages to reach a saved
-message ID. Keycap reads the account name from `getCurrentStatus` to
-show actions on your own messages. Media downloads use
+message ID. Keycap reads the account name and frequently used emoji from
+`getBootstrapStatus`. The bundled service ranks emoji for each account and
+sends the updated list with reaction notifications. Media downloads use
 `DownloadAttachmentLocal` and stream callbacks on a separate socket.
 
 ## Verification
