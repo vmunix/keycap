@@ -1,8 +1,8 @@
-//! Pick a Keybase shortcode without touching the composer or its draft.
+//! Shared emoji browser for message reactions and composing text.
 use super::*;
 use crate::actions::Action;
 use emojis::Group;
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable, ElementExt, tooltip::Tooltip};
 use std::{cell::Cell, rc::Rc, sync::LazyLock};
 
 const COLUMNS: usize = 8;
@@ -64,14 +64,21 @@ const CATEGORIES: &[(Option<Group>, &str, &str)] = &[
     (Some(Group::Flags), "🏁", "Flags"),
 ];
 
-struct Emoji {
-    code: &'static str,
-    glyph: &'static str,
+pub(super) struct Emoji {
+    pub(super) code: &'static str,
+    pub(super) glyph: &'static str,
     aliases: &'static str,
     keywords: String,
 }
 
 impl Emoji {
+    pub(super) fn matching_name(&self, query: &str) -> &'static str {
+        self.aliases
+            .split_whitespace()
+            .find(|name| name.starts_with(query))
+            .unwrap_or(self.code)
+    }
+
     // Search hints only. Keybase aliases and reaction keys still come from the service.
     fn phrases(&self) -> &'static [&'static str] {
         match self.code {
@@ -216,7 +223,7 @@ fn browse(group: Option<Group>, frequent: &[String]) -> Vec<&'static Emoji> {
     choices
 }
 
-fn results(query: &str) -> Vec<&'static Emoji> {
+pub(super) fn results(query: &str) -> Vec<&'static Emoji> {
     let query = query
         .trim()
         .trim_matches(':')
@@ -237,13 +244,22 @@ fn results(query: &str) -> Vec<&'static Emoji> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin {
-    Message(Point<Pixels>),
-    Actions(Point<Pixels>),
+    Message(u32, Point<Pixels>),
+    Actions(u32, Point<Pixels>),
+    Composer,
+}
+
+impl Origin {
+    fn message(self) -> Option<u32> {
+        match self {
+            Self::Message(id, _) | Self::Actions(id, _) => Some(id),
+            Self::Composer => None,
+        }
+    }
 }
 
 pub(super) struct Picker {
     chat: String,
-    message: u32,
     origin: Origin,
     anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     input: Entity<InputState>,
@@ -274,15 +290,50 @@ impl Picker {
 }
 
 impl Inbox {
-    pub(super) fn pick_reaction(
+    pub(super) fn emoji_button(
+        &self,
+        chat: &str,
+        readonly: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let chat = chat.to_owned();
+        let open = self
+            .picker
+            .as_ref()
+            .filter(|p| matches!(p.origin, Origin::Composer));
+        let open_picker = open.is_some();
+        div()
+            .when_some(open, |button, p| {
+                let anchor = p.anchor.clone();
+                button.on_prepaint(move |bounds, _, _| anchor.set(Some(bounds)))
+            })
+            .child(
+                Button::new("insert-emoji")
+                    .ghost()
+                    .label("🙂")
+                    .accessibility_label("Insert emoji")
+                    .tooltip("Insert emoji · Type : followed by a name")
+                    .disabled(readonly)
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        if open_picker {
+                            s.close_picker(None, window, cx);
+                        } else {
+                            s.pick_emoji(&chat, Origin::Composer, window, cx);
+                        }
+                    })),
+            )
+    }
+
+    pub(super) fn pick_emoji(
         &mut self,
         chat: &str,
-        message: u32,
         origin: Origin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.reaction_target(chat, message).is_none() {
+        if let Some(message) = origin.message()
+            && self.reaction_target(chat, message).is_none()
+        {
             return;
         }
         let input =
@@ -303,7 +354,7 @@ impl Inbox {
                 }
                 InputEvent::PressEnter { .. } => {
                     if let Some(&choice) = picker.choices.get(picker.index) {
-                        inbox.close_picker(Some(choice.code), window, cx);
+                        inbox.close_picker(Some(choice), window, cx);
                     }
                 }
                 _ => {}
@@ -312,7 +363,6 @@ impl Inbox {
         input.read(cx).focus_handle(cx).focus(window, cx);
         self.picker = Some(Picker {
             chat: chat.into(),
-            message,
             origin,
             anchor: Rc::default(),
             input,
@@ -365,17 +415,25 @@ impl Inbox {
         self.perform(id, Action::React(target, key.to_owned()), window, cx);
     }
 
-    fn close_picker(&mut self, code: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_picker(
+        &mut self,
+        choice: Option<&Emoji>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(picker) = self.picker.take() else {
             return;
         };
         if self.selected.as_ref() == Some(&picker.chat)
-            && let Some(draft) = self.drafts.get(&picker.chat)
+            && let Some(draft) = self.drafts.get_mut(&picker.chat)
         {
             draft.input.read(cx).focus_handle(cx).focus(window, cx);
-        }
-        if let Some(code) = code {
-            self.toggle_emoji(&picker.chat, picker.message, code, window, cx);
+            if let Some(emoji) = choice {
+                match picker.origin.message() {
+                    Some(id) => self.toggle_emoji(&picker.chat, id, emoji.code, window, cx),
+                    None => draft.insert_emoji(emoji.glyph, window, cx),
+                }
+            }
         }
         cx.notify();
     }
@@ -427,7 +485,7 @@ impl Inbox {
         cx: &App,
     ) -> Option<impl IntoElement + use<>> {
         let p = self.picker.as_ref()?;
-        if p.chat != chat.id || p.message != msg.id {
+        if p.chat != chat.id || p.origin.message() != Some(msg.id) {
             return None;
         }
         let anchor = p.anchor.clone();
@@ -486,11 +544,6 @@ impl Inbox {
             .border_color(cx.theme().border)
             .rounded_lg()
             .shadow_lg()
-            .on_mouse_down_out(cx.listener(|s, _, _, cx| {
-                // Let the clicked control take focus.
-                s.picker = None;
-                cx.notify();
-            }))
             .child(
                 div().flex_shrink_0().child(
                     Input::new(&p.input)
@@ -557,6 +610,7 @@ impl Inbox {
                             .skip(row * COLUMNS)
                             .take(COLUMNS)
                         {
+                            let emoji = *emoji;
                             let code = emoji.code;
                             line = line.child(
                                 div()
@@ -577,7 +631,7 @@ impl Inbox {
                                     .child(emoji.glyph)
                                     .tooltip(move |w, cx| Tooltip::new(code).build(w, cx))
                                     .on_click(cx.listener(move |s, _, window, cx| {
-                                        s.close_picker(Some(code), window, cx)
+                                        s.close_picker(Some(emoji), window, cx)
                                     })),
                             );
                         }
@@ -596,8 +650,13 @@ impl Inbox {
                     .truncate()
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
-                        "{}   ·   Enter to toggle   ·   Esc to close",
-                        p.choices[p.index].code
+                        "{}   ·   Enter to {}   ·   Esc to close",
+                        p.choices[p.index].code,
+                        if matches!(p.origin, Origin::Composer) {
+                            "insert"
+                        } else {
+                            "toggle"
+                        }
                     )),
             );
         }
@@ -605,15 +664,22 @@ impl Inbox {
         // afterwards so it follows scrolling, resized rows and incoming messages.
         let anchor = p.anchor.clone();
         let origin = p.origin;
+        let composer =
+            matches!(origin, Origin::Composer).then(|| self.drafts[&p.chat].input.clone());
         let this = cx.weak_entity();
+        let dismiss = cx.listener(|s, _: &MouseDownEvent, _, cx| {
+            // Let the clicked control take focus.
+            s.picker = None;
+            cx.notify();
+        });
         Some(
             canvas(
                 move |_, window, cx| {
                     // More… is also available when the target has scrolled out of view.
                     let mut bounds = match (anchor.take(), origin) {
                         (Some(bounds), _) => bounds,
-                        (None, Origin::Actions(click)) => Bounds::new(click, Size::default()),
-                        (None, Origin::Message(_)) => {
+                        (None, Origin::Actions(_, click)) => Bounds::new(click, Size::default()),
+                        (None, Origin::Message(..) | Origin::Composer) => {
                             window.defer(cx, move |window, cx| {
                                 let _ = this.update(cx, |s, cx| {
                                     if s.picker
@@ -627,6 +693,12 @@ impl Inbox {
                             return;
                         }
                     };
+                    let trigger = bounds;
+                    if let Some(editor) = composer {
+                        // Align with the button horizontally and clear the entire draft.
+                        bounds.origin.y = editor.read(cx).input_bounds().top() - px(8.);
+                        bounds.size.height = px(0.);
+                    }
                     let height = window.viewport_size().height;
                     let gap = px(6.);
                     let margin = px(8.);
@@ -635,18 +707,35 @@ impl Inbox {
                     // the picker across a tall message. Keep the clicked line clear.
                     if space(bounds) < window.rem_size() * 6. + px(28. + CELL) {
                         let y = match origin {
-                            Origin::Message(click) => click.y.clamp(bounds.top(), bounds.bottom()),
-                            Origin::Actions(_) => bounds.center().y,
+                            Origin::Message(_, click) => {
+                                click.y.clamp(bounds.top(), bounds.bottom())
+                            }
+                            Origin::Actions(..) | Origin::Composer => bounds.center().y,
                         };
                         bounds.origin.y = y - px(12.);
                         bounds.size.height = px(24.);
                     }
-                    let above = bounds.center().y > height / 2.;
-                    let (from, to) = if above {
+                    let above =
+                        matches!(origin, Origin::Composer) || bounds.center().y > height / 2.;
+                    let (from, to) = if matches!(origin, Origin::Composer) {
+                        (Anchor::BottomRight, Anchor::TopRight)
+                    } else if above {
                         (Anchor::BottomLeft, Anchor::TopLeft)
                     } else {
                         (Anchor::TopLeft, Anchor::BottomLeft)
                     };
+                    let available = if above {
+                        bounds.top()
+                    } else {
+                        height - bounds.bottom()
+                    } - gap
+                        - margin;
+                    let box_view = box_view.on_mouse_down_out(move |e, w, cx| {
+                        // The composer button toggles the picker on click.
+                        if !matches!(origin, Origin::Composer) || !trigger.contains(&e.position) {
+                            dismiss(e, w, cx);
+                        }
+                    });
                     let mut overlay = anchored()
                         .anchor(from)
                         .attach(bounds, to)
@@ -656,7 +745,7 @@ impl Inbox {
                         .child(
                             box_view
                                 .when(above, |v| v.flex_col_reverse())
-                                .max_h(space(bounds)),
+                                .max_h(available),
                         )
                         .into_any_element();
                     overlay.layout_as_root(AvailableSpace::min_size(), window, cx);
@@ -764,6 +853,7 @@ mod tests {
                 let mut inbox = Inbox::new(preview::conversations(), window, cx);
                 inbox.backend = Some(Backend("unused".into()));
                 inbox.settings.mark_read = false;
+                inbox.settings.enter_sends = true;
                 inbox.status = Status::Ready {
                     thread_offline: false,
                 };
@@ -787,7 +877,226 @@ mod tests {
             entity = Some(view.clone());
             Root::new(view, window, cx)
         });
+        cx.update_window(window.into(), |_, w, _| w.activate_window())
+            .unwrap();
+        cx.run_until_parked();
         (window, entity.unwrap())
+    }
+
+    #[gpui_kit::test]
+    fn composer_picker_replaces_selection_and_restores_focus(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("composer", cx);
+            view.read(cx).drafts["api"]
+                .input
+                .clone()
+                .update(cx, |input, cx| {
+                    input.set_value("👋 hello!", w, cx);
+                    input.set_selected_range("👋 ".len().."👋 hello".len(), cx);
+                });
+            w.click("insert-emoji", cx);
+            assert!(w.find("emoji-picker").bounds().bottom() <= w.find("composer").bounds().top());
+            assert!(w.try_find("reaction-highlight").is_none());
+            w.input("thanks", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("emoji-picker").is_none());
+            let draft = &view.read(cx).drafts["api"];
+            assert!(draft.sending.is_none());
+            assert_eq!(draft.input.read(cx).value(), "👋 🙏!");
+            assert_eq!(draft.label(), Some("Draft"));
+            w.input(" again", cx);
+            assert_eq!(
+                view.read(cx).drafts["api"].input.read(cx).value(),
+                "👋 🙏 again!"
+            );
+            w.click("insert-emoji", cx);
+            w.click("insert-emoji", cx);
+            assert!(w.try_find("emoji-picker").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn composer_completes_at_caret_without_sending(cx: &mut TestAppContext) {
+        cx.update(init);
+        for key in ["enter", "tab", "click"] {
+            let (window, view) = fixture(cx);
+            cx.update_window(window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                w.click("composer", cx);
+                view.read(cx).drafts["api"]
+                    .input
+                    .clone()
+                    .update(cx, |input, cx| {
+                        input.set_value("🚀  end", w, cx);
+                        let at = "🚀 ".len();
+                        input.set_selected_range(at..at, cx);
+                    });
+                w.input(":lol", cx);
+            })
+            .unwrap();
+            cx.update_window(window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.find(("emoji-suggestion", 0usize)).label(), Some(":joy:"));
+                assert!(
+                    w.find("emoji-suggestions").bounds().bottom()
+                        <= w.find("composer").bounds().top()
+                );
+                if key == "click" {
+                    w.click(("emoji-suggestion", 0usize), cx);
+                } else {
+                    w.press(key, cx);
+                }
+            })
+            .unwrap();
+            cx.update_window(window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                let draft = &view.read(cx).drafts["api"];
+                assert!(draft.sending.is_none());
+                assert_eq!(draft.input.read(cx).value(), "🚀 😂 end", "{key}");
+                assert_eq!(draft.input.read(cx).cursor(), "🚀 😂".len());
+                assert!(w.try_find("emoji-suggestions").is_none());
+                w.press(
+                    if cfg!(target_os = "macos") {
+                        "cmd-z"
+                    } else {
+                        "ctrl-z"
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    view.read(cx).drafts["api"].input.read(cx).value(),
+                    "🚀 :lol end"
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn composer_completion_allows_navigation_and_literal_text(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-a"
+                } else {
+                    "ctrl-a"
+                },
+                cx,
+            );
+            w.input(":hea", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.press("down", cx);
+            assert_eq!(w.find(("emoji-suggestion", 1usize)).selected(), Some(true));
+            w.press("up", cx);
+            assert_eq!(w.find(("emoji-suggestion", 0usize)).selected(), Some(true));
+            w.press("escape", cx);
+            assert!(w.try_find("emoji-suggestions").is_none());
+            assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), ":hea");
+            w.input("r", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("emoji-suggestions").visible());
+            w.press("left", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("emoji-suggestions").is_none());
+            assert!(view.read(cx).drafts["api"].sending.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn composer_suggestions_follow_typing_and_clear_on_blur(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            view.update(cx, |s, cx| {
+                s.settings.enter_sends = false;
+                s.drafts.get_mut("api").unwrap().replace("", w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.input(":", cx);
+        })
+        .unwrap();
+        for ch in ["t", "h", "u"] {
+            cx.update_window(window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                if ch != "u" {
+                    assert!(w.try_find("emoji-suggestions").is_none());
+                }
+                w.input(ch, cx);
+            })
+            .unwrap();
+        }
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(("emoji-suggestion", 0usize)).label(),
+                Some(":thumbsup:")
+            );
+            w.press("down", cx);
+            w.press("enter", cx);
+            assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), "👎");
+            w.input(" :wave", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("emoji-suggestions").visible());
+            w.press("shift-enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("emoji-suggestions").is_none());
+            assert_eq!(
+                view.read(cx).drafts["api"].input.read(cx).value(),
+                "👎 :wave\n"
+            );
+            w.input(":joy", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("emoji-suggestions").visible());
+            let search = view.read(cx).search.clone();
+            search.update(cx, |state, cx| state.focus(w, cx));
+
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("emoji-suggestions").is_none());
+            assert!(view.read(cx).drafts["api"].sending.is_none());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -1119,7 +1428,10 @@ mod tests {
             assert!(window.find("emoji-picker").visible());
             #[cfg(target_os = "macos")]
             assert!(window.is_action_available(&crate::CloseWindow, cx));
-            assert_eq!(view.read(cx).picker.as_ref().unwrap().message, 31);
+            assert_eq!(
+                view.read(cx).picker.as_ref().unwrap().origin.message(),
+                Some(31)
+            );
             window.press("right", cx);
             assert_eq!(window.find(("emoji", 1usize)).selected(), Some(true));
         })

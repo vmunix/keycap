@@ -407,10 +407,9 @@ impl Inbox {
                             MouseButton::Right,
                             cx.listener(move |s, e: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                s.pick_reaction(
+                                s.pick_emoji(
                                     &chat,
-                                    target,
-                                    reactions::Origin::Message(e.position),
+                                    reactions::Origin::Message(target, e.position),
                                     window,
                                     cx,
                                 );
