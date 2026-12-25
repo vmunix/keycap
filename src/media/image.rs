@@ -103,24 +103,45 @@ fn bgra(frame: Frame, w: u32, h: u32) -> Frame {
     Frame::from_parts(image, 0, 0, delay)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn resolve_tool(name: &str, path: Option<&std::ffi::OsStr>, extra: &[&str]) -> std::ffi::OsString {
+    use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+    let dirs = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .chain(extra.iter().map(PathBuf::from));
+    dirs.map(|dir| dir.join(name))
+        .find(|file| {
+            file.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .map(PathBuf::into_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from(name))
+}
+
+/// Locate an external CLI tool, checking standard Homebrew paths on macOS
+/// because Finder-launched apps may not inherit the user's shell PATH.
+pub(super) fn tool(name: &str) -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        let path = std::env::var_os("PATH");
+        Command::new(resolve_tool(
+            name,
+            path.as_deref(),
+            &["/opt/homebrew/bin", "/usr/local/bin"],
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    Command::new(name)
+}
+
 /// Set KEYCAP_FFMPEG to the executable path for launches without a shell PATH.
 pub(super) fn ffmpeg() -> Command {
     if let Some(executable) = std::env::var_os("KEYCAP_FFMPEG").filter(|path| !path.is_empty()) {
         return Command::new(executable);
     }
-    #[cfg(target_os = "macos")]
-    {
-        // A Finder launch may omit Homebrew from PATH.
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        if let Some(executable) = std::env::split_paths(&path)
-            .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
-            .map(|dir| dir.join("ffmpeg"))
-            .find(|file| file.is_file())
-        {
-            return Command::new(executable);
-        }
-    }
-    Command::new("ffmpeg")
+    tool("ffmpeg")
 }
 
 /// Accept only direct media containers. The cache protocol lets FFmpeg seek
@@ -137,7 +158,12 @@ pub(super) fn container(data: &[u8]) -> Result<&'static str, &'static str> {
 
 pub(super) fn video_preview(data: Vec<u8>) -> Result<super::Card, &'static str> {
     let format = container(&data)?;
-    let mut child = ffmpeg()
+    let mut cmd = ffmpeg();
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
+        cmd.env("PATH", path);
+    }
+    let mut child = cmd
         .args([
             "-nostdin",
             "-loglevel",
@@ -167,8 +193,6 @@ pub(super) fn video_preview(data: Vec<u8>) -> Result<super::Card, &'static str> 
             "gif",
             "pipe:1",
         ])
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -201,6 +225,32 @@ pub(super) fn video_preview(data: Vec<u8>) -> Result<super::Card, &'static str> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_resolution_skips_non_executable_files_and_empty_path_entries() {
+        use std::{ffi::OsStr, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let non_exec = first.join("gh");
+        std::fs::write(&non_exec, b"not executable").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let real = second.join("gh");
+        std::fs::write(&real, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = format!(":{}", first.display());
+        assert_eq!(
+            resolve_tool("gh", Some(OsStr::new(&path)), &[second.to_str().unwrap()]),
+            real.as_os_str()
+        );
+        assert_eq!(
+            resolve_tool("gh", Some(OsStr::new("")), &[]),
+            OsStr::new("gh")
+        );
+    }
 
     #[test]
     fn portrait_jpeg_is_upright_in_both_views() {

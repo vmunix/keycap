@@ -31,6 +31,16 @@ impl Video {
                 }
             })
             .detach();
+            let quit = cx.on_app_quit(|player, _| {
+                // macOS can terminate without dropping entities. Drain the frame
+                // channel so the cancelled decoder drops and kills ffmpeg first.
+                let frames = player.stop();
+                async move {
+                    if let Some(frames) = frames {
+                        while frames.recv().await.is_ok() {}
+                    }
+                }
+            });
             let job = cx.background_spawn(async move {
                 match cached {
                     Some(data) => Ok(data),
@@ -42,10 +52,13 @@ impl Video {
             let load = cx.spawn(async move |view, cx| {
                 let result = job.await;
                 let _ = view.update(cx, |player, cx| {
+                    player.load = None;
                     match result {
                         Ok(data) => {
                             player.data = Some(data);
-                            player.play(cx);
+                            if !player.paused {
+                                player.play(cx);
+                            }
                         }
                         Err(message) => player.error = Some(message),
                     }
@@ -54,12 +67,14 @@ impl Video {
             });
             Player {
                 owner,
-                _load: load,
+                _quit: quit,
+                load: Some(load),
                 data: None,
                 frame: None,
                 frames: 0,
                 decoder: None,
                 tick: None,
+                paused: false,
                 error: None,
                 sound: false,
                 audio: None,
@@ -67,6 +82,39 @@ impl Video {
             }
         });
         Self { chat, item, view }
+    }
+
+    pub(in crate::inbox) fn pause(&self, cx: &mut App) {
+        self.view.update(cx, |player, cx| {
+            player.pause();
+            cx.notify();
+        });
+    }
+
+    pub(in crate::inbox) fn stop(&self, cx: &mut App) {
+        self.view.update(cx, |player, cx| {
+            player.stop();
+            cx.notify();
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_playing(&self, cx: &App) -> bool {
+        self.view.read(cx).tick.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_paused_with_decoder(&self, cx: &App) -> bool {
+        let p = self.view.read(cx);
+        p.paused && p.tick.is_none() && p.decoder.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_for_test(&self, cx: &mut App) {
+        self.view.update(cx, |player, cx| {
+            player.data = Some(Arc::new(Vec::new()));
+            player.play(cx);
+        });
     }
 }
 
@@ -77,12 +125,14 @@ struct Decoder {
 
 pub(super) struct Player {
     owner: WeakEntity<Inbox>,
-    _load: Task<()>,
+    _quit: Subscription,
+    load: Option<Task<()>>,
     data: Option<Arc<Vec<u8>>>,
     frame: Option<Arc<RenderImage>>,
     frames: u64,
     decoder: Option<Decoder>,
     tick: Option<Task<()>>,
+    paused: bool,
     error: Option<&'static str>,
     sound: bool,
     audio: Option<Pending>,
@@ -94,6 +144,7 @@ impl Player {
         let Some(data) = self.data.clone() else {
             return;
         };
+        self.paused = false;
         if self.decoder.is_none() {
             self.audio = None;
             self.frames = 0;
@@ -156,8 +207,20 @@ impl Player {
     }
 
     fn pause(&mut self) {
+        self.paused = true;
         self.tick = None;
         self.audio = None;
+    }
+
+    fn stop(&mut self) -> Option<async_channel::Receiver<Decoded>> {
+        self.load = None;
+        self.pause();
+        self.decoder.take().map(|decoder| decoder.frames)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_stopped(&self) -> bool {
+        self.load.is_none() && self.tick.is_none() && self.decoder.is_none()
     }
 
     fn start_audio(&mut self, cx: &mut Context<Self>) {
@@ -196,7 +259,7 @@ impl Render for Player {
         let mut controls = div().flex().flex_wrap().items_center().gap_1();
         if let Some(reason) = self.error {
             controls = controls.child(reason);
-        } else if self.data.is_none() || self.frame.is_none() {
+        } else if self.data.is_none() || (self.frame.is_none() && !self.paused) {
             controls = controls.child("Loading video…");
         } else {
             controls = controls.child(
@@ -207,8 +270,10 @@ impl Render for Player {
                         "Pause"
                     } else if self.decoder.is_some() {
                         "Resume"
-                    } else {
+                    } else if self.frame.is_some() {
                         "Replay"
+                    } else {
+                        "Play"
                     })
                     .on_click(cx.listener(|s, _, _, cx| {
                         if s.tick.is_some() {
@@ -246,8 +311,7 @@ impl Render for Player {
                 .xsmall()
                 .label("Stop")
                 .on_click(cx.listener(|s, _, _, cx| {
-                    s.pause();
-                    s.decoder = None;
+                    s.stop();
                     let _ = s.owner.update(cx, |inbox, cx| {
                         inbox.video = None;
                         inbox.history.remeasure();

@@ -118,6 +118,11 @@ impl Inbox {
             }
         }
         self.cancel_seek(cx);
+        if panel != Panel::Find
+            && let Some(video) = &self.video
+        {
+            video.pause(cx);
+        }
         self.panel = Some(panel);
         self.editing_section = None;
         self.find_hits.clear();

@@ -30,8 +30,9 @@ impl Inbox {
             .video
             .as_ref()
             .is_some_and(|v| self.current_media(&v.chat, &v.item).is_none())
+            && let Some(video) = self.video.take()
         {
-            self.video = None;
+            video.stop(cx);
         }
         if self.media.sync(&self.selected, &self.settings, cx) {
             self.history.remeasure();
@@ -125,6 +126,9 @@ impl Inbox {
                 Some(State::Ready(Card::Video(_, data))) => Some(data.clone()),
                 _ => None,
             };
+            if let Some(old) = self.video.take() {
+                old.stop(cx);
+            }
             self.video = Some(Video::new(path, chat.to_owned(), item, cached, cx));
             self.history.remeasure();
             cx.notify();
@@ -570,6 +574,79 @@ mod tests {
             assert!(window.find("Always allow").visible());
             assert!(window.find("Play").visible());
             assert!(window.try_find("Stop").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn full_pane_panels_pause_video_and_chat_switch_stops_it(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[0].messages.truncate(2);
+                chats[0].messages[1].attachment = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "object":{"mimeType":"video/mp4","size":24},
+                        "preview":{"mimeType":"image/png","size":12}
+                    }))
+                    .unwrap(),
+                );
+                let item = Item::for_message(&chats[0].messages[1], "").remove(0);
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.backend = Some(Backend("unused".into()));
+                inbox.selected = Some("api".into());
+                inbox.status = super::super::Status::Ready {
+                    thread_offline: false,
+                };
+                inbox.history.reset(2);
+                inbox.sync_media(cx);
+                let frame = image::Frame::new(image::RgbaImage::new(320, 180));
+                inbox.media.set(
+                    super::CacheKey::Once(item),
+                    State::Ready(Card::Picture(Arc::new(RenderImage::new(vec![frame])))),
+                    cx,
+                );
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("Play video", cx);
+            view.update(cx, |inbox, cx| {
+                inbox.video.as_ref().unwrap().start_for_test(cx);
+                assert!(inbox.video.as_ref().unwrap().is_playing(cx));
+            });
+            // Find keeps the thread visible, so video stays playing.
+            window.click("find-message", cx);
+            assert!(view.read(cx).video.as_ref().unwrap().is_playing(cx));
+            // Opening a full-pane overlay pauses playback without discarding the decoder.
+            window.click("settings", cx);
+            assert!(
+                view.read(cx)
+                    .video
+                    .as_ref()
+                    .unwrap()
+                    .is_paused_with_decoder(cx)
+            );
+            // Starting a second play stops the previous player immediately.
+            let first = view.read(cx).video.as_ref().unwrap().view.clone();
+            window.click("close-panel", cx);
+            window.render_frame(cx);
+            view.update(cx, |inbox, cx| {
+                let item = inbox.video.as_ref().unwrap().item.clone();
+                inbox.dispatch_media("api", item, super::Intent::Once, cx);
+            });
+            assert!(first.read(cx).is_stopped());
+            // Switching chats stops and clears the active player.
+            let second = view.read(cx).video.as_ref().unwrap().view.clone();
+            view.update(cx, |inbox, cx| inbox.open("builds".into(), cx));
+            assert!(view.read(cx).video.is_none());
+            assert!(second.read(cx).is_stopped());
         })
         .unwrap();
     }
