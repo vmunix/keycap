@@ -28,33 +28,70 @@ fn identity_and_reason_are_explicit() {
     assert_eq!(reason(&msg, true, &none), None);
 }
 
-#[test]
-fn read_receipts_and_restart_preserve_work_without_persisting_text() {
-    let mut p = Progress::default();
-    let mut chat = preview::conversations().remove(0);
-    chat.read = 2;
-    chat.latest = 5;
-    p.observe(chat.read, chat.latest, true);
-    chat.latest = 105;
-    chat.read = 105;
-    p.observe(chat.read, chat.latest, true);
-    assert_eq!((p.through, p.target), (2, 105));
-    let hit = || Hit {
+fn reply() -> Hit {
+    Hit {
         reason: Reason::Reply,
         time: 50,
         summary: "private".into(),
         author: "private username".into(),
+    }
+}
+
+#[test]
+fn read_position_prunes_saved_activity_and_keeps_newer_hits_and_dismissals() {
+    let mut p = Progress::default();
+    p.observe(2, 6, false);
+    p.finish(
+        6,
+        vec![(3, reply()), (4, reply()), (5, reply()), (6, reply())],
+    );
+    p.done(3);
+    p.done(5);
+    let mut saved = serde_json::to_value(&p).unwrap();
+    assert!(!saved.to_string().contains("private"));
+    // An existing installation has no saved read position.
+    saved.as_object_mut().unwrap().remove("read");
+    let mut p: Progress = serde_json::from_value(saved).unwrap();
+    assert!(p.observe(4, 6, false));
+    assert_eq!(p.pending.keys().copied().collect::<Vec<_>>(), [6]);
+    assert_eq!(p.dismissed, [5].into());
+    assert!(!p.observe(4, 6, false));
+    // Marking unread rescans the gap, without undoing Done for unread items.
+    assert!(p.observe(2, 6, false));
+    assert_eq!(p.through, 2);
+    p.finish(6, vec![(4, reply()), (5, reply())]);
+    assert_eq!(p.pending.keys().copied().collect::<Vec<_>>(), [4, 6]);
+    assert!(p.observe(6, 6, false));
+    assert!(p.pending.is_empty() && p.dismissed.is_empty());
+}
+
+#[test]
+fn reading_during_a_scan_discards_stale_pages_and_queues_only_unread_work() {
+    let mut state = super::Attention {
+        uid: vec![1],
+        ..Default::default()
     };
-    p.finish(5, vec![(4, hit())]);
-    p.observe(chat.read, chat.latest, true);
-    assert_eq!(p.through, 5);
-    let saved = serde_json::to_string(&p).unwrap();
-    assert!(!saved.contains("private"));
-    let mut restored: Progress = serde_json::from_str(&saved).unwrap();
-    assert_eq!(restored.pending[&4].reason, Reason::Reply);
-    restored.done(4);
-    restored.finish(105, vec![(4, hit())]);
-    assert!(restored.pending.is_empty());
+    let mut chat = preview::conversations().remove(0);
+    chat.read = 2;
+    chat.latest = 6;
+    let settings = crate::settings::Settings::default();
+    state.observe([&chat], &settings);
+    let id = state.queue.pop_front().unwrap();
+    let mut scan = Scan::new(id.clone(), 2, 6, false);
+    scan.hits.push((4, reply()));
+    state.apply_page(id.clone(), scan, Step::More);
+    chat.read = 4;
+    state.observe([&chat], &settings);
+    assert!(state.index[&id].walk.is_none());
+    assert_eq!(state.index[&id].through, 4);
+    assert_eq!(state.queue.pop_front(), Some(id.clone()));
+    let mut scan = Scan::new(id.clone(), 4, 6, false);
+    scan.hits.push((6, reply()));
+    chat.read = 6;
+    state.observe([&chat], &settings);
+    state.apply_page(id.clone(), scan, Step::Complete(6));
+    assert!(state.index[&id].pending.is_empty());
+    assert!(state.queue.is_empty());
 }
 
 // Exercise both real RPC request frames and the history cursor. A control event
@@ -171,7 +208,7 @@ fn view_and_done_are_independent(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn slow_identity_keeps_initial_unread_position(cx: &mut TestAppContext) {
+fn slow_identity_uses_the_latest_read_position(cx: &mut TestAppContext) {
     cx.update(init);
     cx.open_window(size(px(800.), px(620.)), |window, cx| {
         let view = cx.new(|cx| {
@@ -183,8 +220,8 @@ fn slow_identity_keeps_initial_unread_position(cx: &mut TestAppContext) {
             s.scan_attention(cx);
             s.username = Some("you".into());
             s.attention_account(vec![1], cx);
-            assert_eq!(s.attention.index["api"].through, 2);
-            assert!(s.attention.active.is_some());
+            assert!(!s.attention.index.contains_key("api"));
+            assert!(s.attention.active.is_none());
             s
         });
         Root::new(view, window, cx)
@@ -276,7 +313,8 @@ fn changing_bot_accounts_rescans_unread_feed_hits_after_restart() {
         );
     }
     let mut p: Progress = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
-    p.reclassify(4, &["reporter".into()].into());
-    assert_eq!(p.pending.keys().copied().collect::<Vec<_>>(), [3, 10]);
+    p.observe(4, 12, true);
+    p.reclassify(&["reporter".into()].into());
+    assert_eq!(p.pending.keys().copied().collect::<Vec<_>>(), [10]);
     assert_eq!((p.through, p.target), (4, 12));
 }
