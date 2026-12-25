@@ -376,28 +376,42 @@ impl Inbox {
                     ),
             );
         }
+        if let Some(quote) = &msg.meta.quote {
+            body = body.child(
+                div()
+                    .id("message-quote")
+                    .test_support()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .pl_2()
+                    .border_l_2()
+                    .border_color(theme.border)
+                    .child(quote.clone()),
+            );
+        }
         let body = if gallery {
             body.child(self.gallery(chat, &chat.messages[range.clone()], cx))
         } else {
-            body.child(self.message_context(chat, msg, cx))
-                .child(
-                    div()
-                        .id("reaction-target")
-                        .test_support()
-                        .when(msg.can_react() && self.has_composer(), |area| {
-                            let chat = chat.id.clone();
-                            let target = msg.id;
-                            area.on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    s.pick_reaction(&chat, target, e.position, window, cx);
-                                }),
-                            )
-                        })
-                        .child(self.message_content(msg, cx)),
-                )
-                .child(self.media_row(chat, msg, cx))
+            body.child(
+                div()
+                    .id("reaction-target")
+                    .test_support()
+                    .when(msg.can_react() && self.has_composer(), |area| {
+                        let chat = chat.id.clone();
+                        let target = msg.id;
+                        area.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                s.pick_reaction(&chat, target, e.position, window, cx);
+                            }),
+                        )
+                    })
+                    .child(self.message_content(msg, cx)),
+            )
+            .child(self.media_row(chat, msg, cx))
+            .children(self.message_footer(chat, msg, cx))
         };
         div()
             .id(("message", msg.id as usize))

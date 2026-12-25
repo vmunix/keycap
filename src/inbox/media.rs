@@ -242,6 +242,7 @@ impl Inbox {
         {
             let mut card = div()
                 .id(("media", index))
+                .test_support()
                 .mt_1()
                 .min_w_0()
                 .text_xs()
@@ -479,6 +480,7 @@ mod tests {
                 for msg in messages.iter_mut() {
                     msg.body = "https://github.com/acme/dev/pull/7".into();
                 }
+                messages[0].meta.reactions = vec![(":+1:".into(), vec!["eli".into()])];
                 let item = Item::for_message(&messages[0], "").remove(0);
                 let mut inbox = Inbox::new(chats, window, cx);
                 inbox.backend = Some(Backend("unused".into()));
@@ -503,6 +505,8 @@ mod tests {
             let second = ("message", 2usize);
             let height = w.find(first).bounds().size.height;
             assert!(w.within(first).find("preview-title").visible());
+            let card = w.within(first).find(("media", 0usize)).bounds();
+            assert!(w.within(first).find(("reaction", 0usize)).bounds().top() >= card.bottom());
             w.within(first).click("toggle-preview", cx);
             w.render_frame(cx);
             assert!(w.within(first).try_find("preview-title").is_none());

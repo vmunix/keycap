@@ -475,6 +475,50 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn reactions_stay_closer_to_their_message_than_the_next_line(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |s, _| {
+                let messages = &mut s.chats[0].messages;
+                messages[0].meta.quote = Some("Earlier message".into());
+                messages[1].id = 32;
+                messages[1].author = messages[0].author.clone();
+                messages[1].body = "Another thought".into();
+                s.history.reset(2);
+            });
+            for compact in [false, true] {
+                view.update(cx, |s, cx| {
+                    s.settings.compact = compact;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let first = ("message", 31usize);
+                let quote = window.within(first).find("message-quote").bounds();
+                let body = window.within(first).find("reaction-target").bounds();
+                let chip = window.within(first).find(("reaction", 0usize)).bounds();
+                let next = window
+                    .within(("message", 32usize))
+                    .find("reaction-target")
+                    .bounds();
+                assert!(quote.bottom() <= body.top());
+                assert_eq!(chip.left(), body.left());
+                assert!(chip.top() >= body.bottom());
+                assert!(chip.top() - body.bottom() < next.top() - chip.bottom());
+            }
+            window
+                .within(("message", 31usize))
+                .click(("reaction", 0usize), cx);
+            let draft = &view.read(cx).drafts["api"];
+            assert_eq!(
+                draft.sending.as_ref().unwrap().reaction,
+                Some((31, ":man-running:".into()))
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn right_click_opens_search_without_disturbing_a_draft(cx: &mut TestAppContext) {
         cx.update(init);
         let (window, view) = fixture(cx);
