@@ -5,6 +5,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use std::{cell::Cell, rc::Rc, sync::LazyLock};
 
 const COLUMNS: usize = 8;
+const CELL: f32 = 36.;
+const MAX_ROWS: usize = 5;
 pub(super) const COMMON: &[&str] = &[
     ":+1:",
     ":heart:",
@@ -400,22 +402,25 @@ impl Inbox {
                 cx.notify();
             }))
             .child(
-                Input::new(&p.input)
-                    .id("emoji-search")
-                    .aria_label("Search emoji")
-                    .cleanable(true),
+                div().flex_shrink_0().child(
+                    Input::new(&p.input)
+                        .id("emoji-search")
+                        .aria_label("Search emoji")
+                        .cleanable(true),
+                ),
             );
         if p.choices.is_empty() {
             box_view = box_view.child(div().p_3().text_sm().child("No matching emoji"));
         } else {
+            let rows = p.choices.len().div_ceil(COLUMNS);
             let grid = uniform_list(
                 "emoji-grid",
-                p.choices.len().div_ceil(COLUMNS),
+                rows,
                 cx.processor(|inbox, range: std::ops::Range<usize>, _, cx| {
                     let mut rows = Vec::new();
                     let Some(p) = &inbox.picker else { return rows };
                     for row in range {
-                        let mut line = div().flex().h(px(36.));
+                        let mut line = div().flex().h(px(CELL));
                         for (index, emoji) in p
                             .choices
                             .iter()
@@ -434,7 +439,7 @@ impl Inbox {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(36.))
+                                    .size(px(CELL))
                                     .rounded_md()
                                     .cursor_pointer()
                                     .when(index == p.index, |b| b.bg(cx.theme().accent))
@@ -453,10 +458,12 @@ impl Inbox {
                 }),
             )
             .track_scroll(&p.scroll)
-            .h(px(180.));
+            .min_h(px(CELL))
+            .h(px(CELL * rows.min(MAX_ROWS) as f32));
             box_view = box_view.child(grid).child(
                 div()
                     .text_xs()
+                    .flex_shrink_0()
                     .truncate()
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
@@ -491,16 +498,21 @@ impl Inbox {
                             return;
                         }
                     };
-                    let middle = window.viewport_size().height / 2.;
-                    // Keep the clicked line visible even on a screenful of text.
-                    if let Origin::Message(click) = origin
-                        && bounds.size.height > middle
-                        && bounds.contains(&click)
-                    {
-                        bounds.origin.y = click.y - px(12.);
+                    let height = window.viewport_size().height;
+                    let gap = px(6.);
+                    let margin = px(8.);
+                    let space = |b: Bounds<Pixels>| b.top().max(height - b.bottom()) - gap - margin;
+                    // Leave room for search, hints and two rows when a long message
+                    // fills the window. Keep the clicked line or More… button clear.
+                    if space(bounds) < window.rem_size() * 6. + px(CELL * 2.) {
+                        let y = match origin {
+                            Origin::Message(click) => click.y.clamp(bounds.top(), bounds.bottom()),
+                            Origin::Actions(click) => click.y,
+                        };
+                        bounds.origin.y = y - px(12.);
                         bounds.size.height = px(24.);
                     }
-                    let above = bounds.center().y > middle;
+                    let above = bounds.center().y > height / 2.;
                     let (from, to) = if above {
                         (Anchor::BottomLeft, Anchor::TopLeft)
                     } else {
@@ -509,9 +521,9 @@ impl Inbox {
                     let mut overlay = anchored()
                         .anchor(from)
                         .attach(bounds, to)
-                        .offset(point(px(0.), px(if above { -6. } else { 6. })))
-                        .snap_to_window_with_margin(px(8.))
-                        .child(box_view)
+                        .offset(point(px(0.), if above { -gap } else { gap }))
+                        .snap_to_window_with_margin(margin)
+                        .child(box_view.max_h(space(bounds)))
                         .into_any_element();
                     overlay.layout_as_root(AvailableSpace::min_size(), window, cx);
                     window.defer_draw(overlay, Point::default(), 2, None);
@@ -742,7 +754,7 @@ mod tests {
                 cx.notify();
             });
             w.render_frame(cx);
-            for id in [1usize, 5] {
+            for id in [1usize, 3, 5] {
                 let row = ("message", id);
                 let text = w.within(row).find("reaction-target").bounds();
                 w.within(row).right_click("reaction-target", cx);
@@ -750,14 +762,70 @@ mod tests {
                 let picker = w.find("emoji-picker").bounds();
                 assert!(target.contains(&text.center()));
                 assert_eq!(picker.left(), text.left());
-                if id == 1 {
+                assert!(
+                    picker.top() >= px(8.) && picker.bottom() <= w.viewport_size().height - px(8.)
+                );
+                if target.center().y < w.viewport_size().height / 2. {
                     assert!(picker.top() > target.bottom(), "{picker:?} {target:?}");
                 } else {
                     assert!(picker.bottom() < target.top(), "{picker:?} {target:?}");
                 }
+                for _ in 0..super::MAX_ROWS {
+                    w.press("down", cx);
+                }
+                let current = w.find(("emoji", super::COLUMNS * super::MAX_ROWS));
+                assert!(current.visible() && current.selected() == Some(true));
                 w.press("escape", cx);
                 assert!(w.try_find("reaction-highlight").is_none());
             }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn picker_shrinks_for_one_result_and_expands_on_clear(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, _) = fixture(cx);
+        let initial = cx
+            .update_window(window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                w.right_click("reaction-target", cx);
+                let bounds = w.find("emoji-picker").bounds();
+                w.input("raised hands", cx);
+                bounds
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let single = w.find("emoji-picker").bounds();
+            assert_eq!(
+                initial.size.height - single.size.height,
+                px(super::CELL * (super::MAX_ROWS - 1) as f32)
+            );
+            assert_eq!(single.size.width, initial.size.width);
+            assert!(w.find(("emoji", 0usize)).visible());
+            assert!(w.try_find(("emoji", 1usize)).is_none());
+            w.input("zzz", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("emoji", 0usize)).is_none());
+            assert!(w.find("emoji-picker").bounds().size.height < initial.size.height);
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-a"
+                } else {
+                    "ctrl-a"
+                },
+                cx,
+            );
+            w.press("backspace", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("emoji-picker").bounds(), initial);
         })
         .unwrap();
     }
