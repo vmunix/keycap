@@ -388,7 +388,7 @@ impl Inbox {
             return;
         }
         self.settings.bots = bots;
-        self.save_settings(cx);
+        self.persist_settings(cx);
         // Discard a walk using the old account list. Reclassify unread feed posts.
         self.attention.active = None;
         for c in &self.chats {

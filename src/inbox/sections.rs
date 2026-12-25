@@ -67,7 +67,7 @@ impl Inbox {
                             Group::Feeds => s.settings.feeds_collapsed = !hidden,
                             _ => unreachable!(),
                         }
-                        s.save_settings(cx);
+                        s.persist_settings(cx);
                     }))
             })
             .child(if collapsed { "▸" } else { "▾" })
@@ -123,7 +123,7 @@ impl Inbox {
             });
             self.edit_section(Some(index), window, cx);
         }
-        self.save_settings(cx);
+        self.persist_settings(cx);
     }
 
     pub(super) fn section_editor(&self, cx: &Context<Self>) -> impl IntoElement {

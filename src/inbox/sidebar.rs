@@ -108,7 +108,7 @@ impl Inbox {
             self.selected = self.active_chat(cx).map(|c| c.id.clone());
         }
         self.sort_chats();
-        self.save_settings(cx);
+        self.persist_settings(cx);
     }
 
     pub(super) fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -166,11 +166,16 @@ impl Inbox {
                     .child(self.sidebar(chats, active, width < rem * 16., cx)),
             )
             .on_resize(move |state, _, cx| {
-                let width = state.read(cx).sizes()[0] / rem;
-                let _ = view.update(cx, |inbox, cx| {
-                    inbox.settings.sidebar_width_rem = width;
-                    inbox.save_settings(cx);
-                });
+                if rem > px(0.) {
+                    let width = state.read(cx).sizes()[0] / rem;
+                    if width.is_finite() && width > 0. {
+                        let _ = view.update(cx, |inbox, cx| {
+                            inbox.settings.sidebar_width_rem = width;
+                            inbox.persist_settings(cx);
+                            inbox.history.remeasure();
+                        });
+                    }
+                }
             })
     }
 
@@ -551,11 +556,16 @@ impl Inbox {
             .child(panel(2, bottom, 1. - top_share))
             .on_resize(move |state, _, cx| {
                 let sizes = state.read(cx).sizes();
-                let channel_share = sizes[usize::from(!channels_first)] / (sizes[0] + sizes[1]);
-                let _ = view.update(cx, |inbox, cx| {
-                    inbox.settings.channel_share = channel_share;
-                    inbox.save_settings(cx);
-                });
+                let total = sizes[0] + sizes[1];
+                if total > px(0.) {
+                    let channel_share = sizes[usize::from(!channels_first)] / total;
+                    if channel_share.is_finite() {
+                        let _ = view.update(cx, |inbox, cx| {
+                            inbox.settings.channel_share = channel_share;
+                            inbox.persist_settings(cx);
+                        });
+                    }
+                }
             });
         lists.child(div().flex_1().min_h_0().child(split))
     }

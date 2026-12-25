@@ -352,28 +352,40 @@ impl Inbox {
         cx.notify();
     }
 
+    pub(super) fn has_pending_send(&self) -> bool {
+        self.drafts.values().any(|draft| draft.sending.is_some())
+    }
+
+    pub(super) fn has_unsent_drafts(&self, cx: &App) -> bool {
+        self.drafts
+            .values()
+            .any(|draft| !draft.input.read(cx).value().trim().is_empty() || !draft.files.empty())
+    }
+
     pub fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.drafts.values().any(|draft| draft.sending.is_some()) {
+        if self.has_pending_send() || self.has_unsent_drafts(cx) {
             self.confirm_quit = true;
             cx.notify();
             return false;
         }
+        self.confirm_quit = false;
         self.save_session();
         true
     }
 
     pub(super) fn quit_notice(&self, cx: &Context<Self>) -> impl IntoElement {
+        let notice = if self.has_pending_send() {
+            "A send was pending. Quitting can interrupt delivery and discards drafts."
+        } else {
+            "You have unsent drafts. Quitting discards them."
+        };
         div()
             .flex()
             .items_center()
             .gap_2()
             .p_2()
             .bg(cx.theme().muted)
-            .child(
-                div().flex_1().child(
-                    "A send was pending. Quitting can interrupt delivery and discards drafts.",
-                ),
-            )
+            .child(div().flex_1().child(notice))
             .child(
                 Button::new("stay")
                     .label("Stay")
@@ -637,5 +649,56 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn unsent_drafts_require_quit_confirmation(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.backend = Some(crate::backend::Backend("unused".into()));
+                inbox.selected = Some("api".into());
+                inbox.draft("api", window, cx);
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(view.update(cx, Inbox::can_close));
+            assert!(!view.read(cx).confirm_quit);
+
+            window.click("composer", cx);
+            window.input("   ", cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(view.update(cx, Inbox::can_close));
+            assert!(!view.read(cx).confirm_quit);
+
+            window.click("composer", cx);
+            window.input("unfinished note", cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(!view.update(cx, Inbox::can_close));
+            assert!(view.read(cx).confirm_quit);
+            window.render_frame(cx);
+            assert!(window.find("stay").visible());
+            assert!(window.find("quit-now").visible());
+
+            // Clearing the last draft dismisses the stale quit confirmation on render.
+            view.update(cx, |inbox, cx| {
+                inbox.drafts.get_mut("api").unwrap().replace("", window, cx);
+            });
+            window.render_frame(cx);
+            assert!(!view.read(cx).confirm_quit);
+            assert!(view.update(cx, Inbox::can_close));
+        })
+        .unwrap();
     }
 }

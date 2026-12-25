@@ -127,7 +127,7 @@ impl Inbox {
         } else {
             self.settings.avatars.insert(name.to_owned());
         }
-        self.save_settings(cx);
+        self.persist_settings(cx);
     }
 
     fn request_avatar(&mut self, name: String, cx: &mut Context<Self>) {
