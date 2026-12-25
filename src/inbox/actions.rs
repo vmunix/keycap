@@ -94,65 +94,59 @@ impl Inbox {
         })
     }
 
-    pub(super) fn message_context(
+    pub(super) fn message_footer(
         &self,
         chat: &Conversation,
         msg: &Message,
         cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
+    ) -> Option<Div> {
+        if !msg.meta.edited && msg.meta.reactions.is_empty() {
+            return None;
+        }
         let active = self
             .drafts
             .get(&chat.id)
             .is_some_and(|d| self.can_act(&chat.id, d) && d.target.is_none());
         let target = msg.id;
-        div()
-            .text_xs()
-            .text_color(muted)
-            .when_some(msg.meta.quote.as_ref(), |row, quote| {
-                row.child(
-                    div()
-                        .truncate()
-                        .pl_2()
-                        .border_l_2()
-                        .border_color(cx.theme().border)
-                        .child(quote.clone()),
+        Some(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_1()
+                .mt(px(2.))
+                .mb_1()
+                .children(
+                    msg.meta
+                        .reactions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (name, users))| {
+                            let label = format!("{} {}", glyph(name), users.len());
+                            let mine = self.username.as_ref().is_some_and(|me| users.contains(me));
+                            let id = chat.id.clone();
+                            let name = name.clone();
+                            Button::new(("reaction", i))
+                                .xsmall()
+                                .compact()
+                                .label(label)
+                                .selected(mine)
+                                .tooltip(format!("Toggle {name} · {}", users.join(", ")))
+                                .disabled(!active)
+                                .on_click(cx.listener(move |inbox, _, window, cx| {
+                                    inbox.perform(
+                                        &id,
+                                        Action::React(target, name.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                        }),
                 )
-            })
-            .when(msg.meta.edited || !msg.meta.reactions.is_empty(), |row| {
-                row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_1()
-                        .when(msg.meta.edited, |row| row.child("edited"))
-                        .children(msg.meta.reactions.iter().enumerate().map(
-                            |(i, (name, users))| {
-                                let label = format!("{} {}", glyph(name), users.len());
-                                let mine =
-                                    self.username.as_ref().is_some_and(|me| users.contains(me));
-                                let id = chat.id.clone();
-                                let name = name.clone();
-                                Button::new(("reaction", i))
-                                    .xsmall()
-                                    .compact()
-                                    .label(label)
-                                    .selected(mine)
-                                    .tooltip(format!("Toggle {name} · {}", users.join(", ")))
-                                    .disabled(!active)
-                                    .on_click(cx.listener(move |inbox, _, window, cx| {
-                                        inbox.perform(
-                                            &id,
-                                            Action::React(target, name.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                            },
-                        )),
-                )
-            })
+                .when(msg.meta.edited, |row| row.child("edited")),
+        )
     }
 
     pub(super) fn perform(

@@ -121,7 +121,7 @@ impl Inbox {
             .pop()
             .expect("supported gallery image");
         let state = self.media.state(&item);
-        let mut tile = div()
+        let tile = div()
             .id(("tile", msg.id as usize))
             .test_support()
             .flex_1()
@@ -228,8 +228,8 @@ impl Inbox {
                 .rounded_md()
                 .child(self.message_actions(chat, msg, cx)),
         );
-        tile = tile.child(frame);
-        tile.child(self.message_context(chat, msg, cx))
+        tile.child(frame)
+            .children(self.message_footer(chat, msg, cx))
     }
 }
 
@@ -298,7 +298,7 @@ mod tests {
                 s.backend = Some(Backend("unused".into()));
                 s.settings.images = false;
                 s.reset_history(cx);
-                let messages = (0..5)
+                let mut messages: Vec<_> = (0..5)
                     .map(|index| {
                         image(
                             u32::from(index) + 1,
@@ -307,6 +307,7 @@ mod tests {
                         )
                     })
                     .collect();
+                messages[1].meta.reactions = vec![(":+1:".into(), vec!["eli".into()])];
                 s.accept_history(
                     ThreadPage {
                         newest: 5,
@@ -334,6 +335,12 @@ mod tests {
             assert_eq!(tile(3).top(), tile(5).top());
             assert!(tile(5).left() > tile(4).left());
             assert!(tile(1).size.width > tile(3).size.width);
+            let second = tile(2);
+            let photo = w.within(("tile", 2usize));
+            let chip = photo.find(("reaction", 0usize)).bounds();
+            assert_eq!(chip.left(), second.left());
+            assert!(chip.top() >= photo.find("Load image").bounds().bottom());
+            assert!(chip.bottom() <= second.bottom());
         })
         .unwrap();
     }
