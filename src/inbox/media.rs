@@ -7,7 +7,7 @@ use crate::chat::Message;
 use crate::media::{CacheKey, Card, Item, State, Target};
 use gpui_kit::{
     component::{
-        ActiveTheme, Sizable,
+        ActiveTheme, IconName, Sizable,
         button::{Button, ButtonVariants},
         tooltip::Tooltip,
     },
@@ -50,16 +50,21 @@ impl Inbox {
         };
         if self.media.set(key, state, cx) || message.is_none() {
             self.history.remeasure();
-        } else if let Some(message) = message
-            && let Some(chat) = self
-                .chats
-                .iter()
-                .find(|chat| Some(&chat.id) == self.selected.as_ref())
+        } else if let Some(message) = message {
+            self.remeasure_message(message);
+        }
+        cx.notify();
+    }
+
+    fn remeasure_message(&self, message: u32) {
+        if let Some(chat) = self
+            .chats
+            .iter()
+            .find(|chat| Some(&chat.id) == self.selected.as_ref())
             && let Ok(i) = chat.messages.binary_search_by_key(&message, |msg| msg.id)
         {
             self.history.remeasure_items(i..i + 1);
         }
-        cx.notify();
     }
 
     fn current_media(&self, chat: &str, item: &Item) -> Option<&Message> {
@@ -184,6 +189,43 @@ impl Inbox {
         self.update_media(pending, State::Loading { _task: task }, cx);
     }
 
+    fn preview_toggle(
+        &self,
+        chat: &Conversation,
+        item: Item,
+        label: String,
+        collapsed: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let hint = if collapsed {
+            "Expand preview"
+        } else {
+            "Collapse preview"
+        };
+        let id = chat.id.clone();
+        Button::new("toggle-preview")
+            .xsmall()
+            .compact()
+            .ghost()
+            .icon(if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            })
+            .max_w_full()
+            .accessibility_label(format!("{hint} for {label}"))
+            .child(div().min_w_0().truncate().child(label))
+            .aria_expanded(!collapsed)
+            .tooltip(hint)
+            .on_click(cx.listener(move |inbox, _, _, cx| {
+                if inbox.selected.as_ref() == Some(&id) {
+                    inbox.media.toggle_preview(&item);
+                    inbox.remeasure_message(item.message);
+                    cx.notify();
+                }
+            }))
+    }
+
     pub(super) fn media_row(
         &self,
         chat: &Conversation,
@@ -198,7 +240,6 @@ impl Inbox {
             .into_iter()
             .enumerate()
         {
-            let state = self.media.state(&item);
             let mut card = div()
                 .id(("media", index))
                 .mt_1()
@@ -212,8 +253,36 @@ impl Inbox {
                 view = view.child(card.child(video.view.clone()));
                 continue;
             }
+            if let Target::Link(link) = &item.target
+                && self.media.collapsed(&item)
+            {
+                let label = link.preview_label();
+                view = view.child(card.child(self.preview_toggle(chat, item, label, true, cx)));
+                continue;
+            }
+            let state = self.media.state(&item);
             let mut line = div().flex().flex_wrap().items_center().gap_1();
             if let Target::Link(link) = &item.target {
+                if let Some(State::Ready(Card::Title(title))) = state {
+                    let label = link.preview_label();
+                    view = view.child(
+                        card.bg(cx.theme().muted)
+                            .rounded_md()
+                            .border_l_2()
+                            .border_color(cx.theme().border)
+                            .px_2()
+                            .py_1()
+                            .child(self.preview_toggle(chat, item, label, false, cx))
+                            .child(
+                                div()
+                                    .id("preview-title")
+                                    .test_support()
+                                    .text_color(cx.theme().foreground)
+                                    .child(title.clone()),
+                            ),
+                    );
+                    continue;
+                }
                 line = line.child(div().min_w_0().truncate().child(link.host().to_owned()));
             }
             let button = |label: &'static str, intent: Intent| {
@@ -275,16 +344,6 @@ impl Inbox {
                         };
                     }
                 }
-                Some(State::Ready(Card::Title(title))) => {
-                    card = card
-                        .bg(cx.theme().muted)
-                        .rounded_md()
-                        .border_l_2()
-                        .border_color(cx.theme().border)
-                        .px_2()
-                        .py_1()
-                        .child(div().text_color(cx.theme().foreground).child(title.clone()));
-                }
                 Some(State::Loading { .. }) => line = line.child("Loading preview…"),
                 None if item.auto(&self.settings) => {
                     // A virtual list constructs nearby rows for measurement. Fetch
@@ -325,10 +384,16 @@ impl Inbox {
                         Target::Link(card) => {
                             let failed = matches!(other, Some(State::Failed(_)));
                             let row = line
-                                .child(button(
-                                    if failed { "Retry" } else { "Load once" },
-                                    Intent::Once,
-                                ))
+                                .child(
+                                    button(
+                                        if failed { "Retry" } else { "Load once" },
+                                        Intent::Once,
+                                    )
+                                    .tooltip(format!(
+                                        "Fetch this preview from {} without changing preferences",
+                                        card.host()
+                                    )),
+                                )
                                 .when(
                                     failed && card.is_github() && !self.settings.github_cli,
                                     |row| {
@@ -343,7 +408,10 @@ impl Inbox {
                             if item.auto(&self.settings) {
                                 row
                             } else {
-                                row.child(button(card.allow_label(), Intent::Always))
+                                row.child(
+                                    button(card.allow_label(), Intent::Always)
+                                        .tooltip(card.allow_hint()),
+                                )
                             }
                         }
                     };
@@ -397,6 +465,91 @@ mod tests {
             });
             Root::new(view, window, cx)
         })
+    }
+
+    #[gpui_kit::test]
+    fn github_preview_toggles_per_message_without_reloading(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                let messages = &mut chats[0].messages;
+                messages.truncate(2);
+                for msg in messages.iter_mut() {
+                    msg.body = "https://github.com/acme/dev/pull/7".into();
+                }
+                let item = Item::for_message(&messages[0], "").remove(0);
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.backend = Some(Backend("unused".into()));
+                inbox.selected = Some("api".into());
+                inbox.settings.github = true;
+                inbox.history.reset(2);
+                inbox.sync_media(cx);
+                inbox.media.set(
+                    super::CacheKey::new("api", &item, &inbox.settings, false),
+                    State::Ready(Card::Title("PR #7 · open · Fix navigation".into())),
+                    cx,
+                );
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let first = ("message", 1usize);
+            let second = ("message", 2usize);
+            let height = w.find(first).bounds().size.height;
+            assert!(w.within(first).find("preview-title").visible());
+            w.within(first).click("toggle-preview", cx);
+            w.render_frame(cx);
+            assert!(w.within(first).try_find("preview-title").is_none());
+            assert!(w.within(second).find("preview-title").visible());
+            assert!(w.find(first).bounds().size.height < height);
+            let toggle = w.within(first).find("toggle-preview");
+            assert_eq!(toggle.expanded(), Some(false));
+            assert_eq!(
+                toggle.label(),
+                Some("Expand preview for GitHub · acme/dev#7")
+            );
+            w.within(first).click("toggle-preview", cx);
+            w.render_frame(cx);
+            assert!(w.within(first).find("preview-title").visible());
+            assert_eq!(w.find(first).bounds().size.height, height);
+            assert_eq!(view.read(cx).media.loading(), 0);
+            assert!(view.read(cx).settings.github);
+
+            w.within(first).click("toggle-preview", cx);
+            w.within(second).click("toggle-preview", cx);
+            // Drop the shared title but keep auto previews enabled for the next paint.
+            view.update(cx, |s, cx| {
+                s.settings.github = false;
+                s.sync_media(cx);
+                s.settings.github = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.within(first).hover("toggle-preview", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).media.loading(), 0);
+            view.update(cx, |s, cx| {
+                s.settings.github = false;
+                s.sync_media(cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let first = ("message", 1usize);
+            w.within(first).click("toggle-preview", cx);
+            assert!(w.within(first).find("Load once").visible());
+            assert!(w.within(first).find("Enable GitHub").visible());
+            assert_eq!(view.read(cx).media.loading(), 0);
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

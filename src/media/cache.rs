@@ -3,6 +3,7 @@ use super::{Card, Item, Settings, State, Target, auto_link, preview::Preview};
 use gpui_kit::App;
 use std::{
     cell::Cell,
+    collections::HashSet,
     time::{Duration, Instant},
 };
 
@@ -50,6 +51,8 @@ struct Entry {
 pub struct Media {
     pub chat: Option<String>,
     entries: Vec<Entry>,
+    // Visibility belongs to this visit, independent of shared titles and their expiry.
+    collapsed: HashSet<Item>,
     github_cli: bool,
     autoplay: bool,
     images: bool,
@@ -64,6 +67,9 @@ impl Media {
         let autoplay_changed = self.autoplay != settings.autoplay;
         let images_changed = self.images != settings.images;
         let mut removed = false;
+        if switched {
+            self.collapsed.clear();
+        }
         self.entries.retain_mut(|entry| {
             let keep = match &entry.key {
                 CacheKey::Link(link) => {
@@ -101,6 +107,16 @@ impl Media {
         self.autoplay = settings.autoplay;
         self.images = settings.images;
         removed
+    }
+
+    pub fn collapsed(&self, item: &Item) -> bool {
+        self.collapsed.contains(item)
+    }
+
+    pub fn toggle_preview(&mut self, item: &Item) {
+        if !self.collapsed.remove(item) {
+            self.collapsed.insert(item.clone());
+        }
     }
 
     pub fn state(&self, item: &Item) -> Option<&State> {
@@ -270,6 +286,18 @@ mod tests {
             assert!(matches!(cache.state(&b), Some(State::Loading { .. })));
             assert!(cache.state(&c).is_none());
             cache.set(key.clone(), title(), cx);
+            assert!(matches!(cache.state(&b), Some(State::Ready(_))));
+            cache.toggle_preview(&b);
+            assert!(cache.collapsed(&b));
+            assert!(!cache.collapsed(&a));
+            cache.entries[0].loaded -= TITLE_TTL;
+            cache.sync(&Some("b".into()), &settings, cx);
+            assert!(cache.state(&b).is_none());
+            assert!(cache.collapsed(&b));
+            cache.set(key.clone(), title(), cx);
+            assert!(cache.collapsed(&b));
+            cache.sync(&Some("a".into()), &settings, cx);
+            assert!(!cache.collapsed(&b));
             assert!(matches!(cache.state(&b), Some(State::Ready(_))));
             settings.github_cli = true;
             cache.sync(&Some("b".into()), &settings, cx);

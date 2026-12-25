@@ -76,11 +76,39 @@ impl Preview {
         }
     }
 
+    pub fn preview_label(&self) -> String {
+        match self {
+            Self::GitHub(api) => {
+                let (repo, number) = api
+                    .path()
+                    .trim_start_matches("/repos/")
+                    .rsplit_once("/issues/")
+                    .expect("canonical GitHub issue endpoint");
+                format!("GitHub · {repo}#{number}")
+            }
+            Self::Linear { issue, .. } => format!("Linear · {issue}"),
+            Self::Page(url) => format!("{}{}", self.host(), url.path().trim_end_matches('/')),
+        }
+    }
+
     pub fn allow_label(&self) -> &'static str {
         match self {
             Self::GitHub(_) => "Enable GitHub",
             Self::Linear { .. } => "Enable Linear",
             Self::Page(_) => "Always allow",
+        }
+    }
+
+    pub fn allow_hint(&self) -> String {
+        match self {
+            Self::GitHub(_) => {
+                "Automatically preview GitHub issues and pull requests in all chats".into()
+            }
+            Self::Linear { .. } => "Automatically preview Linear issues in all chats".into(),
+            Self::Page(_) => format!(
+                "Automatically preview links from {} in all chats",
+                self.host()
+            ),
         }
     }
 
@@ -346,6 +374,12 @@ mod tests {
 
     #[test]
     fn github_previews_use_only_canonical_issue_endpoints() {
+        assert_eq!(
+            preview("https://github.com/acme/issues/issues/7")
+                .unwrap()
+                .preview_label(),
+            "GitHub · acme/issues#7"
+        );
         let Preview::GitHub(api) =
             preview("https://github.com/owner/repo/pull/123/files?diff=split").unwrap()
         else {
