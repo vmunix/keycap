@@ -368,7 +368,13 @@ mod tests {
         let view = view.unwrap();
         cx.update_window(window.into(), |_, w, cx| {
             w.render_frame(cx);
-            w.click("sections", cx);
+            w.click("organize", cx);
+            w.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("popup-menu").is_none());
             w.input("Release", cx);
         })
         .unwrap();
@@ -402,7 +408,8 @@ mod tests {
             w.render_frame(cx);
             w.click("dm-1", cx);
             assert!(!view.read(cx).settings.sections[0].collapsed);
-            w.click("sections", cx);
+            w.click("organize", cx);
+            w.within("popup-menu").click(0usize, cx);
             w.click(("edit-section", 0usize), cx);
             w.click("remove-section", cx);
             assert_eq!(view.read(cx).settings.sections.len(), 1);
@@ -454,7 +461,8 @@ mod tests {
         let view = view.unwrap();
         cx.update_window(window.into(), |_, w, cx| {
             w.render_frame(cx);
-            w.click("quiet-feeds", cx);
+            w.click("organize", cx);
+            w.within("popup-menu").click(1usize, cx);
             w.click("member-builds", cx);
             assert!(w.find("feeds-heading").visible());
             assert!(w.find("member-builds").visible());
@@ -469,7 +477,8 @@ mod tests {
             w.click("builds", cx);
             assert!(w.find("builds").visible());
             assert_eq!(w.find("thread").label(), Some("forge #builds"));
-            w.click("quiet-feeds", cx);
+            w.click("organize", cx);
+            w.within("popup-menu").click(1usize, cx);
             w.click("member-builds", cx);
             assert!(view.read(cx).settings.quiet.is_empty());
             assert!(w.try_find("feeds-heading").is_none());
