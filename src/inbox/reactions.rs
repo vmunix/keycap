@@ -409,7 +409,7 @@ mod tests {
                 inbox.selected = Some("api".into());
                 let msg = &mut inbox.chats[0].messages[0];
                 msg.id = 31;
-                msg.body = "Double-click this message".into();
+                msg.body = "React to this message".into();
                 msg.meta.text = true;
                 inbox.username = Some("sam".into());
                 msg.meta.reactions = vec![
@@ -475,7 +475,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn double_click_opens_search_without_disturbing_a_draft(cx: &mut TestAppContext) {
+    fn right_click_opens_search_without_disturbing_a_draft(cx: &mut TestAppContext) {
         cx.update(init);
         let (window, view) = fixture(cx);
         cx.update_window(window.into(), |_, window, cx| {
@@ -483,11 +483,17 @@ mod tests {
             window.click("composer", cx);
             window.click("reaction-target", cx);
             assert!(window.try_find("emoji-picker").is_none());
+            let on_text =
+                gpui_kit::test::ClickOptions::new().with_offset(gpui_kit::point(px(15.), px(8.)));
+            window.click_with_options("reaction-target", on_text.with_count(2), cx);
+            assert!(window.try_find("emoji-picker").is_none());
+            assert_eq!(
+                gpui_kit::base::TextSelection::selected_text(window, cx),
+                "React"
+            );
             window.click_with_options(
                 "reaction-target",
-                gpui_kit::test::ClickOptions::new()
-                    .with_count(2)
-                    .with_offset(gpui_kit::point(px(15.), px(8.))),
+                on_text.with_button(gpui_kit::MouseButton::Right),
                 cx,
             );
             assert!(window.find("emoji-picker").visible());
