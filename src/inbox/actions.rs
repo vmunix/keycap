@@ -304,7 +304,7 @@ impl Inbox {
                             .small()
                             .ghost()
                             .label("More…")
-                            .tooltip("All reactions · Double-click a message")
+                            .tooltip("All reactions · Right-click a message")
                             .disabled(disabled)
                             .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
                                 s.pick_reaction(&id, message, e.position(), window, cx);

@@ -387,11 +387,13 @@ impl Inbox {
                         .when(msg.can_react() && self.has_composer(), |area| {
                             let chat = chat.id.clone();
                             let target = msg.id;
-                            area.on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
-                                if e.click_count() == 2 {
-                                    s.pick_reaction(&chat, target, e.position(), window, cx);
-                                }
-                            }))
+                            area.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    s.pick_reaction(&chat, target, e.position, window, cx);
+                                }),
+                            )
                         })
                         .child(self.message_content(msg, cx)),
                 )
