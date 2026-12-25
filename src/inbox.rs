@@ -547,6 +547,11 @@ impl Render for Inbox {
             .when(self.confirm_quit, |root| root.child(self.quit_notice(cx)))
             .child(view.min_h_0().flex_1())
             .children(self.picker_view(cx));
+        #[cfg(target_os = "macos")]
+        let view =
+            crate::macos::window_actions(view).on_action(|_: &crate::CloseWindow, window, cx| {
+                window.dispatch_action(Box::new(crate::Quit), cx)
+            });
         if let Some(start) = building {
             let view_time = start.elapsed();
             for sample in self.samples.drain(..) {

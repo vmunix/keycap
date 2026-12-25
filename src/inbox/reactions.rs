@@ -491,6 +491,8 @@ mod tests {
                 cx,
             );
             assert!(window.find("emoji-picker").visible());
+            #[cfg(target_os = "macos")]
+            assert!(window.is_action_available(&crate::CloseWindow, cx));
             assert_eq!(view.read(cx).picker.as_ref().unwrap().message, 31);
             window.press("right", cx);
             assert_eq!(window.find(("emoji", 1usize)).selected(), Some(true));

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CloseImage, media};
+use crate::{CloseWindow, media};
 use gpui_kit::base::Selectable;
 use std::{
     collections::{HashMap, VecDeque},
@@ -220,10 +220,12 @@ impl Render for Viewer {
         } else {
             viewport.child(image.size_full())
         };
-        div()
-            .track_focus(&self.focus)
+        let view = div();
+        #[cfg(target_os = "macos")]
+        let view = crate::macos::window_actions(view);
+        view.track_focus(&self.focus)
             .key_context("ImageViewer")
-            .on_action(|_: &CloseImage, window, _| window.remove_window())
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .size_full()
             .flex()
             .flex_col()
