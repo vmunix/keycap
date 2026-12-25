@@ -3,6 +3,8 @@ mod backend;
 mod chat;
 mod content;
 mod inbox;
+#[cfg(target_os = "macos")]
+mod macos;
 mod media;
 mod preview;
 mod rpc;
@@ -17,7 +19,7 @@ actions!(
     keycap,
     [
         Quit,
-        CloseImage,
+        CloseWindow,
         FindChat,
         NextChat,
         PreviousChat,
@@ -60,7 +62,7 @@ fn init(cx: &mut App) {
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-q", Quit, None),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-w", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-k", FindChat, None),
         #[cfg(not(target_os = "macos"))]
@@ -71,15 +73,14 @@ fn init(cx: &mut App) {
         KeyBinding::new("cmd-r", Refresh, None),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-r", Refresh, None),
-        KeyBinding::new("escape", CloseImage, Some("ImageViewer")),
-        KeyBinding::new(
-            if mac { "cmd-w" } else { "ctrl-w" },
-            CloseImage,
-            Some("ImageViewer"),
-        ),
+        KeyBinding::new("escape", CloseWindow, Some("ImageViewer")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-w", CloseWindow, Some("ImageViewer")),
         KeyBinding::new("ctrl-tab", NextChat, None),
         KeyBinding::new("ctrl-shift-tab", PreviousChat, None),
     ]);
+    #[cfg(target_os = "macos")]
+    macos::install_menus(cx);
 }
 
 fn main() {
@@ -92,7 +93,8 @@ fn main() {
                 .with_quit_mode(QuitMode::LastWindowClosed)
                 .run(move |cx| {
                     init(cx);
-                    cx.on_action(|_: &Quit, cx| cx.quit());
+                    cx.on_action(|_: &Quit, cx| cx.quit())
+                        .on_action(|_: &CloseWindow, cx| cx.quit());
                     let bounds = Bounds::centered(None, size(px(520.), px(210.)), cx);
                     let options = WindowOptions {
                         app_id: Some(APP_ID.into()),
