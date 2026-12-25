@@ -1,3 +1,4 @@
+mod emoji;
 mod files;
 use super::{
     Inbox, Status,
@@ -26,6 +27,8 @@ pub(super) struct Sending {
 pub(super) struct Draft {
     pub(super) input: Entity<TextareaState>,
     _submit: Subscription,
+    _caret: Subscription,
+    completion: Option<emoji::Completion>,
     enter_sends: bool,
     pub(super) sending: Option<Sending>,
     pub(super) target: Option<Target>,
@@ -98,9 +101,24 @@ impl Draft {
 
     // GPUI suppresses Change events for programmatic replacements.
     pub(super) fn replace(&mut self, text: &str, window: &mut Window, cx: &mut App) {
+        self.completion = None;
         self.update_flags(text);
         self.input
             .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+    }
+
+    fn readonly(&self) -> bool {
+        self.sending.as_ref().is_some_and(|s| s.reaction.is_none())
+    }
+
+    pub(super) fn insert_emoji(&mut self, glyph: &'static str, window: &mut Window, cx: &mut App) {
+        if self.readonly() || self.input.read(cx).is_composing() {
+            return;
+        }
+        self.completion = None;
+        self.input
+            .update(cx, |input, cx| input.replace(glyph, window, cx));
+        self.update_flags(&self.input.read(cx).value());
     }
 
     fn finish(
@@ -136,47 +154,78 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> &Draft {
         let enter_sends = self.settings.enter_sends;
-        let draft =
-            self.drafts.entry(id.to_owned()).or_insert_with(|| {
-                let input = cx.new(|cx| {
-                    TextareaState::new(window, cx)
-                        .auto_grow(2, 6)
-                        .submit_on_enter(enter_sends)
-                        .placeholder(hint(enter_sends))
-                });
-                let id = id.to_owned();
-                let submit =
-                    cx.subscribe_in(&input, window, move |inbox, input, event, window, cx| {
-                        match event {
-                            InputEvent::PressEnter { secondary, shift }
-                                if *secondary || (inbox.settings.enter_sends && !shift) =>
-                            {
-                                inbox.send(&id, window, cx)
-                            }
-                            InputEvent::Change => {
-                                let Some(draft) = inbox.drafts.get_mut(&id) else {
-                                    return;
-                                };
-                                if draft.update_flags(&input.read(cx).value()) {
-                                    cx.notify();
-                                }
-                            }
-                            _ => {}
-                        }
-                    });
-                Draft {
-                    input,
-                    _submit: submit,
-                    enter_sends,
-                    sending: None,
-                    target: None,
-                    failure: None,
-                    action_failure: None,
-                    files: Default::default(),
-                    has_text: false,
-                    slash: false,
+        let draft = self.drafts.entry(id.to_owned()).or_insert_with(|| {
+            let input = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 6)
+                    .submit_on_enter(enter_sends)
+                    .placeholder(hint(enter_sends))
+            });
+            let id = id.to_owned();
+            let chat = id.clone();
+            let caret = cx.observe(&input, move |s, input, cx| {
+                if let Some(draft) = s.drafts.get_mut(&chat)
+                    && draft
+                        .completion
+                        .as_ref()
+                        .is_some_and(|list| !list.at_caret(input.read(cx)))
+                {
+                    draft.completion = None;
+                    cx.notify();
                 }
             });
+            let submit =
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    move |inbox, input, event, window, cx| match event {
+                        InputEvent::PressEnter { secondary, shift }
+                            if *secondary || (inbox.settings.enter_sends && !shift) =>
+                        {
+                            inbox.send(&id, window, cx)
+                        }
+                        InputEvent::Change => {
+                            let Some(draft) = inbox.drafts.get_mut(&id) else {
+                                return;
+                            };
+                            let state = input.read(cx);
+                            let text = state.value();
+                            let was_open = draft.completion.is_some();
+                            draft.completion =
+                                if state.focus_handle(cx).is_focused(window) && !draft.readonly() {
+                                    emoji::Completion::new(state, &text)
+                                } else {
+                                    None
+                                };
+                            if draft.update_flags(&text) || was_open || draft.completion.is_some() {
+                                cx.notify();
+                            }
+                        }
+                        InputEvent::Blur => {
+                            if let Some(draft) = inbox.drafts.get_mut(&id)
+                                && draft.completion.take().is_some()
+                            {
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
+                    },
+                );
+            Draft {
+                input,
+                _submit: submit,
+                _caret: caret,
+                completion: None,
+                enter_sends,
+                sending: None,
+                target: None,
+                failure: None,
+                action_failure: None,
+                files: Default::default(),
+                has_text: false,
+                slash: false,
+            }
+        });
         if draft.enter_sends != enter_sends {
             draft.enter_sends = enter_sends;
             draft.input.update(cx, |input, cx| {
@@ -295,6 +344,7 @@ impl Inbox {
                 })
             },
         );
+        draft.completion = None;
         draft.sending = Some(Sending {
             _task: task,
             reaction,
@@ -422,30 +472,31 @@ impl Inbox {
                     .gap_2()
                     .child(self.attach_button(chat, draft, cx))
                     .child(
-                        div()
-                            .id("composer")
-                            .test_support()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                Textarea::new(&draft.input)
-                                    .aria_label("Message")
-                                    .readonly(
-                                        draft
-                                            .sending
-                                            .as_ref()
-                                            .is_some_and(|s| s.reaction.is_none()),
-                                    )
-                                    .on_paste(move |item, _, cx| {
-                                        let Some(files) = files::pasted(item) else {
-                                            return false;
-                                        };
-                                        let _ = view
-                                            .update(cx, |s, cx| s.stage(&paste_chat, files, cx));
-                                        true
-                                    }),
-                            ),
+                        self.with_completions(
+                            div()
+                                .id("composer")
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    Textarea::new(&draft.input)
+                                        .aria_label("Message")
+                                        .readonly(draft.readonly())
+                                        .on_paste(move |item, _, cx| {
+                                            let Some(files) = files::pasted(item) else {
+                                                return false;
+                                            };
+                                            let _ = view.update(cx, |s, cx| {
+                                                s.stage(&paste_chat, files, cx)
+                                            });
+                                            true
+                                        }),
+                                ),
+                            draft,
+                            cx,
+                        ),
                     )
+                    .child(self.emoji_button(&chat.id, draft.readonly(), cx))
                     .child(button),
             )
     }

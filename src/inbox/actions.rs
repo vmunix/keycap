@@ -301,10 +301,9 @@ impl Inbox {
                             .tooltip("All reactions · Right-click a message")
                             .disabled(disabled)
                             .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
-                                s.pick_reaction(
+                                s.pick_emoji(
                                     &id,
-                                    message,
-                                    super::reactions::Origin::Actions(e.position()),
+                                    super::reactions::Origin::Actions(message, e.position()),
                                     window,
                                     cx,
                                 );
