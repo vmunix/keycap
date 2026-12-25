@@ -472,6 +472,9 @@ impl Render for Inbox {
         }
         let (chats, active) = self.visible(cx);
         let active = chats.get(active).copied();
+        let split = self.split_inbox(chats, active, window, cx);
+        let view_panel = component::resizable::resizable_panel();
+        self.reveal_active = false;
         let theme = cx.theme();
         let view = div()
             .size_full()
@@ -512,18 +515,16 @@ impl Render for Inbox {
             .on_action(cx.listener(|inbox, _: &NextChat, window, cx| inbox.step(false, window, cx)))
             .on_action(
                 cx.listener(|inbox, _: &PreviousChat, window, cx| inbox.step(true, window, cx)),
-            )
-            .child(self.sidebar(chats, active, cx));
-        self.reveal_active = false;
-        let view = match self.panel {
-            Some(Panel::Commands) => view.child(self.command_palette(cx)),
-            Some(Panel::Attention) => view.child(self.attention_panel(cx)),
-            Some(Panel::Feeds) => view.child(self.feed_editor(cx)),
-            Some(Panel::Sections) => view.child(self.section_editor(cx)),
-            Some(Panel::Settings) => view.child(self.preferences(cx)),
+            );
+        let content = match self.panel {
+            Some(Panel::Commands) => view_panel.child(self.command_palette(cx)),
+            Some(Panel::Attention) => view_panel.child(self.attention_panel(cx)),
+            Some(Panel::Feeds) => view_panel.child(self.feed_editor(cx)),
+            Some(Panel::Sections) => view_panel.child(self.section_editor(cx)),
+            Some(Panel::Settings) => view_panel.child(self.preferences(cx)),
             _ => match active {
-                Some(i) => view.child(self.thread(&self.chats[i], cx)),
-                None => view.child(
+                Some(i) => view_panel.child(self.thread(&self.chats[i], cx)),
+                None => view_panel.child(
                     div()
                         .flex_1()
                         .flex()
@@ -538,6 +539,7 @@ impl Render for Inbox {
                 ),
             },
         };
+        let view = view.child(split.child(content));
         let view = div()
             .size_full()
             .flex()

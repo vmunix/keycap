@@ -4,8 +4,8 @@ use crate::{
     settings::{ChatOrder, Grouping},
 };
 use gpui_kit::component::{
-    menu::{DropdownMenu, PopupMenuItem},
-    resizable::{resizable_panel, v_resizable},
+    menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+    resizable::{ResizablePanelGroup, h_resizable, resizable_panel, v_resizable},
 };
 use std::cmp::Reverse;
 
@@ -121,30 +121,68 @@ impl Inbox {
         self.apply_sidebar(cx);
     }
 
-    fn sidebar_menu<T: Copy + PartialEq + 'static>(
-        id: &'static str,
-        tooltip: &'static str,
-        choices: [(T, &'static str); 3],
-        current: T,
-        set: fn(&mut Settings, T),
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<T> {
+    pub(super) fn split_inbox(
+        &self,
+        chats: Vec<usize>,
+        active: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ResizablePanelGroup {
+        let rem = window.rem_size();
+        let min = rem * 14.;
+        let max = (window.viewport_size().width - px(420.)).clamp(min, rem * 32.);
         let view = cx.weak_entity();
-        let label = choices
-            .iter()
-            .find(|(value, _)| *value == current)
-            .unwrap()
-            .1;
-        Button::new(id)
-            .small()
-            .ghost()
-            .compact()
-            .tab_stop(false)
-            .label(label)
-            .child(Icon::new(IconName::ChevronDown).xsmall())
-            .tooltip(tooltip)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (value, label) in choices {
+        // A fixed panel remembers its first measured width. Reset just the splitter
+        // when the saved width fits again or the user changes UI scale.
+        let width = (rem * self.settings.sidebar_width_rem).clamp(min, max);
+        let state = window.use_keyed_state(
+            ("sidebar-width", width.as_f32().round() as usize),
+            cx,
+            |_, _| Default::default(),
+        );
+        h_resizable("inbox-split")
+            .with_state(&state)
+            .with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
+                let engaged = handle.state() != gpui_kit::base::ResizeHandleState::Idle;
+                Some(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .w(px(if engaged { 3. } else { 1. }))
+                        .ml(px(if engaged { -1. } else { 0. }))
+                        .bg(if engaged {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().sidebar_border
+                        })
+                        .into_any_element(),
+                )
+            }))
+            .child(
+                resizable_panel()
+                    .fixed()
+                    .size(width)
+                    .size_range(min..max)
+                    .child(self.sidebar(chats, active, width < rem * 16., cx)),
+            )
+            .on_resize(move |state, _, cx| {
+                let width = state.read(cx).sizes()[0] / rem;
+                let _ = view.update(cx, |inbox, cx| {
+                    inbox.settings.sidebar_width_rem = width;
+                    inbox.save_settings(cx);
+                });
+            })
+    }
+
+    fn organize(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        fn choices<T: Copy + PartialEq + 'static>(
+            view: WeakEntity<Inbox>,
+            current: T,
+            options: [(T, &'static str); 3],
+            set: fn(&mut Settings, T),
+        ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
+            move |mut menu, _, _| {
+                for (value, label) in options {
                     let view = view.clone();
                     menu = menu.item(
                         PopupMenuItem::new(label)
@@ -158,43 +196,69 @@ impl Inbox {
                     );
                 }
                 menu
-            })
-    }
+            }
+        }
 
-    fn sidebar_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let group = Self::sidebar_menu(
-            "group-chats",
-            "Group conversations",
-            [
-                (Grouping::ChannelsFirst, "Channels first"),
-                (Grouping::DmsFirst, "DMs first"),
-                (Grouping::Combined, "Combined"),
-            ],
-            self.settings.grouping,
-            |s, g| s.grouping = g,
-            cx,
-        );
-        let sort = Self::sidebar_menu(
-            "sort-chats",
-            "Sort unpinned conversations",
-            [
-                (ChatOrder::Recent, "Recent"),
-                (ChatOrder::Unread, "Unread first"),
-                (ChatOrder::Alphabetical, "A–Z"),
-            ],
-            self.settings.order,
-            |s, o| s.order = o,
-            cx,
-        );
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px_3()
-            .pb_2()
-            .text_color(cx.theme().muted_foreground)
-            .child(group)
-            .child(sort)
+        let view = cx.weak_entity();
+        let grouping = self.settings.grouping;
+        let order = self.settings.order;
+        Button::new("organize")
+            .small()
+            .compact()
+            .ghost()
+            .tab_stop(false)
+            .accessibility_label("Organize conversations")
+            .map(|button| {
+                if compact {
+                    button.icon(IconName::Settings2)
+                } else {
+                    button
+                        .label("Organize")
+                        .child(Icon::new(IconName::ChevronDown).xsmall())
+                }
+            })
+            .tooltip("Organize sections, quiet feeds, grouping and sorting")
+            .dropdown_menu(move |menu, window, cx| {
+                let open = |label: &'static str, panel| {
+                    let view = view.clone();
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |s, cx| s.show_panel(panel, window, cx));
+                    })
+                };
+                menu.item(open("Sections", Panel::Sections))
+                    .item(open("Quiet feeds", Panel::Feeds))
+                    .separator()
+                    .submenu(
+                        "Group conversations",
+                        window,
+                        cx,
+                        choices(
+                            view.clone(),
+                            grouping,
+                            [
+                                (Grouping::ChannelsFirst, "Channels first"),
+                                (Grouping::DmsFirst, "DMs first"),
+                                (Grouping::Combined, "Combined"),
+                            ],
+                            |s, g| s.grouping = g,
+                        ),
+                    )
+                    .submenu(
+                        "Sort conversations",
+                        window,
+                        cx,
+                        choices(
+                            view.clone(),
+                            order,
+                            [
+                                (ChatOrder::Recent, "Recent"),
+                                (ChatOrder::Unread, "Unread first"),
+                                (ChatOrder::Alphabetical, "A–Z"),
+                            ],
+                            |s, o| s.order = o,
+                        ),
+                    )
+            })
     }
 
     fn row(
@@ -496,10 +560,11 @@ impl Inbox {
         lists.child(div().flex_1().min_h_0().child(split))
     }
 
-    pub(super) fn sidebar(
+    fn sidebar(
         &self,
         chats: Vec<usize>,
         active: Option<usize>,
+        compact: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let count = self.attention.count(&self.chats);
@@ -514,13 +579,12 @@ impl Inbox {
             .prefix(Icon::new(IconName::Search).small())
             .cleanable(true);
         div()
-            .w(rems(16.5))
-            .flex_shrink_0()
+            .id("sidebar")
+            .test_support()
+            .size_full()
             .flex()
             .flex_col()
             .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.sidebar_border)
             .child(
                 div()
                     .px_4()
@@ -542,9 +606,13 @@ impl Inbox {
                                 Button::new("commands")
                                     .ghost()
                                     .small()
-                                    .label(">_")
+                                    .icon(IconName::SquareTerminal)
                                     .accessibility_label("Commands")
-                                    .tooltip("Commands")
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        "Commands · ⇧⌘P"
+                                    } else {
+                                        "Commands · Ctrl+Shift+P"
+                                    })
                                     .on_click(cx.listener(|inbox, _, window, cx| {
                                         inbox.show_panel(Panel::Commands, window, cx)
                                     })),
@@ -553,9 +621,13 @@ impl Inbox {
                                 Button::new("settings")
                                     .ghost()
                                     .small()
-                                    .label("⚙")
+                                    .icon(IconName::Settings)
                                     .accessibility_label("Preferences")
-                                    .tooltip("Preferences")
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        "Preferences · ⌘,"
+                                    } else {
+                                        "Preferences · Ctrl+,"
+                                    })
                                     .on_click(cx.listener(|inbox, _, window, cx| {
                                         inbox.show_panel(Panel::Settings, window, cx)
                                     })),
@@ -569,48 +641,25 @@ impl Inbox {
                     .items_center()
                     .px_3()
                     .pb_1()
-                    .flex_wrap()
-                    .gap_1()
+                    .justify_between()
                     .child(
                         Button::new("needs-me")
                             .tab_stop(false)
                             .small()
                             .compact()
                             .ghost()
-                            .label(if count == 0 {
-                                "Needs me".to_owned()
-                            } else {
-                                format!("Needs me · {count}")
+                            .label(match count {
+                                0 => "Needs me".to_owned(),
+                                1..=99 => format!("Needs me · {count}"),
+                                _ => "Needs me · 99+".to_owned(),
                             })
                             .tooltip("Mentions, replies and people in quiet feeds")
                             .on_click(
                                 cx.listener(|s, _, w, cx| s.show_panel(Panel::Attention, w, cx)),
                             ),
                     )
-                    .child(
-                        Button::new("sections")
-                            .tab_stop(false)
-                            .ghost()
-                            .small()
-                            .compact()
-                            .label("Sections")
-                            .tooltip("Organize personal sections")
-                            .on_click(
-                                cx.listener(|s, _, w, cx| s.show_panel(Panel::Sections, w, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("quiet-feeds")
-                            .tab_stop(false)
-                            .ghost()
-                            .small()
-                            .compact()
-                            .label("Quiet feeds")
-                            .tooltip("Manage quiet conversations")
-                            .on_click(cx.listener(|s, _, w, cx| s.show_panel(Panel::Feeds, w, cx))),
-                    ),
+                    .child(self.organize(compact, cx)),
             )
-            .child(self.sidebar_controls(cx))
             .when(
                 self.settings.read_only || self.settings_error == Some(crate::settings::SAVE_ERROR),
                 |v| {
@@ -685,6 +734,106 @@ mod tests {
         chats[1].activity += 1_000_000;
         restored.arrange(&mut chats, None);
         assert_eq!(names(&chats), ["dm-1", "api", "dm-2", "builds"]);
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_drag_saves_width_and_keeps_both_panes_usable(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let inbox = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                for id in 6..106 {
+                    let mut reply = crate::chat::Message {
+                        id,
+                        author: "maya".into(),
+                        body: "Hello".into(),
+                        ..Default::default()
+                    };
+                    reply.meta.text = true;
+                    reply.meta.reply_uid = Some(vec![1]);
+                    chats[0].messages.push(reply);
+                }
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.preview_attention();
+                assert!(inbox.attention.count(&inbox.chats) >= 100);
+                inbox
+            });
+            entity = Some(inbox.clone());
+            Root::new(inbox, window, cx)
+        });
+        let inbox = entity.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let edge = |w: &gpui_kit::Window| w.find("sidebar").bounds().right();
+            assert_eq!(edge(w), px(264.));
+            let start = point(edge(w), px(126.));
+            w.drag(start, start + point(px(80.), px(0.)), cx);
+            w.render_frame(cx);
+            assert_eq!(edge(w), px(344.));
+            let saved: Settings =
+                serde_json::from_slice(&serde_json::to_vec(&inbox.read(cx).settings).unwrap())
+                    .unwrap();
+            assert_eq!(saved.sidebar_width_rem * 16., 344.);
+            assert_eq!(saved.channel_share, 0.5);
+            w.click("settings", cx);
+            assert_eq!(edge(w), px(344.));
+            w.click("scale-up", cx);
+            w.render_frame(cx);
+            assert!((edge(w) - px(344. * 1.1)).abs() < px(1.));
+            w.click("scale-down", cx);
+            w.render_frame(cx);
+            w.drag(point(edge(w), px(200.)), point(px(900.), px(200.)), cx);
+            w.render_frame(cx);
+            assert!(edge(w) <= px(520.));
+            w.drag(point(edge(w), px(200.)), point(px(70.), px(200.)), cx);
+            w.render_frame(cx);
+            assert_eq!(edge(w), px(224.));
+            let organize = w.find("organize").bounds();
+            let needs = w.find("needs-me").bounds();
+            assert_eq!(needs.top(), organize.top());
+            assert!(
+                needs.right() <= organize.left() && organize.right() <= edge(w),
+                "{needs:?} {organize:?}"
+            );
+            w.click("organize", cx);
+            assert!(w.find("popup-menu").visible());
+            w.within("popup-menu").click(3usize, cx);
+            w.within("submenu").click(1usize, cx);
+            assert!(inbox.read(cx).settings.grouping == Grouping::DmsFirst);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("popup-menu").is_none());
+            w.click("organize", cx);
+            w.within("popup-menu").click(4usize, cx);
+            w.within("submenu").click(2usize, cx);
+            assert!(inbox.read(cx).settings.order == ChatOrder::Alphabetical);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn wide_sidebar_recovers_after_starting_in_a_small_window(cx: &mut TestAppContext) {
+        cx.update(init);
+        let window = cx.open_window(size(px(720.), px(440.)), |window, cx| {
+            let inbox = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.settings.sidebar_width_rem = 28.;
+                inbox
+            });
+            Root::new(inbox, window, cx)
+        });
+        for (width, expected) in [(720., 300.), (820., 400.), (940., 448.), (1024., 448.)] {
+            cx.simulate_window_resize(window.into(), size(px(width), px(440.)));
+            cx.update_window(window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.find("sidebar").bounds().right(), px(expected));
+                assert!(w.find("find-message").bounds().right() <= px(width));
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]
