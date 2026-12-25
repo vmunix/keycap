@@ -5,7 +5,10 @@ use std::{
     io::{IsTerminal, Read},
     os::{
         fd::OwnedFd,
-        unix::fs::{DirBuilderExt, PermissionsExt},
+        unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            process::CommandExt,
+        },
     },
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -13,28 +16,39 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
+fn validate_profile_dir(path: &Path) -> Result<PathBuf, &'static str> {
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(path)
+        .map_err(|_| "Cannot create ~/.keycap.")?;
+    let meta = fs::symlink_metadata(path).map_err(|_| "Cannot inspect ~/.keycap.")?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err("~/.keycap must be a private directory (0700).");
+    }
+    Ok(path.to_path_buf())
+}
+
 fn profile() -> Result<PathBuf, &'static str> {
     let path = std::env::home_dir()
         .ok_or("Cannot find home directory.")?
         .join(".keycap");
-    DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&path)
-        .map_err(|_| "Cannot create ~/.keycap.")?;
-    let meta = fs::symlink_metadata(&path).map_err(|_| "Cannot inspect ~/.keycap.")?;
-    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
-        return Err("~/.keycap must be a private directory (0700).");
-    }
-    Ok(path)
+    validate_profile_dir(&path)
+}
+
+#[cfg(any(keycap_bundled, test))]
+fn helper_next_to(exe: &Path) -> PathBuf {
+    fs::canonicalize(exe)
+        .unwrap_or_else(|_| exe.to_path_buf())
+        .with_file_name("keycap-service")
 }
 
 fn command(home: &Path, mode: &str, socket: &Path) -> Result<Command, &'static str> {
     // Packaged builds always use their own helper, even on the build machine.
     #[cfg(keycap_bundled)]
-    let helper = std::env::current_exe()
-        .map_err(|_| "Cannot locate the Keycap executable.")?
-        .with_file_name("keycap-service");
+    let helper = helper_next_to(
+        &std::env::current_exe().map_err(|_| "Cannot locate the Keycap executable.")?,
+    );
     #[cfg(not(keycap_bundled))]
     let helper = concat!(env!("OUT_DIR"), "/keycap-service");
     let mut command = Command::new(helper);
@@ -98,6 +112,8 @@ impl Service {
         };
         let (control, peer) = UnixStream::pair().map_err(|_| TRANSPORT)?;
         let child = command(home, mode, &runtime.path().join("rpc"))?
+            // Isolate from terminal Ctrl+C so parent control-socket EOF drives shutdown.
+            .process_group(0)
             .stdin(Stdio::from(OwnedFd::from(peer)))
             .stdout(Stdio::null())
             .spawn()
@@ -196,4 +212,44 @@ pub fn check() -> Result<(), &'static str> {
         },
     ))?;
     service.shutdown()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_dir_rejects_group_readable_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        assert_eq!(validate_profile_dir(&private).unwrap(), private);
+        assert_eq!(
+            fs::symlink_metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let wide = dir.path().join("wide");
+        fs::create_dir(&wide).unwrap();
+        fs::set_permissions(&wide, Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_profile_dir(&wide).is_err());
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        assert!(validate_profile_dir(&link).is_err());
+    }
+
+    #[test]
+    fn bundled_helper_lookup_follows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("MacOS");
+        fs::create_dir(&bundle).unwrap();
+        let real_exe = bundle.join("keycap");
+        fs::write(&real_exe, b"bin").unwrap();
+        let link = dir.path().join("keycap-link");
+        std::os::unix::fs::symlink(&real_exe, &link).unwrap();
+        assert_eq!(
+            helper_next_to(&link),
+            fs::canonicalize(&bundle).unwrap().join("keycap-service")
+        );
+    }
 }

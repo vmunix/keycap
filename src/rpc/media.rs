@@ -192,4 +192,57 @@ mod tests {
         );
         server.join().unwrap();
     }
+
+    #[test]
+    fn rejects_wrong_fd_unknown_callback_and_oversized_stream() {
+        let run = |frame_bytes: Vec<u8>| {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                let size: usize = rmp_serde::from_read(&mut peer).unwrap();
+                let mut frame = vec![0; size];
+                peer.read_exact(&mut frame).unwrap();
+                peer.write_all(&rmp_serde::to_vec(&frame_bytes.len()).unwrap())
+                    .unwrap();
+                peer.write_all(&frame_bytes).unwrap();
+            });
+            let mut socket = Async::new(client).unwrap();
+            let result = futures_lite::future::block_on(receive(&mut socket, "aa", 5, true));
+            server.join().unwrap();
+            result
+        };
+        #[derive(Serialize)]
+        struct WriteChunk {
+            s: Stream,
+            buf: ByteBuf,
+        }
+        let encode = |method: &str, fd: i32, buf: Vec<u8>| {
+            rmp_serde::to_vec_named(&(
+                0u8,
+                7u32,
+                method,
+                [WriteChunk {
+                    s: Stream { fd },
+                    buf: ByteBuf::from(buf),
+                }],
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            run(encode("keybase.1.streamUi.write", 2, vec![1])),
+            Err(INVALID)
+        );
+        assert_eq!(
+            run(encode("keybase.1.streamUi.bogus", 1, vec![1])),
+            Err(INVALID)
+        );
+        // Oversized chunk triggers the MAX_BYTES guard before appending.
+        assert_eq!(
+            run(encode(
+                "keybase.1.streamUi.write",
+                1,
+                vec![0u8; MAX_BYTES + 1]
+            )),
+            Err("Attachment too large for an inline preview.")
+        );
+    }
 }

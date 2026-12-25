@@ -16,6 +16,9 @@ struct Query<'a> {
 }
 #[derive(Deserialize)]
 struct Resolved {
+    #[serde(default)]
+    offline: bool,
+    #[serde(deserialize_with = "nullable_list")]
     conversations: Vec<ConversationInfo>,
 }
 #[derive(Deserialize)]
@@ -85,7 +88,13 @@ pub(super) async fn resolve(
     )
     .await?;
     let result: Resolved = reply(1, &bytes)?;
-    let [conv]: [ConversationInfo; 1] = result.conversations.try_into().map_err(|_| INVALID)?;
+    if result.offline {
+        return Err("Keybase is offline.");
+    }
+    let [conv]: [ConversationInfo; 1] = result
+        .conversations
+        .try_into()
+        .map_err(|_| "Could not resolve the selected conversation.")?;
     if conv.error.is_some()
         || conv.info.id != id
         || conv.info.triple.topic_type != 1
@@ -219,9 +228,11 @@ pub(super) fn receipt(bytes: &[u8]) -> Result<Page, &'static str> {
         #[serde(rename = "messageID")]
         _id: std::num::NonZeroU32,
     }
-    reply::<Receipt>(2, bytes)
-        .map(|_| Page::Sent)
-        .map_err(|_| UNCONFIRMED)
+    match reply::<Receipt>(2, bytes) {
+        Ok(_) => Ok(Page::Sent),
+        Err(SIGNED_OUT) => Err(SIGNED_OUT),
+        Err(_) => Err(UNCONFIRMED),
+    }
 }
 
 #[cfg(test)]
@@ -447,10 +458,41 @@ mod tests {
         for frame in [
             json!([1,2,null,{"messageID":0}]),
             json!([1,2,null,{"outboxID":"queued"}]),
-            json!([1,2,{"code":201},{"messageID":23}]),
             json!([1,1,null,{"messageID":23}]),
         ] {
-            assert!(receipt(&rmp_serde::to_vec(&frame).unwrap()).is_err());
+            assert!(matches!(
+                receipt(&rmp_serde::to_vec(&frame).unwrap()),
+                Err(UNCONFIRMED)
+            ));
+        }
+        assert!(matches!(
+            receipt(&rmp_serde::to_vec(&json!([1,2,{"code":201},{"messageID":23}])).unwrap()),
+            Err(SIGNED_OUT)
+        ));
+    }
+
+    #[test]
+    fn resolve_rejects_offline_and_null_conversations_without_posting() {
+        for (reply_body, expected) in [
+            (
+                json!({"offline":true,"conversations":[{"info":{
+                    "id":[222,173],"tlfName":"forge","visibility":2,
+                    "triple":{"tlfid":[123],"topicType":1,"topicID":[71]}
+                }}]}),
+                "Keybase is offline.",
+            ),
+            (
+                json!({"offline":false,"conversations":null}),
+                "Could not resolve the selected conversation.",
+            ),
+        ] {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let mut client = Async::new(client).unwrap();
+            respond(&mut peer, json!([1, 1, null, reply_body]));
+            assert_eq!(block_on(post(&mut client, "dead", "hello")), Err(expected));
+            drop(client);
+            receive(&mut peer);
+            assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
         }
     }
 

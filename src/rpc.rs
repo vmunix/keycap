@@ -662,6 +662,44 @@ mod tests {
     }
 
     #[test]
+    fn read_frame_handles_fragmented_prefixes_and_rejects_bad_lengths() {
+        // Multi-byte length prefixes (1-byte 0xcc and 2-byte 0xcd) arriving in 1-byte fragments.
+        for payload in [vec![b'a'; 130], vec![b'b'; 300]] {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let prefix = rmp_serde::to_vec(&payload.len()).unwrap();
+            assert!(prefix.len() >= 2);
+            let expected = payload.clone();
+            let writer = std::thread::spawn(move || {
+                for byte in prefix {
+                    peer.write_all(&[byte]).unwrap();
+                }
+                peer.write_all(&payload).unwrap();
+            });
+            let mut stream = Async::new(client).unwrap();
+            assert_eq!(block_on(read_frame(&mut stream)).unwrap(), expected);
+            writer.join().unwrap();
+        }
+        // Reject len == 0, len > 100 MiB, u64 overflow, negative int, non-int, and truncated data.
+        let over_limit = rmp_serde::to_vec(&(100u32 * 1024 * 1024 + 1)).unwrap();
+        let u64_overflow = rmp_serde::to_vec(&(1u64 << 32)).unwrap();
+        for (raw, expected) in [
+            (vec![0x00], INVALID),
+            (over_limit, INVALID),
+            (u64_overflow, INVALID),
+            (vec![0xd0, 0xff], INVALID),
+            (vec![0xc0], INVALID),
+            (vec![0xcd, 0x01], TRANSPORT),
+            (vec![0x04, b'a', b'b'], TRANSPORT),
+        ] {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(&raw).unwrap();
+            drop(peer);
+            let mut stream = Async::new(client).unwrap();
+            assert_eq!(block_on(read_frame(&mut stream)), Err(expected));
+        }
+    }
+
+    #[test]
     fn rejects_unrelated_replies_and_errors() {
         let bytes = rmp_serde::to_vec(&json!([1, 2, null, true])).unwrap();
         assert_eq!(reply::<bool>(1, &bytes), Err(INVALID));
