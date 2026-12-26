@@ -362,12 +362,14 @@ impl Inbox {
                 .child(button("cancel-action", cancel_label, None).ghost()),
         );
         if target.mode == Mode::Choose {
-            let own = chat.messages.iter().find(|m| {
-                m.id == message
-                    && self
-                        .username
-                        .as_deref()
-                        .is_some_and(|me| m.author.eq_ignore_ascii_case(me))
+            let selected_msg = chat.messages.iter().find(|m| m.id == message);
+            let copy_body = selected_msg
+                .filter(|m| !m.body.is_empty())
+                .map(|m| m.body.clone());
+            let own = selected_msg.filter(|m| {
+                self.username
+                    .as_deref()
+                    .is_some_and(|me| m.author.eq_ignore_ascii_case(me))
             });
             panel = panel.child(
                 div()
@@ -376,6 +378,19 @@ impl Inbox {
                     .items_center()
                     .gap_1()
                     .child(button("reply", "Reply", Some(Mode::Reply)).primary())
+                    .when_some(copy_body, |row, body| {
+                        let id = chat.id.clone();
+                        row.child(
+                            Button::new("copy-message")
+                                .small()
+                                .ghost()
+                                .label("Copy")
+                                .on_click(cx.listener(move |inbox, _, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(body.clone()));
+                                    inbox.set_mode(&id, None, window, cx);
+                                })),
+                        )
+                    })
                     .children(COMMON[..6].iter().map(|&name| {
                         let id = chat.id.clone();
                         Button::new(name)
@@ -521,9 +536,18 @@ mod tests {
             cx.update_window(window.into(), |_, window, cx| {
                 window.render_frame(cx);
                 assert!(window.try_find("reply").is_some());
+                assert!(window.try_find("copy-message").is_some());
                 assert_eq!(window.try_find("edit").is_some(), own);
                 assert_eq!(window.try_find("delete").is_some(), own);
                 assert!(window.try_find("confirm-delete").is_none());
+                if !own {
+                    window.click("copy-message", cx);
+                    assert!(window.try_find("copy-message").is_none());
+                    assert_eq!(
+                        cx.read_from_clipboard().and_then(|c| c.text()),
+                        Some(preview::conversations()[0].messages[0].body.clone())
+                    );
+                }
                 if own {
                     window.click("delete", cx);
                     assert!(window.try_find("confirm-delete").is_some());

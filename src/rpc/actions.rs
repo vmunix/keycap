@@ -27,28 +27,24 @@ pub(super) fn meta(valid: &Valid) -> Meta {
         return Meta::default();
     }
     let text = valid.message_body.kind == 1;
-    let quote = valid
-        .message_body
-        .text
-        .as_ref()
-        .and_then(|t| t.reply_to)
-        .map(|id| {
-            let Some(quoted) = valid.reply_to.as_ref().and_then(|r| r.valid.as_ref()) else {
-                return format!("Reply to message #{id}");
-            };
-            if quoted.client_header.ephemeral.is_some() {
-                return "[Exploding message]".to_owned();
-            }
-            if quoted.sender_device_revoked_at.is_some() {
-                return "[Message from a revoked device]".to_owned();
-            }
-            let body = match (quoted.message_body.kind, &quoted.message_body.text) {
-                (1, Some(t)) => String::from_utf8_lossy(&t.body),
-                (2, _) => "[Attachment]".into(),
-                _ => return format!("Reply to message #{id}"),
-            };
-            excerpt(&quoted.sender_username, &body)
-        });
+    let reply_to = valid.message_body.text.as_ref().and_then(|t| t.reply_to);
+    let quote = reply_to.map(|id| {
+        let Some(quoted) = valid.reply_to.as_ref().and_then(|r| r.valid.as_ref()) else {
+            return format!("Reply to message #{id}");
+        };
+        if quoted.client_header.ephemeral.is_some() {
+            return "[Exploding message]".to_owned();
+        }
+        if quoted.sender_device_revoked_at.is_some() {
+            return "[Message from a revoked device]".to_owned();
+        }
+        let body = match (quoted.message_body.kind, &quoted.message_body.text) {
+            (1, Some(t)) => String::from_utf8_lossy(&t.body),
+            (2, _) => "[Attachment]".into(),
+            _ => return format!("Reply to message #{id}"),
+        };
+        excerpt(&quoted.sender_username, &body)
+    });
     let reactions = valid
         .reactions
         .as_ref()
@@ -85,6 +81,7 @@ pub(super) fn meta(valid: &Valid) -> Meta {
         text,
         attachment: valid.message_body.kind == 2,
         edited: text && valid.server_header.superseded_by != 0,
+        reply_to,
         quote,
         reactions,
     }
@@ -131,6 +128,7 @@ mod tests {
             meta(&valid)
         };
         let metadata = decode(&value);
+        assert_eq!(metadata.reply_to, Some(2));
         assert_eq!(metadata.quote.as_deref(), Some("eli  hi"));
         assert_eq!(
             metadata.reactions,

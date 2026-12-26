@@ -197,6 +197,7 @@ impl Inbox {
         let seek = self.timeline.seek.take();
         self.timeline.loading_older = false;
         if page.offline && (page.events == 0 || (!adding && !first)) {
+            self.timeline.highlight = None;
             self.timeline.older_error = adding;
             self.status = Status::Ready {
                 thread_offline: true,
@@ -224,10 +225,17 @@ impl Inbox {
             }
             page.messages.append(&mut chat.messages);
             chat.messages = page.messages;
-            if let Some(Goal::Through(read)) = seek
-                && (!page.offline || chat.messages.first().is_some_and(|m| m.id <= read))
+            if let Some(Goal::Through(bound)) = seek
+                && (!page.offline || chat.messages.first().is_some_and(|m| m.id <= bound))
             {
-                jump = Some(chat.messages.partition_point(|m| m.id <= read));
+                jump = if let Some(target) = self.timeline.highlight {
+                    chat.messages
+                        .iter()
+                        .position(|m| m.id == target)
+                        .or_else(|| Some(chat.messages.partition_point(|m| m.id < target)))
+                } else {
+                    Some(chat.messages.partition_point(|m| m.id <= bound))
+                };
             }
             // The old first row may lose its day and author headings when we
             // discover its predecessor. Anchor its bottom edge through reflow.
@@ -283,12 +291,36 @@ impl Inbox {
             };
         }
         self.update_hits(cx);
-        if self.panel.is_none()
-            && let Some(id) = self.timeline.highlight.take()
+        if let Some(id) = self.timeline.highlight.take()
+            && self.panel.is_none()
         {
             self.find_hit = Some(id);
         }
         self.sync_media(cx);
+    }
+
+    pub(super) fn jump_to_message(&mut self, id: &str, target: u32, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == id) else {
+            return;
+        };
+        if let Some(i) = chat.messages.iter().position(|m| m.id == target) {
+            self.cancel_seek(cx);
+            self.find_hit = Some(target);
+            if matches!(self.status, Status::Preview) {
+                self.preview_scroll.scroll_to_item(i);
+            }
+            self.history.scroll_to(ListOffset {
+                item_ix: self.timeline.galleries.row(i),
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        } else if self.has_composer()
+            && self.selected.as_deref() == Some(id)
+            && chat.messages.first().is_none_or(|m| target < m.id)
+            && self.load_older(Some(Goal::Through(target)), cx)
+        {
+            self.timeline.highlight = Some(target);
+        }
     }
 
     pub(super) fn finish_prepend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -382,6 +414,8 @@ impl Inbox {
             );
         }
         if let Some(quote) = &msg.meta.quote {
+            let reply_to = msg.meta.reply_to;
+            let chat_id = chat.id.clone();
             body = body.child(
                 div()
                     .id("message-quote")
@@ -392,6 +426,13 @@ impl Inbox {
                     .pl_2()
                     .border_l_2()
                     .border_color(theme.border)
+                    .when_some(reply_to, |row, target| {
+                        row.cursor_pointer()
+                            .hover(|s| s.text_color(theme.foreground))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.jump_to_message(&chat_id, target, cx)
+                            }))
+                    })
                     .child(quote.clone()),
             );
         }
@@ -750,5 +791,39 @@ mod tests {
         next.day = first.day.clone();
         next.author = "lee".into();
         assert!(!next.grouped_with(&first));
+    }
+
+    #[gpui_kit::test]
+    fn clicking_quote_jumps_to_and_highlights_original_message(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[0].messages[4].meta.reply_to = Some(1);
+                chats[0].messages[4].meta.quote = Some("maya  original".into());
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.selected = Some("api".into());
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("message-quote", cx);
+            assert_eq!(entity.read(cx).find_hit, Some(1));
+            // A deleted message inside the loaded ID range must not start an older fetch.
+            entity.update(cx, |inbox, cx| {
+                inbox.backend = Some(crate::backend::Backend("unused".into()));
+                inbox.timeline.next = Some(vec![1]);
+                inbox.chats[0].messages.retain(|m| m.id != 2);
+                inbox.jump_to_message("api", 2, cx);
+                assert!(!inbox.timeline.loading_older);
+                assert!(inbox.timeline.highlight.is_none());
+            });
+        })
+        .unwrap();
     }
 }

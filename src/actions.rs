@@ -15,6 +15,7 @@ pub struct Meta {
     pub text: bool,
     pub attachment: bool,
     pub edited: bool,
+    pub reply_to: Option<u32>,
     pub quote: Option<String>,
     pub reactions: Vec<(String, Vec<String>)>,
 }

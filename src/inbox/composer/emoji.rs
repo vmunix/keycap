@@ -1,6 +1,10 @@
-//! Complete the shortcode at the caret without taking focus from the draft.
+//! Complete `:shortcode`, `@mention`, and `#channel` at the caret without
+//! taking focus from the draft.
 use super::{Draft, Inbox};
-use crate::inbox::reactions::{self, Emoji};
+use crate::{
+    chat::ChatKind,
+    inbox::reactions::{self, Emoji},
+};
 use gpui_kit::{
     component::{
         ActiveTheme, ElementExt,
@@ -11,11 +15,59 @@ use gpui_kit::{
 };
 use std::ops::Range;
 
+#[derive(Clone)]
+enum Choice {
+    Emoji {
+        emoji: &'static Emoji,
+        label: &'static str,
+    },
+    Mention {
+        name: String,
+        detail: Option<&'static str>,
+    },
+    Channel {
+        name: String,
+    },
+}
+
+impl Choice {
+    fn key(&self) -> String {
+        match self {
+            Self::Emoji { emoji, .. } => emoji.code.to_owned(),
+            Self::Mention { name, .. } => format!("@{name}"),
+            Self::Channel { name } => format!("#{name}"),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Emoji { label, .. } => (*label).to_owned(),
+            Self::Mention { name, .. } => format!("@{name}"),
+            Self::Channel { name } => format!("#{name}"),
+        }
+    }
+
+    fn replacement(&self) -> String {
+        match self {
+            Self::Emoji { emoji, .. } => emoji.glyph.to_owned(),
+            Self::Mention { name, .. } => format!("@{name} "),
+            Self::Channel { name } => format!("#{name} "),
+        }
+    }
+}
+
 pub(super) struct Completion {
     range: Range<usize>,
-    query: String,
-    choices: Vec<&'static Emoji>,
+    choices: Vec<Choice>,
     index: usize,
+}
+
+fn boundary_ok(prefix: &str) -> bool {
+    prefix
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace() || "([{".contains(c))
+        && prefix.matches('`').count().is_multiple_of(2)
 }
 
 // Only start a shortcode at a word boundary. Leave times, URLs and :: paths alone.
@@ -28,35 +80,212 @@ fn shortcode(text: &str, cursor: usize) -> Option<Range<usize>> {
         || !query.chars().all(name_char)
         || after.starts_with(|c| name_char(c) || c == ':')
         || !query.bytes().any(|b| b.is_ascii_alphanumeric())
-        || !prefix
-            .chars()
-            .next_back()
-            .is_none_or(|c| c.is_whitespace() || "([{".contains(c))
-        || prefix.matches('`').count() % 2 == 1
+        || !boundary_ok(prefix)
     {
         return None;
     }
     Some(prefix.len()..cursor)
 }
 
-impl Completion {
-    pub(super) fn new(input: &TextareaState, text: &str) -> Option<Self> {
-        if !input.selected_range().is_empty() || input.is_composing() {
-            return None;
+/// Match a closed `:shortcode:` immediately before `cursor` for auto-conversion.
+pub(super) fn closed_shortcode(text: &str, cursor: usize) -> Option<(Range<usize>, &'static str)> {
+    let (before, after) = text.split_at(cursor);
+    let inner = before.strip_suffix(':')?;
+    let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+');
+    if after.starts_with(|c| name_char(c) || c == ':') {
+        return None;
+    }
+    let (prefix, query) = inner.rsplit_once(':')?;
+    if query.len() < 2
+        || !query.chars().all(name_char)
+        || !query.bytes().any(|b| b.is_ascii_alphanumeric())
+        || !boundary_ok(prefix)
+    {
+        return None;
+    }
+    let range = prefix.len()..cursor;
+    let emoji = reactions::exact(&text[range.clone()])?;
+    Some((range, emoji.glyph))
+}
+
+fn mention_trigger(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
+    let (before, after) = text.split_at(cursor);
+    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if after.starts_with(name_char) {
+        return None;
+    }
+    let (prefix, query) = before.rsplit_once('@')?;
+    if !query.chars().all(name_char) || !boundary_ok(prefix) {
+        return None;
+    }
+    Some((prefix.len()..cursor, query))
+}
+
+fn channel_trigger(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
+    let (before, after) = text.split_at(cursor);
+    let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    if after.starts_with(name_char) {
+        return None;
+    }
+    let (prefix, query) = before.rsplit_once('#')?;
+    if !query.chars().all(name_char) || !boundary_ok(prefix) {
+        return None;
+    }
+    Some((prefix.len()..cursor, query))
+}
+
+fn mention_choices(inbox: &Inbox, chat_id: &str, query: &str) -> Vec<Choice> {
+    let Some(chat) = inbox.chats.iter().find(|c| c.id == chat_id) else {
+        return Vec::new();
+    };
+    let me = inbox.username.as_deref();
+    let q = query.to_ascii_lowercase();
+    let mut seen: Vec<(String, Option<&'static str>)> = Vec::new();
+    let mut push_name = |raw: &str, detail: Option<&'static str>| {
+        let Some(trimmed) = raw.split_whitespace().next() else {
+            return;
+        };
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("keybase")
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || me.is_some_and(|me| trimmed.eq_ignore_ascii_case(me))
+            || seen.iter().any(|(n, _)| n.eq_ignore_ascii_case(trimmed))
+        {
+            return;
         }
-        let range = shortcode(text, input.cursor())?;
-        if input.selections().len() != 1 {
-            return None;
+        seen.push((trimmed.to_owned(), detail));
+    };
+    for msg in chat.messages.iter().rev() {
+        push_name(&msg.author, None);
+    }
+    if chat.kind == ChatKind::Direct {
+        let members = chat
+            .name
+            .split_once(" #")
+            .map_or(chat.name.as_str(), |(m, _)| m);
+        for member in members.split(',') {
+            push_name(member, None);
         }
-        let query = text[range.clone()].to_ascii_lowercase();
-        let mut choices = reactions::results(&query);
-        choices.truncate(5);
-        (!choices.is_empty()).then_some(Self {
-            range,
-            query,
-            choices,
-            index: 0,
+    } else {
+        push_name("here", Some("Notify active members"));
+        push_name("channel", Some("Notify all members"));
+    }
+    let mut matched: Vec<_> = seen
+        .into_iter()
+        .enumerate()
+        .filter_map(|(order, (name, detail))| {
+            let lower = name.to_ascii_lowercase();
+            let rank = if q.is_empty() || lower.starts_with(&q) {
+                0
+            } else if lower.contains(&q) {
+                1
+            } else {
+                return None;
+            };
+            Some((
+                (rank, detail.is_some(), order),
+                Choice::Mention { name, detail },
+            ))
         })
+        .collect();
+    matched.sort_by_key(|(key, _)| *key);
+    matched.into_iter().take(5).map(|(_, c)| c).collect()
+}
+
+fn channel_choices(inbox: &Inbox, chat_id: &str, query: &str) -> Vec<Choice> {
+    let Some(chat) = inbox.chats.iter().find(|c| c.id == chat_id) else {
+        return Vec::new();
+    };
+    if chat.kind != ChatKind::Channel {
+        return Vec::new();
+    }
+    let Some((team, _)) = chat.name.split_once(" #") else {
+        return Vec::new();
+    };
+    let prefix = format!("{team} #");
+    let q = query.to_ascii_lowercase();
+    let mut matched: Vec<_> = inbox
+        .chats
+        .iter()
+        .filter(|c| c.kind == ChatKind::Channel)
+        .filter_map(|c| c.name.strip_prefix(&prefix))
+        .filter_map(|chan| {
+            let lower = chan.to_ascii_lowercase();
+            let rank = if q.is_empty() || lower.starts_with(&q) {
+                0
+            } else if lower.contains(&q) {
+                1
+            } else {
+                return None;
+            };
+            Some((
+                (rank, lower),
+                Choice::Channel {
+                    name: chan.to_owned(),
+                },
+            ))
+        })
+        .collect();
+    matched.sort_by(|(a, _), (b, _)| a.cmp(b));
+    matched.dedup_by(|(_, a), (_, b)| a.key().eq_ignore_ascii_case(&b.key()));
+    matched.into_iter().take(5).map(|(_, c)| c).collect()
+}
+
+impl Completion {
+    pub(super) fn new(
+        input: &TextareaState,
+        text: &str,
+        inbox: &Inbox,
+        chat_id: &str,
+    ) -> Option<Self> {
+        if !input.selected_range().is_empty()
+            || input.is_composing()
+            || input.selections().len() != 1
+        {
+            return None;
+        }
+        let cursor = input.cursor();
+        if let Some(range) = shortcode(text, cursor) {
+            let query = text[range.clone()].to_ascii_lowercase();
+            let choices: Vec<Choice> = reactions::results_ranked(&query, &inbox.frequent_reactions)
+                .into_iter()
+                .take(5)
+                .map(|emoji| Choice::Emoji {
+                    label: emoji.matching_name(&query),
+                    emoji,
+                })
+                .collect();
+            if !choices.is_empty() {
+                return Some(Self {
+                    range,
+                    choices,
+                    index: 0,
+                });
+            }
+        }
+        if let Some((range, query)) = mention_trigger(text, cursor) {
+            let choices = mention_choices(inbox, chat_id, query);
+            if !choices.is_empty() {
+                return Some(Self {
+                    range,
+                    choices,
+                    index: 0,
+                });
+            }
+        }
+        if let Some((range, query)) = channel_trigger(text, cursor) {
+            let choices = channel_choices(inbox, chat_id, query);
+            if !choices.is_empty() {
+                return Some(Self {
+                    range,
+                    choices,
+                    index: 0,
+                });
+            }
+        }
+        None
     }
 
     pub(super) fn at_caret(&self, input: &TextareaState) -> bool {
@@ -105,10 +334,11 @@ impl Inbox {
         };
         cx.stop_propagation();
         if list.at_caret(draft.input.read(cx)) {
+            let replacement = list.choices[list.index].replacement();
             draft
                 .input
                 .update(cx, |input, cx| input.set_selected_range(list.range, cx));
-            draft.insert_emoji(list.choices[list.index].glyph, window, cx);
+            draft.insert_text(&replacement, window, cx);
         }
         cx.notify();
     }
@@ -153,46 +383,68 @@ impl Inbox {
             .border_color(cx.theme().border)
             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
             .on_mouse_down_out(cx.listener(|s, _, _, cx| s.dismiss_completion(cx)));
-        for (i, &emoji) in list.choices.iter().enumerate() {
-            let name = emoji.matching_name(&list.query);
-            popup = popup.child(
-                div()
-                    .id(("emoji-suggestion", i))
-                    .test_support()
-                    .role(Role::Button)
-                    .aria_label(name)
-                    .aria_selected(i == list.index)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(34.))
-                    .px_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(i == list.index, |v| v.bg(cx.theme().accent))
-                    .hover(|v| v.bg(cx.theme().muted))
+        for (i, choice) in list.choices.iter().enumerate() {
+            let key = choice.key();
+            let label = choice.label();
+            let mut row = div()
+                .id(("emoji-suggestion", i))
+                .test_support()
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .aria_selected(i == list.index)
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(34.))
+                .px_2()
+                .rounded_md()
+                .cursor_pointer()
+                .when(i == list.index, |v| v.bg(cx.theme().accent))
+                .hover(|v| v.bg(cx.theme().muted));
+            row = match choice {
+                Choice::Emoji { emoji, .. } => row
                     .child(div().text_size(px(19.)).child(emoji.glyph))
-                    .child(div().flex_1().truncate().text_sm().child(name))
-                    .when(i == list.index, |row| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Tab ↵"),
-                        )
-                    })
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        if let Some(list) = s.completion()
-                            && list
-                                .choices
-                                .get(i)
-                                .is_some_and(|item| item.code == emoji.code)
-                        {
-                            list.index = i;
-                            s.accept_completion(w, cx);
-                        }
-                    })),
-            );
+                    .child(div().flex_1().truncate().text_sm().child(label)),
+                Choice::Mention { detail, .. } => row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().truncate().text_sm().child(label))
+                        .when_some(*detail, |r, note| {
+                            r.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(note),
+                            )
+                        }),
+                ),
+                Choice::Channel { .. } => {
+                    row.child(div().flex_1().truncate().text_sm().child(label))
+                }
+            };
+            row = row
+                .when(i == list.index, |row| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Tab ↵"),
+                    )
+                })
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if let Some(list) = s.completion()
+                        && list.choices.get(i).is_some_and(|item| item.key() == key)
+                    {
+                        list.index = i;
+                        s.accept_completion(w, cx);
+                    }
+                }));
+            popup = popup.child(row);
         }
         let editor = draft.input.clone();
         input.on_prepaint(move |bounds, window, cx| {
@@ -214,7 +466,8 @@ impl Inbox {
 
 #[cfg(test)]
 mod tests {
-    use super::shortcode;
+    use super::{channel_trigger, closed_shortcode, mention_trigger, shortcode};
+
     #[test]
     fn shortcode_starts_at_a_boundary() {
         for word in [":+1", ":-1", ":heart", ":raised_hands", ":100"] {
@@ -241,5 +494,28 @@ mod tests {
         ] {
             assert_eq!(shortcode(text, text.len()), None, "{text}");
         }
+    }
+
+    #[test]
+    fn closed_shortcode_and_mention_channel_triggers_respect_boundaries() {
+        assert_eq!(
+            closed_shortcode("hi :wave:", "hi :wave:".len()),
+            Some((3..9, "👋"))
+        );
+        assert_eq!(closed_shortcode("`run :wave:", "`run :wave:".len()), None);
+        assert_eq!(closed_shortcode("foo:wave:", "foo:wave:".len()), None);
+        assert_eq!(
+            closed_shortcode("hi :not_real:", "hi :not_real:".len()),
+            None
+        );
+
+        assert_eq!(mention_trigger("hey @ma", 7), Some((4..7, "ma")));
+        assert_eq!(mention_trigger("@", 1), Some((0..1, "")));
+        assert_eq!(mention_trigger("a@b", 3), None);
+        assert_eq!(mention_trigger("`@ma", 4), None);
+
+        assert_eq!(channel_trigger("see #bu", 7), Some((4..7, "bu")));
+        assert_eq!(channel_trigger("org#42", 6), None);
+        assert_eq!(channel_trigger("`#bu", 4), None);
     }
 }
