@@ -506,7 +506,7 @@ impl Inbox {
             .items_start()
             .pt(px(56.))
             .px_4()
-            .bg(theme.overlay)
+            .bg(gpui_kit::black().opacity(if theme.is_dark() { 0.48 } else { 0.28 }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, w, cx| s.close_panel(w, cx)),
@@ -1158,7 +1158,17 @@ impl Inbox {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().font_weight(FontWeight::BOLD).child("Search all chats"))
+                    .child(
+                        self.titlebar_drag(
+                            div()
+                                .id("search-inbox-header")
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::BOLD),
+                            cx,
+                        )
+                        .child("Search all chats"),
+                    )
                     .child(self.close_button(cx)),
             )
             .child(

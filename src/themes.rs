@@ -59,39 +59,43 @@ impl ThemeCatalog {
         }
         let mut failed_files = Vec::new();
         if let Some(dir) = user_dir
-            && dir.is_dir()
-            && let Ok(entries) = fs::read_dir(dir)
+            && dir.exists()
         {
-            let mut paths: Vec<_> = entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                        && !p.is_dir()
-                })
-                .collect();
-            paths.sort();
-            for path in paths {
-                let label = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("theme.json")
-                    .to_owned();
-                let parsed = fs::read_to_string(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|s| serde_json::from_str::<ThemeSet>(&s).map_err(|e| e.to_string()));
-                match parsed {
-                    Ok(set) => {
-                        for theme in set.themes {
-                            if !theme.name.trim().is_empty() {
-                                insert(theme);
+            match fs::read_dir(dir) {
+                Ok(entries) => {
+                    let mut paths: Vec<_> = entries
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                                && !p.is_dir()
+                        })
+                        .collect();
+                    paths.sort();
+                    for path in paths {
+                        let label = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("theme.json")
+                            .to_owned();
+                        let parsed = fs::read_to_string(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| parse_user_theme_set(&s));
+                        match parsed {
+                            Ok(set) => {
+                                for theme in set.themes {
+                                    if !theme.name.trim().is_empty() {
+                                        insert(theme);
+                                    }
+                                }
                             }
+                            Err(err) => failed_files.push((label, err)),
                         }
                     }
-                    Err(err) => failed_files.push((label, err)),
                 }
+                Err(err) => failed_files.push((dir.display().to_string(), err.to_string())),
             }
         }
         Self {
@@ -157,16 +161,41 @@ pub fn reload(cx: &mut App) {
     if cfg!(test) {
         return;
     }
-    let (default_light, default_dark) = {
-        let catalog = ThemeCatalog::global(cx);
-        (catalog.default_light.clone(), catalog.default_dark.clone())
-    };
     let user_dir = crate::settings::themes_directory();
-    cx.set_global(ThemeCatalog::build(
-        default_light,
-        default_dark,
-        user_dir.as_deref(),
-    ));
+    reload_from(cx, user_dir.as_deref());
+}
+
+fn reload_from(cx: &mut App, user_dir: Option<&Path>) {
+    // Always start from ThemeRegistry's pristine built-in defaults so deleting a
+    // user override of "Default Light"/"Default Dark" restores the original theme.
+    let registry = ThemeRegistry::global(cx);
+    let default_light = registry.default_light_theme().clone();
+    let default_dark = registry.default_dark_theme().clone();
+    cx.set_global(ThemeCatalog::build(default_light, default_dark, user_dir));
+}
+
+fn parse_user_theme_set(raw: &str) -> Result<ThemeSet, String> {
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let themes = val
+        .get("themes")
+        .and_then(|t| t.as_array())
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "Expected a non-empty \"themes\" array".to_owned())?;
+    for entry in themes {
+        let Some(obj) = entry.as_object() else {
+            return Err("Each entry in \"themes\" must be a JSON object".to_owned());
+        };
+        if !obj.contains_key("mode") && obj.contains_key("appearance") {
+            return Err(
+                "Zed theme format is not supported directly; expected GPUI Kit \"mode\" and \"colors\""
+                    .to_owned(),
+            );
+        }
+        if !obj.contains_key("mode") || !obj.contains_key("colors") {
+            return Err("Theme entry must include \"mode\" and \"colors\"".to_owned());
+        }
+    }
+    serde_json::from_value::<ThemeSet>(val).map_err(|e| e.to_string())
 }
 
 pub fn open_folder() -> bool {
@@ -338,5 +367,53 @@ mod tests {
             .map(|(f, _)| f.as_str())
             .collect();
         assert_eq!(failed, vec!["broken.json", "dangling.json"]);
+    }
+
+    #[gpui_kit::test]
+    fn reload_restores_pristine_defaults_and_rejects_zed_format(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(crate::init);
+        let dir = tempfile::tempdir().unwrap();
+        let override_path = dir.path().join("override.json");
+        fs::write(
+            &override_path,
+            r##"{"name":"Override","themes":[{"name":"Default Dark","mode":"dark","colors":{"background":"#141414"}}]}"##,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("zed.json"),
+            r##"{"name":"Zed","themes":[{"name":"Zed Dark","appearance":"dark","style":{"background":"#111111"}}]}"##,
+        )
+        .unwrap();
+        cx.update(|cx| {
+            reload_from(cx, Some(dir.path()));
+            let catalog = ThemeCatalog::global(cx);
+            assert_eq!(
+                catalog
+                    .resolve(ThemeMode::Dark, "")
+                    .colors
+                    .background
+                    .as_deref(),
+                Some("#141414")
+            );
+            assert!(
+                catalog
+                    .failed_files()
+                    .iter()
+                    .any(|(name, err)| name == "zed.json" && err.contains("Zed theme"))
+            );
+        });
+        fs::remove_file(&override_path).unwrap();
+        cx.update(|cx| {
+            reload_from(cx, Some(dir.path()));
+            let catalog = ThemeCatalog::global(cx);
+            assert_ne!(
+                catalog
+                    .resolve(ThemeMode::Dark, "")
+                    .colors
+                    .background
+                    .as_deref(),
+                Some("#141414")
+            );
+        });
     }
 }

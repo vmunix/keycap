@@ -143,9 +143,11 @@ impl Inbox {
                     }),
                 )
             })
-            .when(self.find_hit == Some(msg.id), |el| {
-                el.border_2().border_color(cx.theme().primary).rounded_md()
-            });
+            .when(
+                self.find_hit == Some(msg.id)
+                    && (self.panel_is(super::PanelKind::Find) || self.flash_active),
+                |el| el.border_2().border_color(cx.theme().primary).rounded_md(),
+            );
         let mut frame = div()
             .relative()
             .flex()

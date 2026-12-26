@@ -574,7 +574,7 @@ impl Inbox {
         self.select(id.clone(), window, cx);
         if !needs_reload {
             if let Some(i) = loaded {
-                self.flash_hit(key);
+                self.flash_hit(key, cx);
                 self.preview_scroll.scroll_to_item(i);
                 self.history.scroll_to(ListOffset {
                     item_ix: self.timeline.galleries.row(i),
@@ -695,9 +695,15 @@ impl Inbox {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .child(format!("Needs me · {}", items.len())),
+                        self.titlebar_drag(
+                            div()
+                                .id("attention-header")
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::BOLD),
+                            cx,
+                        )
+                        .child(format!("Needs me · {}", items.len())),
                     )
                     .child(self.close_button(cx)),
             )

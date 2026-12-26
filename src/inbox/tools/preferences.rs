@@ -351,7 +351,46 @@ impl Inbox {
             "Shift+Enter adds a line. Ctrl+Enter always sends."
         };
         let appearance = div()
-            .child(heading("Appearance"))
+            .child(
+                div()
+                    .mt_4()
+                    .mb_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Appearance"),
+                    )
+                    .child(
+                        Button::new("open-themes-folder")
+                            .xsmall()
+                            .ghost()
+                            .label("Themes folder")
+                            .tooltip(format!("Drop custom *.json themes in {themes_dir_hint}"))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.background_spawn(async {
+                                    crate::themes::open_folder();
+                                })
+                                .detach();
+                            })),
+                    )
+                    .child(
+                        Button::new("reload-themes")
+                            .xsmall()
+                            .ghost()
+                            .label("Reload")
+                            .tooltip("Reload custom themes from disk")
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                crate::themes::reload(cx);
+                                s.open_theme_pickers(window, cx);
+                                s.apply_theme(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -371,61 +410,73 @@ impl Inbox {
                 el.child(theme_row("Theme", "dark-theme-select", dark_picker))
             })
             .when(setting.appearance == Appearance::System, |el| {
-                el.child(theme_row("Light theme", "light-theme-select", light_picker))
-                    .child(theme_row("Dark theme", "dark-theme-select", dark_picker))
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .py_1()
+                        .child(
+                            div()
+                                .id("light-theme-select")
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Light"),
+                                )
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Select::new(light_picker)
+                                            .id(("light-theme-select", 0usize))
+                                            .small()
+                                            .search_placeholder("Search themes")
+                                            .menu_max_h(px(230.)),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("dark-theme-select")
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Dark"),
+                                )
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Select::new(dark_picker)
+                                            .id(("dark-theme-select", 0usize))
+                                            .small()
+                                            .search_placeholder("Search themes")
+                                            .menu_max_h(px(230.)),
+                                    ),
+                                ),
+                        ),
+                )
             })
-            .child(
-                div()
-                    .py_1()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(format!("Custom themes: {themes_dir_hint}")),
-                            )
-                            .child(
-                                Button::new("open-themes-folder")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Open folder")
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.background_spawn(async {
-                                            crate::themes::open_folder();
-                                        })
-                                        .detach();
-                                    })),
-                            )
-                            .child(
-                                Button::new("reload-themes")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Reload")
-                                    .on_click(cx.listener(|s, _, window, cx| {
-                                        crate::themes::reload(cx);
-                                        s.open_theme_pickers(window, cx);
-                                        s.apply_theme(window, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .children(failed_themes.into_iter().map(|(file, err)| {
-                        div()
-                            .text_xs()
-                            .text_color(theme.danger)
-                            .child(format!("Could not load {file}: {err}"))
-                    })),
-            )
+            .when(!failed_themes.is_empty(), |el| {
+                el.children(failed_themes.into_iter().map(|(file, err)| {
+                    div()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(format!("Could not load {file}: {err}"))
+                }))
+            })
             .child(stepper(
                 "UI scale",
                 format!("{}%", setting.ui_scale),
@@ -572,10 +623,16 @@ impl Inbox {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Preferences"),
+                        self.titlebar_drag(
+                            div()
+                                .id("preferences-header")
+                                .flex_1()
+                                .min_w_0()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD),
+                            cx,
+                        )
+                        .child("Preferences"),
                     )
                     .child(self.close_button(cx)),
             )

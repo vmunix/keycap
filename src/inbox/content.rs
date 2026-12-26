@@ -104,13 +104,26 @@ impl Inbox {
     }
 }
 
-fn find_self_mentions(text: &str, username: &str) -> Vec<Range<usize>> {
+fn find_self_mentions(
+    text: &str,
+    username: &str,
+    links: &[Link],
+    spans: &[InlineSpan],
+) -> Vec<Range<usize>> {
     if username.is_empty() {
         return Vec::new();
     }
     let needle = username.to_ascii_lowercase();
     let bytes = text.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let excluded = |range: &Range<usize>| {
+        links
+            .iter()
+            .any(|l| range.start < l.range.end && range.end > l.range.start)
+            || spans.iter().any(|s| {
+                s.kind == InlineKind::Code && range.start < s.outer.end && range.end > s.outer.start
+            })
+    };
     let mut ranges = Vec::new();
     let mut i = 0;
     while let Some(rel) = text[i..].find('@') {
@@ -124,7 +137,10 @@ fn find_self_mentions(text: &str, username: &str) -> Vec<Range<usize>> {
             && text[name_start..name_end].eq_ignore_ascii_case(&needle)
             && (name_end == text.len() || !is_word(bytes[name_end]))
         {
-            ranges.push(start..name_end);
+            let range = start..name_end;
+            if !excluded(&range) {
+                ranges.push(range);
+            }
             i = name_end;
         } else {
             i = name_start;
@@ -153,11 +169,9 @@ fn render_prose(
         content::inline_spans(text, &links)
     };
     let raw_matches = query.map(|q| find_ranges(text, q)).unwrap_or_default();
-    let self_mentions = if aligned(text) {
-        Vec::new()
-    } else {
-        me.map(|u| find_self_mentions(text, u)).unwrap_or_default()
-    };
+    let self_mentions = me
+        .map(|u| find_self_mentions(text, u, &links, &spans))
+        .unwrap_or_default();
     let mention_styles: Highlights = self_mentions
         .iter()
         .map(|range| {
@@ -597,10 +611,11 @@ struct DiffColors {
 
 impl DiffColors {
     fn from_theme(theme: &gpui_kit::component::Theme) -> Self {
+        let dark = theme.is_dark();
         Self {
-            add: theme.green,
-            remove: theme.red,
-            hunk: theme.blue,
+            add: Inbox::readable_accent(theme.green, dark),
+            remove: Inbox::readable_accent(theme.red, dark),
+            hunk: Inbox::readable_accent(theme.blue, dark),
             header: theme.muted_foreground,
         }
     }
@@ -1222,11 +1237,13 @@ mod tests {
 
     #[test]
     fn self_mentions_match_case_insensitively_at_word_boundaries() {
-        let text = "Hey @Maya, email a@maya.io or @maya_2, cc @maya!";
-        let ranges = super::find_self_mentions(text, "maya");
+        let text = "Hey @Maya,  email a@maya.io or `@maya` or https://medium.com/@maya or @maya_2, cc @maya!";
+        let found = links(text, "");
+        let spans = inline_spans(text, &found);
+        let ranges = super::find_self_mentions(text, "maya", &found, &spans);
         let matched: Vec<_> = ranges.iter().map(|r| &text[r.clone()]).collect();
         assert_eq!(matched, vec!["@Maya", "@maya"]);
-        assert!(super::find_self_mentions(text, "").is_empty());
+        assert!(super::find_self_mentions(text, "", &found, &spans).is_empty());
     }
 
     #[gpui_kit::test]

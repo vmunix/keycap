@@ -297,7 +297,7 @@ impl Inbox {
         if let Some(id) = self.timeline.highlight.take()
             && self.panel.is_none()
         {
-            self.flash_hit(id);
+            self.flash_hit(id, cx);
         }
         self.sync_media(cx);
     }
@@ -308,7 +308,7 @@ impl Inbox {
         };
         if let Some(i) = chat.messages.iter().position(|m| m.id == target) {
             self.cancel_seek(cx);
-            self.flash_hit(target);
+            self.flash_hit(target, cx);
             if matches!(self.status, Status::Preview) {
                 self.preview_scroll.scroll_to_item(i);
             }
@@ -499,6 +499,7 @@ impl Inbox {
             })
             .when(unread, |v| {
                 let rule = || div().flex_1().h(px(1.)).bg(theme.info.opacity(0.45));
+                let text_color = super::Inbox::readable_accent(theme.info, theme.is_dark());
                 v.child(
                     div()
                         .id("unread")
@@ -517,7 +518,7 @@ impl Inbox {
                                 .py_0p5()
                                 .rounded_full()
                                 .bg(theme.info.opacity(0.14))
-                                .text_color(theme.info)
+                                .text_color(text_color)
                                 .child(if chat.read < last.id {
                                     "Unread"
                                 } else {
@@ -553,11 +554,11 @@ impl Inbox {
                     .when(!gallery, |row| {
                         row.child(self.message_actions(chat, msg, cx))
                     });
-                if is_hit && !in_find {
+                if is_hit && !in_find && self.flash_active {
                     row.with_animation(
                         ("jump-flash", seq),
-                        Animation::new(std::time::Duration::from_millis(900))
-                            .with_easing(ease_out_quint()),
+                        Animation::new(std::time::Duration::from_millis(950))
+                            .with_easing(|t| 1. - (1. - t).powi(2)),
                         move |r, delta| r.bg(flash_color.opacity(0.28 * (1. - delta))),
                     )
                     .into_any_element()

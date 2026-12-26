@@ -426,7 +426,10 @@ impl Inbox {
             .bg(cx.theme().muted)
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_1().child(notice))
+            .child(
+                self.titlebar_drag(div().id("quit-notice-drag").flex_1().min_w_0(), cx)
+                    .child(notice),
+            )
             .child(
                 Button::new("stay")
                     .label("Stay")

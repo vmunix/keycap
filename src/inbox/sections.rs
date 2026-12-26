@@ -161,7 +161,10 @@ impl Inbox {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child("Personal sections")
+                    .child(
+                        self.titlebar_drag(div().id("sections-header").flex_1().min_w_0(), cx)
+                            .child("Personal sections"),
+                    )
                     .child(self.close_button(cx)),
             )
             .child(
@@ -261,8 +264,24 @@ impl Inbox {
     }
 
     pub(super) fn feed_editor(&self, cx: &Context<Self>) -> impl IntoElement {
-        let panel = div().flex_1().min_w_0().flex().flex_col().p_4().gap_2()
-            .child(div().flex().items_center().justify_between().child("Quiet feeds").child(self.close_button(cx)))
+        let panel = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .p_4()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        self.titlebar_drag(div().id("feeds-header").flex_1().min_w_0(), cx)
+                            .child("Quiet feeds"),
+                    )
+                    .child(self.close_button(cx)),
+            )
             .child(div().text_sm().text_color(cx.theme().muted_foreground)
                 .child("Quiet chats stay out of recent activity, unread counts and desktop alerts in Keycap. Pins and personal sections still apply. Filter chats in the sidebar."))
             .child(div().text_xs().child("Extra bot accounts · Needs me ignores their routine posts"))

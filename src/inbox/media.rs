@@ -648,9 +648,19 @@ impl Inbox {
                     let structured = (!matches!(link, crate::media::Preview::Page(_)))
                         .then(|| parse_issue_card(title))
                         .flatten();
-                    if let Some((_, status, subject)) = structured {
+                    if let Some((reference, status, subject)) = structured {
                         let accent = issue_status_color(status, theme);
-                        let badge = format_status_label(status);
+                        let badge_fg = Inbox::readable_accent(accent, theme.is_dark());
+                        let state_label = format_status_label(status);
+                        let badge = if let Some(kind) = reference
+                            .split_whitespace()
+                            .next()
+                            .filter(|k| matches!(*k, "PR" | "Issue"))
+                        {
+                            format!("{kind} · {state_label}")
+                        } else {
+                            state_label
+                        };
                         view = view.child(
                             card.max_w(px(520.))
                                 .bg(theme.sidebar)
@@ -689,7 +699,7 @@ impl Inbox {
                                                         .py_0p5()
                                                         .rounded_full()
                                                         .bg(accent.opacity(0.16))
-                                                        .text_color(accent)
+                                                        .text_color(badge_fg)
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .flex()

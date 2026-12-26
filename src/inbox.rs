@@ -96,6 +96,8 @@ pub struct Inbox {
     _tool_events: Subscription,
     find_hit: Option<u32>,
     highlight_seq: u64,
+    flash_active: bool,
+    _flash_timer: Option<Task<()>>,
     settings_error: Option<&'static str>,
     chats: Vec<Conversation>,
     selected: Option<String>,
@@ -196,6 +198,8 @@ impl Inbox {
             _tool_events: events,
             find_hit: None,
             highlight_seq: 0,
+            flash_active: false,
+            _flash_timer: None,
             settings_error: None,
             chats,
             selected: None,
@@ -205,9 +209,35 @@ impl Inbox {
         }
     }
 
-    pub(super) fn flash_hit(&mut self, id: u32) {
+    pub(super) fn flash_hit(&mut self, id: u32, cx: &mut Context<Self>) {
         self.find_hit = Some(id);
         self.highlight_seq = self.highlight_seq.wrapping_add(1);
+        self.flash_active = true;
+        let seq = self.highlight_seq;
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(1000));
+        self._flash_timer = Some(cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.highlight_seq == seq {
+                    s.flash_active = false;
+                    s._flash_timer = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn readable_accent(color: Hsla, dark: bool) -> Hsla {
+        Hsla {
+            l: if dark {
+                color.l.max(0.68)
+            } else {
+                color.l.min(0.34)
+            },
+            ..color
+        }
     }
 
     pub fn starting(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -811,14 +841,26 @@ impl Render for Inbox {
                     div()
                         .flex_1()
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(theme.muted_foreground)
-                        .child(if self.chats.is_empty() {
-                            self.notice(None).unwrap_or("No chats")
-                        } else {
-                            "No matching chats"
-                        }),
+                        .flex_col()
+                        .when(cfg!(target_os = "macos"), |el| {
+                            el.child(self.titlebar_drag(
+                                div().id("empty-titlebar").h(px(36.)).flex_shrink_0(),
+                                cx,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme.muted_foreground)
+                                .child(if self.chats.is_empty() {
+                                    self.notice(None).unwrap_or("No chats")
+                                } else {
+                                    "No matching chats"
+                                }),
+                        ),
                 ),
             },
         };
