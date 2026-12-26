@@ -228,11 +228,10 @@ impl Inbox {
             Command::Search => self.show_panel(Panel::Find, window, cx),
             Command::Latest => self.jump_latest(cx),
             Command::Unread => {
-                if let Some(chat) = self
-                    .chats
-                    .iter()
-                    .find(|c| Some(&c.id) == self.selected.as_ref())
-                {
+                if let Some(chat) = self.active_chat(cx) {
+                    if chat.messages.is_empty() {
+                        return;
+                    }
                     let read = self.timeline.read_boundary(chat);
                     let index = chat.messages.partition_point(|m| m.id <= read);
                     if index == 0
@@ -245,6 +244,11 @@ impl Inbox {
                         self.load_older(Some(Goal::Through(read)), cx);
                         return;
                     }
+                    if index >= chat.messages.len() {
+                        self.jump_latest(cx);
+                        return;
+                    }
+                    self.preview_scroll.scroll_to_item(index);
                     self.history.scroll_to(ListOffset {
                         item_ix: self.timeline.galleries.row(index),
                         offset_in_item: px(0.),
