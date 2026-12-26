@@ -1,4 +1,4 @@
-use super::{image, on_media_thread, preview, rpc};
+use super::{image, on_interactive_thread, preview, rpc};
 use gpui_kit::RenderImage;
 use std::{fs::File, io::Read, path::PathBuf, sync::Arc};
 use url::Url;
@@ -11,7 +11,7 @@ pub(crate) async fn load(path: PathBuf, name: String) -> Result<Arc<RenderImage>
     let source = rpc::media::avatar_url(&path, &name)
         .await?
         .ok_or(NO_PICTURE)?;
-    on_media_thread(move || {
+    on_interactive_thread(move || {
         let url = Url::parse(&source).map_err(|_| UNAVAILABLE)?;
         let mut data = Vec::new();
         let input: Box<dyn Read> = match url.scheme() {

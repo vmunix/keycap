@@ -148,8 +148,10 @@ impl Player {
             return;
         };
         self.paused = false;
+        self.error = None;
         if self.decoder.is_none() {
             self.audio = None;
+            self.audio_error = None;
             self.frames = 0;
             let (tx, frames) = async_channel::bounded(2);
             let worker = cx.background_spawn(async move {
@@ -164,7 +166,8 @@ impl Player {
         }
         let rx = self.decoder.as_ref().unwrap().frames.clone();
         self.tick = Some(cx.spawn(async move |view, cx| {
-            let mut start = None;
+            let mut base_time = None;
+            let mut base_frame = 0;
             let mut count = 0;
             let mut error = None;
             while let Ok(result) = rx.recv().await {
@@ -175,7 +178,7 @@ impl Player {
                         break;
                     }
                 };
-                let start = *start.get_or_insert_with(Instant::now);
+                let start = *base_time.get_or_insert_with(Instant::now);
                 if view
                     .update(cx, |s, cx| {
                         if let Some(old) = s.frame.replace(frame) {
@@ -192,8 +195,15 @@ impl Player {
                     return;
                 }
                 count += 1;
-                let delay = video::position(count).saturating_sub(start.elapsed());
-                cx.background_executor().timer(delay).await;
+                let target = video::position(count - base_frame);
+                let elapsed = start.elapsed();
+                if elapsed > target + std::time::Duration::from_millis(250) {
+                    // Rebase after a stall or sleep instead of fast-forwarding.
+                    base_time = Some(Instant::now());
+                    base_frame = count;
+                } else if let Some(delay) = target.checked_sub(elapsed) {
+                    cx.background_executor().timer(delay).await;
+                }
             }
             let _ = view.update(cx, |s, cx| {
                 // Let the audio sink drain its last buffered samples on normal EOF.
@@ -262,6 +272,15 @@ impl Render for Player {
         let mut controls = div().flex().flex_wrap().items_center().gap_1();
         if let Some(reason) = self.error {
             controls = controls.child(reason);
+            if self.data.is_some() {
+                controls = controls.child(
+                    Button::new("retry-video")
+                        .ghost()
+                        .xsmall()
+                        .label("Retry")
+                        .on_click(cx.listener(|s, _, _, cx| s.play(cx))),
+                );
+            }
         } else if self.data.is_none() || (self.frame.is_none() && !self.paused) {
             controls = controls.child("Loading video…");
         } else {
@@ -326,17 +345,19 @@ impl Render for Player {
             .min_w_0()
             .w(px(480.))
             .max_w_full()
-            .child(
-                div()
-                    .w_full()
-                    .h(px(270.))
-                    .bg(rgb(0x000000))
-                    .rounded_md()
-                    .overflow_hidden()
-                    .when_some(self.frame.clone(), |v, frame| {
-                        v.child(img(frame).size_full().object_fit(ObjectFit::Contain))
-                    }),
-            )
+            .when(self.error.is_none() || self.frame.is_some(), |view| {
+                view.child(
+                    div()
+                        .w_full()
+                        .h(px(270.))
+                        .bg(rgb(0x000000))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .when_some(self.frame.clone(), |v, frame| {
+                            v.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                        }),
+                )
+            })
             .child(controls)
     }
 }

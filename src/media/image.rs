@@ -23,7 +23,7 @@ pub(super) fn decode(input: Vec<u8>, motion: bool) -> Result<Arc<RenderImage>, &
 }
 
 pub(super) fn original(data: Vec<u8>) -> Result<Arc<RenderImage>, &'static str> {
-    decode_image(data, false, (MAX_EDGE, MAX_EDGE))
+    decode_image(data, true, (MAX_EDGE, MAX_EDGE))
 }
 
 pub(super) fn decode_image(
@@ -41,16 +41,30 @@ pub(super) fn decode_image(
     if reader.format() == Some(ImageFormat::Gif) && motion {
         let mut decoder = GifDecoder::new(Cursor::new(data)).map_err(|_| INVALID)?;
         decoder.set_limits(limits).map_err(|_| TOO_BIG)?;
+        let mut iter = decoder.into_frames().take(240);
+        let first = iter.next().ok_or(INVALID)?.map_err(|_| INVALID)?;
+        let second = iter.next().transpose().map_err(|_| INVALID)?;
+        let Some(second) = second else {
+            // Preserve full bounds for single-frame static GIFs.
+            return Ok(Arc::new(RenderImage::new(vec![bgra(
+                first, bounds.0, bounds.1,
+            )])));
+        };
+        let (max_w, max_h) = if bounds.0 <= 960 {
+            (480, 270)
+        } else {
+            (640, 360)
+        };
         let mut frames = Vec::new();
         let mut remaining = 32 * 1024 * 1024;
         let mut source_pixels = 0;
-        for frame in decoder.into_frames().take(240) {
+        for frame in [Ok(first), Ok(second)].into_iter().chain(iter) {
             let frame = frame.map_err(|_| INVALID)?;
             source_pixels += frame.buffer().len() / 4;
             if source_pixels > 64_000_000 {
                 break;
             }
-            let frame = bgra(frame, 480, 270);
+            let frame = bgra(frame, max_w, max_h);
             if frame.buffer().len() > remaining {
                 break;
             }
@@ -299,7 +313,8 @@ mod tests {
         let still = decode(bytes.clone(), false).unwrap();
         assert_eq!(still.frame_count(), 1);
         assert_eq!(still.as_bytes(0).unwrap(), [0, 0, 255, 255]);
-        assert_eq!(decode(bytes, true).unwrap().frame_count(), 2);
+        assert_eq!(decode(bytes.clone(), true).unwrap().frame_count(), 2);
+        assert_eq!(original(bytes).unwrap().frame_count(), 2);
         assert!(decode(b"not an image".to_vec(), false).is_err());
     }
 
