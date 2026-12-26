@@ -8,7 +8,7 @@ use gpui_kit::{
     base::{SelectableText, TextView},
     component::{
         ActiveTheme, InteractiveElementExt as _, Sizable,
-        button::Button,
+        button::{Button, ButtonVariants as _},
         highlighter::{HighlightTheme, SyntaxColors},
         label::Label,
     },
@@ -39,6 +39,8 @@ impl Inbox {
             .then(|| self.tool_input.read(cx).value().trim().to_lowercase())
             .filter(|q| !q.is_empty());
         let highlight_color = cx.theme().primary.opacity(0.28);
+        let mention_color = cx.theme().primary.opacity(0.20);
+        let me = self.username.as_deref();
         let blocks = if settings.code_blocks {
             content::blocks(&msg.body)
         } else {
@@ -71,6 +73,8 @@ impl Inbox {
                     repository,
                     query.as_deref(),
                     highlight_color,
+                    me,
+                    mention_color,
                 )),
                 Block::Quote(raw) => {
                     let text = content::strip_quote_markers(raw);
@@ -89,6 +93,8 @@ impl Inbox {
                                 repository,
                                 query.as_deref(),
                                 highlight_color,
+                                me,
+                                mention_color,
                             )),
                     )
                 }
@@ -98,12 +104,43 @@ impl Inbox {
     }
 }
 
+fn find_self_mentions(text: &str, username: &str) -> Vec<Range<usize>> {
+    if username.is_empty() {
+        return Vec::new();
+    }
+    let needle = username.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while let Some(rel) = text[i..].find('@') {
+        let start = i + rel;
+        let preceded_by_word = start > 0 && is_word(bytes[start - 1]);
+        let name_start = start + 1;
+        let name_end = name_start + needle.len();
+        if !preceded_by_word
+            && name_end <= text.len()
+            && text.is_char_boundary(name_end)
+            && text[name_start..name_end].eq_ignore_ascii_case(&needle)
+            && (name_end == text.len() || !is_word(bytes[name_end]))
+        {
+            ranges.push(start..name_end);
+            i = name_end;
+        } else {
+            i = name_start;
+        }
+    }
+    ranges
+}
+
 fn render_prose(
     text: &str,
     settings: &crate::settings::Settings,
     repository: &str,
     query: Option<&str>,
     highlight_color: Hsla,
+    me: Option<&str>,
+    mention_color: Hsla,
 ) -> AnyElement {
     let links = if settings.links {
         content::links(text, repository)
@@ -116,18 +153,25 @@ fn render_prose(
         content::inline_spans(text, &links)
     };
     let raw_matches = query.map(|q| find_ranges(text, q)).unwrap_or_default();
-    let matches: Highlights = raw_matches
+    let self_mentions = if aligned(text) {
+        Vec::new()
+    } else {
+        me.map(|u| find_self_mentions(text, u)).unwrap_or_default()
+    };
+    let mention_styles: Highlights = self_mentions
         .iter()
         .map(|range| {
             (
                 range.clone(),
                 HighlightStyle {
-                    background_color: Some(highlight_color),
+                    background_color: Some(mention_color),
+                    font_weight: Some(FontWeight::SEMIBOLD),
                     ..Default::default()
                 },
             )
         })
         .collect();
+    let matches = merge_highlights(&mention_styles, &raw_matches, highlight_color);
     if links.is_empty() && spans.is_empty() {
         if matches.is_empty() {
             Label::new(text.to_owned())
@@ -165,10 +209,16 @@ fn render_prose(
             .child(div().flex().flex_wrap().gap_1().children(targets))
             .into_any_element()
     } else {
-        let mark = (!raw_matches.is_empty()).then(|| hex_color(highlight_color));
+        let (active_ranges, mark_color) = if !raw_matches.is_empty() {
+            (raw_matches.as_slice(), Some(hex_color(highlight_color)))
+        } else if !self_mentions.is_empty() {
+            (self_mentions.as_slice(), Some(hex_color(mention_color)))
+        } else {
+            (&[][..], None)
+        };
         TextView::html(
             "links",
-            rich_text(text, &links, &spans, &raw_matches, mark.as_deref()),
+            rich_text(text, &links, &spans, active_ranges, mark_color.as_deref()),
         )
         .selectable(true)
         .into_any_element()
@@ -411,8 +461,10 @@ impl RenderOnce for CopyButton {
         let copied = state.read(cx).copied;
         let text = self.text;
         Button::new("copy")
-            .small()
+            .xsmall()
+            .ghost()
             .label(if copied { "Copied" } else { "Copy" })
+            .when(copied, |b| b.text_color(cx.theme().green))
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
                 state.update(cx, |s, cx| {
@@ -479,24 +531,43 @@ fn snippet(
             .highlights(ranges)
             .into_any_element()
     };
+    let label = if language.is_empty() {
+        "code".to_owned()
+    } else {
+        language
+    };
     div()
         .mt_1()
-        .rounded_md()
-        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .overflow_hidden()
         .bg(theme.muted)
         .child(
             div()
+                .px_3()
+                .py_1()
+                .bg(theme.sidebar)
+                .border_b_1()
+                .border_color(theme.border.opacity(0.75))
                 .flex()
                 .justify_between()
                 .items_center()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(language)
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(label),
+                )
                 .child(copy),
         )
         .child(
             div()
                 .id("code")
+                .px_3()
+                .py_2()
                 .flex()
                 .overflow_x_scroll()
                 .lock_scroll_axis()
@@ -1147,6 +1218,15 @@ mod tests {
         assert!(html.contains("<s>old</s>"));
         assert!(html.contains("&lt;img src=&quot;x&quot;&gt;"));
         assert!(html.contains("href=\"https://example.org/\""));
+    }
+
+    #[test]
+    fn self_mentions_match_case_insensitively_at_word_boundaries() {
+        let text = "Hey @Maya, email a@maya.io or @maya_2, cc @maya!";
+        let ranges = super::find_self_mentions(text, "maya");
+        let matched: Vec<_> = ranges.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(matched, vec!["@Maya", "@maya"]);
+        assert!(super::find_self_mentions(text, "").is_empty());
     }
 
     #[gpui_kit::test]

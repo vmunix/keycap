@@ -574,7 +574,7 @@ impl Inbox {
         self.select(id.clone(), window, cx);
         if !needs_reload {
             if let Some(i) = loaded {
-                self.find_hit = Some(key);
+                self.flash_hit(key);
                 self.preview_scroll.scroll_to_item(i);
                 self.history.scroll_to(ListOffset {
                     item_ix: self.timeline.galleries.row(i),

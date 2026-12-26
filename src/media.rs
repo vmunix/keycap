@@ -4,6 +4,7 @@ mod cache;
 pub use cache::{CacheKey, Media};
 mod image;
 mod preview;
+pub(crate) use preview::Preview;
 pub(crate) mod video;
 
 use crate::{

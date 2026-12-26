@@ -95,6 +95,7 @@ pub struct Inbox {
     tool_input: Entity<InputState>,
     _tool_events: Subscription,
     find_hit: Option<u32>,
+    highlight_seq: u64,
     settings_error: Option<&'static str>,
     chats: Vec<Conversation>,
     selected: Option<String>,
@@ -194,6 +195,7 @@ impl Inbox {
             tool_input,
             _tool_events: events,
             find_hit: None,
+            highlight_seq: 0,
             settings_error: None,
             chats,
             selected: None,
@@ -201,6 +203,11 @@ impl Inbox {
             search,
             _changes: changes,
         }
+    }
+
+    pub(super) fn flash_hit(&mut self, id: u32) {
+        self.find_hit = Some(id);
+        self.highlight_seq = self.highlight_seq.wrapping_add(1);
     }
 
     pub fn starting(window: &mut Window, cx: &mut Context<Self>) -> Self {

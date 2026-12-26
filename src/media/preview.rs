@@ -223,11 +223,17 @@ impl Preview {
             }
             Self::GitHub(_) => {
                 #[derive(Deserialize)]
+                struct PullRequest {
+                    merged_at: Option<serde::de::IgnoredAny>,
+                }
+                #[derive(Deserialize)]
                 struct Issue {
                     title: String,
                     state: String,
                     number: u64,
-                    pull_request: Option<serde::de::IgnoredAny>,
+                    #[serde(default)]
+                    draft: bool,
+                    pull_request: Option<PullRequest>,
                 }
                 let issue: Issue = serde_json::from_slice(bytes).ok()?;
                 let kind = if issue.pull_request.is_some() {
@@ -235,10 +241,18 @@ impl Preview {
                 } else {
                     "Issue"
                 };
-                format!(
-                    "{kind} #{} · {} · {}",
-                    issue.number, issue.state, issue.title
-                )
+                let state = if issue
+                    .pull_request
+                    .as_ref()
+                    .is_some_and(|pr| pr.merged_at.is_some())
+                {
+                    "merged"
+                } else if issue.draft && issue.state == "open" {
+                    "draft"
+                } else {
+                    issue.state.as_str()
+                };
+                format!("{kind} #{} · {state} · {}", issue.number, issue.title)
             }
             Self::Linear { workspace, .. } => {
                 let data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
@@ -450,6 +464,20 @@ mod tests {
             gh.title(br#"{"state":"open","title":"Fix","pull_request":{},"number":3}"#)
                 .unwrap(),
             "PR #3 · open · Fix"
+        );
+        assert_eq!(
+            gh.title(
+                br#"{"state":"closed","title":"Ship","pull_request":{"merged_at":"2026-01-01T00:00:00Z"},"number":4}"#
+            )
+            .unwrap(),
+            "PR #4 · merged · Ship"
+        );
+        assert_eq!(
+            gh.title(
+                br#"{"state":"open","draft":true,"title":"WIP","pull_request":{},"number":5}"#
+            )
+            .unwrap(),
+            "PR #5 · draft · WIP"
         );
         let issue = preview("https://linear.app/demo/issue/T-7/foo").unwrap();
         let data=br#"{"data":{"issue":{"identifier":"T-7","url":"https://linear.app/demo/issue/T-7","state":{"name":"Started"},"title":"Fix"}}}"#;

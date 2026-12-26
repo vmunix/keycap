@@ -643,23 +643,102 @@ impl Inbox {
             let mut line = div().flex().flex_wrap().items_center().gap_1();
             if let Target::Link(link) = &item.target {
                 if let Some(State::Ready(Card::Title(title))) = state {
+                    let theme = cx.theme();
                     let label = link.preview_label();
-                    view = view.child(
-                        card.bg(cx.theme().muted)
-                            .rounded_md()
-                            .border_l_2()
-                            .border_color(cx.theme().border)
-                            .px_2()
-                            .py_1()
-                            .child(self.preview_toggle(chat, item, label, false, cx))
-                            .child(
-                                div()
-                                    .id("preview-title")
-                                    .test_support()
-                                    .text_color(cx.theme().foreground)
-                                    .child(title.clone()),
-                            ),
-                    );
+                    let structured = (!matches!(link, crate::media::Preview::Page(_)))
+                        .then(|| parse_issue_card(title))
+                        .flatten();
+                    if let Some((_, status, subject)) = structured {
+                        let accent = issue_status_color(status, theme);
+                        let badge = format_status_label(status);
+                        view = view.child(
+                            card.max_w(px(520.))
+                                .bg(theme.sidebar)
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(theme.border)
+                                .px_2p5()
+                                .py_2()
+                                .flex()
+                                .gap_2p5()
+                                .child(div().w(px(3.)).flex_shrink_0().rounded_full().bg(accent))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(div().min_w_0().flex_1().child(
+                                                    self.preview_toggle(
+                                                        chat, item, label, false, cx,
+                                                    ),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id("preview-status")
+                                                        .test_support()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .bg(accent.opacity(0.16))
+                                                        .text_color(accent)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .size(px(6.))
+                                                                .rounded_full()
+                                                                .bg(accent),
+                                                        )
+                                                        .child(badge),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("preview-title")
+                                                .test_support()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .child(subject.to_owned()),
+                                        ),
+                                ),
+                        );
+                    } else {
+                        view = view.child(
+                            card.max_w(px(520.))
+                                .bg(theme.sidebar)
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(theme.border)
+                                .px_3()
+                                .py_2()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(self.preview_toggle(chat, item, label, false, cx))
+                                .child(
+                                    div()
+                                        .id("preview-title")
+                                        .test_support()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child(title.clone()),
+                                ),
+                        );
+                    }
                     continue;
                 }
                 line = line.child(div().min_w_0().truncate().child(link.host().to_owned()));
@@ -792,14 +871,60 @@ impl Inbox {
     }
 }
 
+fn parse_issue_card(title: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = title.splitn(3, " · ");
+    let reference = parts.next()?.trim();
+    let status = parts.next()?.trim();
+    let subject = parts.next()?.trim();
+    if reference.is_empty() || status.is_empty() || subject.is_empty() {
+        return None;
+    }
+    Some((reference, status, subject))
+}
+
+fn issue_status_color(status: &str, theme: &gpui_kit::component::Theme) -> Hsla {
+    match status.to_ascii_lowercase().as_str() {
+        "open" | "done" | "completed" => theme.green,
+        "merged" => theme.magenta,
+        "closed" | "canceled" | "cancelled" | "duplicate" => theme.red,
+        "in progress" | "started" => theme.yellow,
+        "in review" | "review" => theme.blue,
+        _ => theme.muted_foreground,
+    }
+}
+
+fn format_status_label(status: &str) -> String {
+    let mut chars = status.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut label = String::with_capacity(status.len());
+            label.extend(first.to_uppercase());
+            label.push_str(chars.as_str());
+            label
+        }
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Backend, Card, Inbox, Item, State};
+    use super::{Backend, Card, Inbox, Item, State, format_status_label, parse_issue_card};
     use crate::{init, preview};
     use gpui_kit::{
         AppContext, RenderImage, TestAppContext, base::Root, px, size, test::TestWindowExt,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn issue_card_parser_extracts_reference_status_and_subject() {
+        assert_eq!(
+            parse_issue_card("PR #42 · merged · Add theme support · extra"),
+            Some(("PR #42", "merged", "Add theme support · extra"))
+        );
+        assert_eq!(format_status_label("merged"), "Merged");
+        assert_eq!(format_status_label("In Progress"), "In Progress");
+        assert_eq!(parse_issue_card("Plain web page title"), None);
+    }
 
     fn with_picture(
         cx: &mut TestAppContext,
