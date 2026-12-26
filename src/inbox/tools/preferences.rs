@@ -1,7 +1,7 @@
 use super::*;
 use crate::settings::Appearance;
 use gpui_kit::component::{
-    Theme, ThemeMode,
+    Disableable, Theme, ThemeMode,
     button::{Toggle, ToggleVariants},
     select::{SearchableVec, Select, SelectEvent, SelectState},
 };
@@ -121,27 +121,38 @@ impl Inbox {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(label)
         };
+        let option =
+            |label: &'static str, checked: bool, enabled: bool, update: fn(&mut Settings, bool)| {
+                div()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(!enabled, |el| el.text_color(theme.muted_foreground))
+                            .child(label),
+                    )
+                    .child(
+                        Toggle::new(label)
+                            .outline()
+                            .small()
+                            .checked(checked)
+                            .disabled(!enabled)
+                            // Kit uses the tooltip as the accessible name when no label is set.
+                            .child(if checked { "On" } else { "Off" })
+                            .tooltip(label)
+                            .on_click(cx.listener(move |s, value, _, cx| {
+                                update(&mut s.settings, *value);
+                                s.save_settings(cx);
+                            })),
+                    )
+            };
         let line = |label: &'static str, checked: bool, update: fn(&mut Settings, bool)| {
-            div()
-                .py_1()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(div().flex_1().min_w_0().child(label))
-                .child(
-                    Toggle::new(label)
-                        .outline()
-                        .small()
-                        .checked(checked)
-                        // Kit uses the tooltip as the accessible name when no label is set.
-                        .child(if checked { "On" } else { "Off" })
-                        .tooltip(label)
-                        .on_click(cx.listener(move |s, value, _, cx| {
-                            update(&mut s.settings, *value);
-                            s.save_settings(cx);
-                        })),
-                )
+            option(label, checked, true, update)
         };
         let setting = &self.settings;
         let theme_choice = |mode: Appearance, label: &'static str| {
@@ -156,33 +167,39 @@ impl Inbox {
                     s.save_settings(cx);
                 }))
         };
-        let stepper =
-            |label: &'static str, value: String, smaller, larger, change: fn(&mut Settings, i8)| {
-                let step = |id, symbol: &'static str, delta| {
-                    let action = if delta < 0 { "Decrease" } else { "Increase" };
-                    Button::new(id)
-                        .small()
-                        .label(symbol)
-                        .accessibility_label(format!("{action} {label}"))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            let scale = s.settings.ui_scale;
-                            change(&mut s.settings, delta);
-                            if scale != s.settings.ui_scale {
-                                s.apply_scale(cx);
-                            }
-                            s.save_settings(cx);
-                        }))
-                };
-                div()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(label))
-                    .child(step(smaller, "−", -1))
-                    .child(div().w_16().text_center().child(value))
-                    .child(step(larger, "+", 1))
+        let stepper = |label: &'static str,
+                       value: String,
+                       smaller,
+                       larger,
+                       can_dec: bool,
+                       can_inc: bool,
+                       change: fn(&mut Settings, i8)| {
+            let step = |id, symbol: &'static str, delta, enabled: bool| {
+                let action = if delta < 0 { "Decrease" } else { "Increase" };
+                Button::new(id)
+                    .small()
+                    .label(symbol)
+                    .disabled(!enabled)
+                    .accessibility_label(format!("{action} {label}"))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let scale = s.settings.ui_scale;
+                        change(&mut s.settings, delta);
+                        if scale != s.settings.ui_scale {
+                            s.apply_scale(cx);
+                        }
+                        s.save_settings(cx);
+                    }))
             };
+            div()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(label))
+                .child(step(smaller, "−", -1, can_dec))
+                .child(div().w_16().text_center().child(value))
+                .child(step(larger, "+", 1, can_inc))
+        };
         let picker = self
             .font_picker
             .as_ref()
@@ -223,6 +240,8 @@ impl Inbox {
                 format!("{}%", setting.ui_scale),
                 "scale-down",
                 "scale-up",
+                setting.ui_scale > 80,
+                setting.ui_scale < 120,
                 |s, delta| {
                     s.ui_scale = s
                         .ui_scale
@@ -256,6 +275,8 @@ impl Inbox {
                 format!("{} px", setting.font_size),
                 "font-smaller",
                 "font-larger",
+                setting.font_size > 12,
+                setting.font_size < 22,
                 |s, delta| s.font_size = s.font_size.saturating_add_signed(delta).clamp(12, 22),
             ))
             .child(sample)
@@ -284,12 +305,18 @@ impl Inbox {
             .child(line("Code blocks", setting.code_blocks, |s, v| {
                 s.code_blocks = v
             }))
-            .child(line("Syntax highlighting", setting.syntax, |s, v| {
-                s.syntax = v
-            }))
-            .child(line("Color inline diffs", setting.diffs, |s, v| {
-                s.diffs = v
-            }))
+            .child(option(
+                "Syntax highlighting",
+                setting.syntax,
+                setting.code_blocks,
+                |s, v| s.syntax = v,
+            ))
+            .child(option(
+                "Color inline diffs",
+                setting.diffs,
+                setting.code_blocks,
+                |s, v| s.diffs = v,
+            ))
             .child(line(
                 "Clickable links and references",
                 setting.links,
@@ -325,7 +352,7 @@ impl Inbox {
         let media = div()
                 .child(heading("Media and previews"))
                 .child(line("Inline Keybase images",setting.images,|s,v|s.images=v))
-                .child(line("Autoplay GIFs and video clips",setting.autoplay,|s,v|s.autoplay=v))
+                .child(option("Autoplay GIFs and video clips",setting.autoplay,setting.images,|s,v|s.autoplay=v))
                 .child(div().my_2().text_xs().text_color(theme.muted_foreground).child("Automatic previews contact the linked site or API when a message is visible. You can also load individual previews in chat."))
                 .child(line("Website titles over HTTPS",setting.previews,|s,v|s.previews=v))
                 .child(line("GitHub issues and pull requests",setting.github,|s,v|s.github=v))
