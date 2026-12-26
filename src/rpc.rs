@@ -26,7 +26,7 @@ fn nullable_list<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 
 const TRANSPORT: &str = "Keybase RPC connection failed.";
 const INVALID: &str = "Unexpected Keybase RPC response.";
-const SIGNED_OUT: &str = "Keybase login required.";
+pub(crate) const SIGNED_OUT: &str = "Keybase login required.";
 
 #[derive(Deserialize)]
 struct Status {
@@ -522,45 +522,44 @@ pub async fn summaries(path: &Path, id: &str, ids: &[u32]) -> Result<Vec<Summary
         return Err(TRANSPORT);
     }
     let mut present = std::collections::HashSet::new();
-    let mut results: Vec<Summary> = batch
-        .messages
-        .into_iter()
-        .filter_map(|entry| match entry.state {
+    let mut complete = !batch.messages.is_empty();
+    let mut results = Vec::new();
+    for entry in batch.messages {
+        match entry.state {
             1 => {
-                let msg = entry.valid?;
+                let msg = entry.valid.ok_or(INVALID)?;
                 let id = msg.server_header.id;
                 present.insert(id);
                 if msg.client_header.ephemeral.is_some() || msg.sender_device_revoked_at.is_some() {
-                    return None;
+                    continue;
                 }
                 let body = match msg.message_body.kind {
-                    1 => String::from_utf8_lossy(&msg.message_body.text.as_ref()?.body),
+                    1 => String::from_utf8_lossy(
+                        &msg.message_body.text.as_ref().ok_or(INVALID)?.body,
+                    ),
                     2 => "[Attachment]".into(),
-                    _ => return Some(Summary::Deleted(id)),
+                    _ => continue,
                 };
-                Some(Summary::Text {
+                results.push(Summary::Text {
                     id,
                     author: msg.sender_username.clone(),
                     excerpt: crate::actions::excerpt(&msg.sender_username, &body),
-                })
+                });
             }
             2 => {
-                if let Some(error) = entry.error {
-                    present.insert(error.id);
-                }
-                None
+                let error = entry.error.ok_or(INVALID)?;
+                present.insert(error.id);
             }
-            4 => entry.placeholder.map(|p| {
-                present.insert(p.id);
-                Summary::Deleted(p.id)
-            }),
-            _ => None,
-        })
-        .collect();
-    // GetMessagesLocal omits deleted/expunged messages instead of returning placeholders.
-    for &id in ids {
-        if !present.contains(&id) {
-            results.push(Summary::Deleted(id));
+            _ => complete = false,
+        }
+    }
+    // GetMessagesLocal omits deleted/expunged messages, but aborted calls also return
+    // an empty batch with offline: false. Only prune missing IDs on a complete non-empty batch.
+    if complete {
+        for &id in ids {
+            if !present.contains(&id) {
+                results.push(Summary::Deleted(id));
+            }
         }
     }
     Ok(results)
@@ -593,7 +592,7 @@ mod tests {
                 rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(method, "chat.1.local.GetMessagesLocal");
             assert_eq!(args.id.as_ref(), [0xde, 0xad]);
-            assert_eq!(args.ids, [5, 101, 102, 103, 104, 105]);
+            assert_eq!(args.ids, [5, 101, 102, 103, 105]);
             let msg = |id: u32, header: serde_json::Value, revoked: serde_json::Value| {
                 json!({"state":1,"valid":{
                 "senderUsername":"sam","clientHeader":header,"senderDeviceRevokedAt":revoked,
@@ -606,7 +605,6 @@ mod tests {
                 msg(101, json!({"em":{}}), json!(null)),
                 json!({"state":2,"error":{"messageID":102,"ctime":500}}),
                 msg(103, json!({}), json!(1)),
-                json!({"state":4,"placeholder":{"messageID":104,"hidden":true}}),
             ];
             let data =
                 rmp_serde::to_vec(&json!([1,seq,null,{"offline":false,"messages":rows}])).unwrap();
@@ -614,7 +612,7 @@ mod tests {
                 .unwrap();
             peer.write_all(&data).unwrap();
         });
-        let result = block_on(summaries(&path, "dead", &[5, 101, 102, 103, 104, 105]));
+        let result = block_on(summaries(&path, "dead", &[5, 101, 102, 103, 105]));
         server.join().unwrap();
         assert_eq!(
             result.unwrap(),
@@ -624,7 +622,6 @@ mod tests {
                     author: "sam".into(),
                     excerpt: "sam  hello".into()
                 },
-                Summary::Deleted(104),
                 Summary::Deleted(105),
             ]
         );

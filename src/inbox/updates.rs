@@ -36,24 +36,32 @@ impl Inbox {
         self.updates.account = Some(Pending::start(
             cx,
             |tx| async move {
-                let _ = tx.try_send(crate::rpc::account(&path).await.ok());
+                let _ = tx.try_send(crate::rpc::account(&path).await);
             },
             |rx, cx| {
                 cx.spawn(async move |this, cx| {
-                    if let Ok(account) = rx.recv().await {
+                    if let Ok(result) = rx.recv().await {
                         let _ = this.update(cx, |inbox, cx| {
                             inbox.updates.account = None;
-                            // Keep existing identity on a transient refresh failure.
-                            let Some(account) = account else {
-                                return;
-                            };
-                            // A live reaction update can overtake the bootstrap reply.
-                            if !inbox.updates.received_ranking {
-                                inbox.frequent_reactions = account.frequent;
+                            match result {
+                                Ok(account) => {
+                                    // A live reaction update can overtake the bootstrap reply.
+                                    if !inbox.updates.received_ranking {
+                                        inbox.frequent_reactions = account.frequent;
+                                    }
+                                    inbox.set_username(Some(account.username));
+                                    inbox.attention_account(account.uid, cx);
+                                    cx.notify();
+                                }
+                                Err(crate::rpc::SIGNED_OUT) => {
+                                    inbox.frequent_reactions.clear();
+                                    inbox.set_username(None);
+                                    inbox.attention_account(Vec::new(), cx);
+                                    cx.notify();
+                                }
+                                // Keep existing identity on a transient refresh failure.
+                                Err(_) => {}
                             }
-                            inbox.set_username(Some(account.username));
-                            inbox.attention_account(account.uid, cx);
-                            cx.notify();
                         });
                     }
                 })

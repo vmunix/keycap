@@ -23,7 +23,43 @@ pub(super) fn decode(input: Vec<u8>, motion: bool) -> Result<Arc<RenderImage>, &
 }
 
 pub(super) fn original(data: Vec<u8>) -> Result<Arc<RenderImage>, &'static str> {
-    decode_image(data, true, (MAX_EDGE, MAX_EDGE))
+    // Animate GIFs in the viewer only when all frames fit at native resolution
+    // without shrinking or truncation; otherwise keep a truthful full-size still.
+    let is_gif = ImageReader::new(Cursor::new(&data))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.format())
+        == Some(ImageFormat::Gif);
+    if is_gif && let Some(animated) = decode_native_gif(&data) {
+        return Ok(animated);
+    }
+    decode_image(data, false, (MAX_EDGE, MAX_EDGE))
+}
+
+fn decode_native_gif(data: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    limits.max_image_width = Some(MAX_EDGE);
+    limits.max_image_height = Some(MAX_EDGE);
+    let mut decoder = GifDecoder::new(Cursor::new(data)).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let mut frames = Vec::new();
+    let mut remaining = 32 * 1024 * 1024usize;
+    let mut source_pixels = 0usize;
+    for frame in decoder.into_frames() {
+        if frames.len() >= 240 {
+            return None;
+        }
+        let frame = frame.ok()?;
+        let bytes = frame.buffer().len();
+        source_pixels += bytes / 4;
+        if source_pixels > 64_000_000 || bytes > remaining {
+            return None;
+        }
+        remaining -= bytes;
+        frames.push(bgra(frame, MAX_EDGE, MAX_EDGE));
+    }
+    (frames.len() > 1).then(|| Arc::new(RenderImage::new(frames)))
 }
 
 pub(super) fn decode_image(
@@ -41,30 +77,16 @@ pub(super) fn decode_image(
     if reader.format() == Some(ImageFormat::Gif) && motion {
         let mut decoder = GifDecoder::new(Cursor::new(data)).map_err(|_| INVALID)?;
         decoder.set_limits(limits).map_err(|_| TOO_BIG)?;
-        let mut iter = decoder.into_frames().take(240);
-        let first = iter.next().ok_or(INVALID)?.map_err(|_| INVALID)?;
-        let second = iter.next().transpose().map_err(|_| INVALID)?;
-        let Some(second) = second else {
-            // Preserve full bounds for single-frame static GIFs.
-            return Ok(Arc::new(RenderImage::new(vec![bgra(
-                first, bounds.0, bounds.1,
-            )])));
-        };
-        let (max_w, max_h) = if bounds.0 <= 960 {
-            (480, 270)
-        } else {
-            (640, 360)
-        };
         let mut frames = Vec::new();
         let mut remaining = 32 * 1024 * 1024;
         let mut source_pixels = 0;
-        for frame in [Ok(first), Ok(second)].into_iter().chain(iter) {
+        for frame in decoder.into_frames().take(240) {
             let frame = frame.map_err(|_| INVALID)?;
             source_pixels += frame.buffer().len() / 4;
             if source_pixels > 64_000_000 {
                 break;
             }
-            let frame = bgra(frame, max_w, max_h);
+            let frame = bgra(frame, 480, 270);
             if frame.buffer().len() > remaining {
                 break;
             }
