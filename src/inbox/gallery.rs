@@ -124,8 +124,25 @@ impl Inbox {
         let tile = div()
             .id(("tile", msg.id as usize))
             .test_support()
+            .relative()
             .flex_1()
             .min_w_0()
+            .when(msg.can_react() && self.has_composer(), |tile| {
+                let chat = chat.id.clone();
+                let target = msg.id;
+                tile.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        s.pick_emoji(
+                            &chat,
+                            super::reactions::Origin::Message(target, e.position),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+            })
             .when(self.find_hit == Some(msg.id), |el| {
                 el.border_2().border_color(cx.theme().primary).rounded_md()
             });
@@ -228,9 +245,9 @@ impl Inbox {
                 .rounded_md()
                 .child(self.message_actions(chat, msg, cx)),
         );
-        tile.child(frame)
+        tile.children(self.reaction_highlight(chat, msg, cx))
+            .child(frame)
             .children(self.message_footer(chat, msg, cx))
-            .children(self.reaction_highlight(chat, msg, cx))
     }
 }
 
@@ -258,6 +275,10 @@ mod tests {
             body: attachment.label(),
             author: "sam".into(),
             timestamp: i64::from(id) * 1000,
+            meta: crate::actions::Meta {
+                attachment: true,
+                ..Default::default()
+            },
             attachment: Some(attachment),
             ..Default::default()
         }
@@ -342,6 +363,14 @@ mod tests {
             assert_eq!(chip.left(), second.left());
             assert!(chip.top() >= photo.find("Load image").bounds().bottom());
             assert!(chip.bottom() <= second.bottom());
+            w.right_click(("tile", 2usize), cx);
+            w.render_frame(cx);
+            assert!(w.find("emoji-picker").visible());
+            assert!(
+                w.within(("tile", 2usize))
+                    .find("reaction-highlight")
+                    .visible()
+            );
         })
         .unwrap();
     }

@@ -118,6 +118,10 @@ impl Files {
         self.items.is_empty() && self.staging.is_none()
     }
 
+    pub(super) fn mid_batch(&self) -> bool {
+        self.group.is_some_and(|group| group.index > 0)
+    }
+
     fn remove(&mut self, index: usize, cx: &mut App) {
         if let Some(image) = self.items.remove(index).thumbnail {
             cx.drop_image(image, None);
@@ -550,8 +554,10 @@ mod tests {
                 assert_eq!(std::fs::read(&path).unwrap(), b"test file");
                 assert_eq!(title, "caption");
                 assert_eq!(group.index, 0);
+                assert!(!draft.files.mid_batch());
                 draft.finish(Some("caption"), Ok(Page::Sent), window, cx);
                 assert!(draft.files.confirm_first(cx));
+                assert!(draft.files.mid_batch());
                 assert!(!path.exists());
                 assert!(draft.input.read(cx).value().is_empty());
                 draft.finish(Some(""), Err(UNCONFIRMED), window, cx);
