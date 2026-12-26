@@ -158,10 +158,12 @@ impl Inbox {
             input.set_value(value, window, cx);
         });
         if panel == Panel::Settings {
-            self.settings_error = self
-                .settings
-                .read_only
-                .then_some(crate::settings::SAVE_ERROR);
+            if self.settings_error != Some(crate::settings::SAVE_ERROR) {
+                self.settings_error = self
+                    .settings
+                    .read_only
+                    .then_some(crate::settings::SAVE_ERROR);
+            }
             self.open_font_picker(window, cx);
             self.focus.focus(window, cx)
         } else if panel == Panel::Attention {
@@ -178,10 +180,12 @@ impl Inbox {
     pub(super) fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_seek(cx);
         self.panel = None;
-        self.settings_error = self
-            .settings
-            .read_only
-            .then_some(crate::settings::SAVE_ERROR);
+        if self.settings_error != Some(crate::settings::SAVE_ERROR) {
+            self.settings_error = self
+                .settings
+                .read_only
+                .then_some(crate::settings::SAVE_ERROR);
+        }
         self.find_hit = None;
         self.focus.focus(window, cx);
         cx.notify();

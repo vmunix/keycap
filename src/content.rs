@@ -164,6 +164,29 @@ fn destination(token: &str, repository: &str) -> Option<Url> {
     Url::parse(&format!("https://github.com/{repo}/{kind}/{value}")).ok()
 }
 
+fn push_link(found: &mut Vec<Link>, base_offset: usize, mut token: &str, repository: &str) {
+    loop {
+        let before = token;
+        token = token.trim_end_matches(['.', ',', ':', ';', '!', '?', '\'']);
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+            while token.ends_with(close)
+                && token.matches(close).count() > token.matches(open).count()
+            {
+                token = &token[..token.len() - 1];
+            }
+        }
+        if token == before {
+            break;
+        }
+    }
+    if let Some(url) = destination(token, repository) {
+        found.push(Link {
+            range: base_offset..base_offset + token.len(),
+            url,
+        });
+    }
+}
+
 pub fn links(text: &str, repository: &str) -> Vec<Link> {
     let mut found = Vec::new();
     let mut start = 0;
@@ -174,33 +197,34 @@ pub fn links(text: &str, repository: &str) -> Vec<Link> {
         }
         if !code && end > start {
             let raw = &text[start..end];
-            // Support Markdown links like [docs](https://example.org) by extracting the URL after `](`.
-            let (base_offset, candidate) = if let Some(split) = raw.find("](") {
-                (start + split + 2, &raw[split + 2..])
+            if raw.contains("](") {
+                // Support one or more Markdown links like [a](https://x.org/1),[b](https://x.org/2).
+                let mut rest = raw;
+                let mut rest_offset = start;
+                while let Some(split) = rest.find("](") {
+                    let url_start = rest_offset + split + 2;
+                    let after = &rest[split + 2..];
+                    let mut depth = 0usize;
+                    let mut end_idx = after.len();
+                    for (i, ch) in after.char_indices() {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' if depth == 0 => {
+                                end_idx = i;
+                                break;
+                            }
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    push_link(&mut found, url_start, &after[..end_idx], repository);
+                    let advance = split + 2 + end_idx + usize::from(end_idx < after.len());
+                    rest = &rest[advance..];
+                    rest_offset += advance;
+                }
             } else {
                 let trimmed = raw.trim_start_matches(['(', '[', '{', '\'']);
-                (end - trimmed.len(), trimmed)
-            };
-            let mut token = candidate;
-            loop {
-                let before = token;
-                token = token.trim_end_matches(['.', ',', ':', ';', '!', '?', '\'']);
-                for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
-                    while token.ends_with(close)
-                        && token.matches(close).count() > token.matches(open).count()
-                    {
-                        token = &token[..token.len() - 1];
-                    }
-                }
-                if token == before {
-                    break;
-                }
-            }
-            if let Some(url) = destination(token, repository) {
-                found.push(Link {
-                    range: base_offset..base_offset + token.len(),
-                    url,
-                });
+                push_link(&mut found, end - trimmed.len(), trimmed, repository);
             }
         }
         if ch == '`' {
@@ -322,7 +346,7 @@ mod tests {
                 Block::Prose("after"),
             ]
         );
-        let text = "see [docs](https://example.org/a) ((https://example.org/b)) (https://example.org/c.) don`t\nhttps://example.org/d";
+        let text = "see [docs](https://example.org/a),[two](https://example.org/a_(b)) ((https://example.org/b)) (https://example.org/c.) don`t\nhttps://example.org/d";
         let found: Vec<_> = links(text, "")
             .into_iter()
             .map(|l| (&text[l.range], l.url.as_str().to_owned()))
@@ -331,6 +355,10 @@ mod tests {
             found,
             [
                 ("https://example.org/a", "https://example.org/a".into()),
+                (
+                    "https://example.org/a_(b)",
+                    "https://example.org/a_(b)".into()
+                ),
                 ("https://example.org/b", "https://example.org/b".into()),
                 ("https://example.org/c", "https://example.org/c".into()),
                 ("https://example.org/d", "https://example.org/d".into()),

@@ -136,6 +136,7 @@ impl Inbox {
         if automatic && (state.is_some() || !item.auto(&self.settings)) {
             return;
         }
+        let is_loading = matches!(state, Some(State::Loading { .. }));
         if matches!(intent, Intent::Stop) {
             if self.media.stop_motion(&item, cx) {
                 self.history.remeasure();
@@ -145,7 +146,12 @@ impl Inbox {
             cx.notify();
             return;
         }
-        if matches!(state, Some(State::Loading { .. })) {
+        if matches!(intent, Intent::Once) && item.motion() && self.media.resume_motion(&item, cx) {
+            self.remeasure_message(item.message);
+            cx.notify();
+            return;
+        }
+        if is_loading {
             return;
         }
         let busy = self.media.loading();

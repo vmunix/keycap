@@ -187,11 +187,18 @@ fn snippet(
 fn diff_styles(source: &str, dark: bool) -> Highlights {
     let mut start = 0;
     let mut spans = Vec::new();
+    let mut in_hunk = false;
     for line in source.split_inclusive('\n') {
         let end = start + line.trim_end_matches(['\r', '\n']).len();
-        let colors = if line.starts_with("+++ ")
-            || line.starts_with("--- ")
-            || line.starts_with("diff --git ")
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        }
+        let colors = if !in_hunk
+            && (line.starts_with("+++ ")
+                || line.starts_with("--- ")
+                || line.starts_with("diff --git "))
         {
             Some((0x57606a, 0x8b949e))
         } else {
@@ -363,11 +370,11 @@ mod tests {
         assert_eq!(&text[spans[2].0.clone()], "+🎉 new");
         assert_ne!(spans[1].1.color, spans[2].1.color);
 
-        let headers = "--- a/file\n+++ b/file\n-old\n+new";
+        let headers = "--- a/file\n+++ b/file\n@@ -1 +1 @@\n--- sql comment\n+new";
         let header_spans = diff_styles(headers, true);
         assert_eq!(header_spans[0].1.color, header_spans[1].1.color);
-        assert_ne!(header_spans[0].1.color, header_spans[2].1.color);
-        assert_ne!(header_spans[1].1.color, header_spans[3].1.color);
+        assert_ne!(header_spans[0].1.color, header_spans[3].1.color);
+        assert_ne!(header_spans[1].1.color, header_spans[4].1.color);
     }
 
     #[test]
