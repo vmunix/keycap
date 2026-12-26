@@ -11,13 +11,20 @@ pub(super) struct Detail {
     synced_chat: Option<String>,
     synced_placeholder: String,
     error: Option<&'static str>,
-    members_loaded: HashSet<String>,
+    pub(super) members_loaded: HashSet<String>,
     members_loading: Option<String>,
     members_error: Option<&'static str>,
     _members_pending: Option<Pending>,
 }
 
 impl Detail {
+    pub(super) fn reset_members(&mut self) {
+        self.members_loaded.clear();
+        self.members_loading = None;
+        self.members_error = None;
+        self._members_pending = None;
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Inbox>) -> Self {
         let repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
         let events = cx.subscribe_in(&repo_input, window, |inbox, _, event, _, cx| match event {
@@ -147,9 +154,12 @@ impl Inbox {
         let Some(Backend(path)) = self.backend.clone() else {
             return;
         };
-        let needs_fetch = self.chat(id).is_some_and(|c| c.participants.is_empty())
+        let needs_fetch = self
+            .chat(id)
+            .is_some_and(|c| c.kind == ChatKind::Channel || c.participants.is_empty())
             && !self.detail.members_loaded.contains(id)
-            && self.detail.members_loading.as_deref() != Some(id);
+            && self.detail.members_loading.as_deref() != Some(id)
+            && self.detail.members_error.is_none();
         if !needs_fetch {
             return;
         }
@@ -494,12 +504,37 @@ impl Inbox {
                                     div().text_xs().text_color(muted).child("Loading members…"),
                                 )
                             })
-                            .when_some(
-                                members_error.filter(|_| participants.is_empty()),
-                                |el, err| {
-                                    el.child(div().text_xs().text_color(theme.danger).child(err))
-                                },
-                            )
+                            .when_some(members_error, |el, err| {
+                                let retry_id = chat.id.clone();
+                                el.child(
+                                    div()
+                                        .id("detail-members-error")
+                                        .test_support()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(theme.danger)
+                                                .child(err),
+                                        )
+                                        .child(
+                                            Button::new("retry-detail-members")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Retry")
+                                                .on_click(cx.listener(move |s, _, _, cx| {
+                                                    s.detail.members_error = None;
+                                                    s.ensure_detail_members(&retry_id, cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            })
                             .when(
                                 !loading_members
                                     && members_error.is_none()
@@ -697,6 +732,53 @@ mod tests {
             // NextUnread skips the muted chat and jumps straight to #builds.
             window.press("alt-shift-down", cx);
             assert_eq!(entity.read(cx).selected.as_deref(), Some("builds"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn failed_member_load_surfaces_error_without_retrying_every_frame(cx: &mut TestAppContext) {
+        cx.update(init);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sock");
+        let mut entity = None;
+        let window = cx.open_window(size(px(1100.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[0].participants.clear();
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.backend = Some(crate::backend::Backend(missing));
+                inbox.status = super::Status::Ready {
+                    thread_offline: false,
+                };
+                inbox.selected = Some("api".into());
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("toggle-details", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                entity.read(cx).detail.members_loading.as_deref(),
+                Some("api")
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(entity.read(cx).detail.members_error.is_some());
+            assert!(entity.read(cx).detail.members_loading.is_none());
+            assert!(window.try_find("detail-members-error").is_some());
+            // Rendering again must keep the error visible instead of looping fetches.
+            window.render_frame(cx);
+            assert!(entity.read(cx).detail.members_error.is_some());
+            assert!(entity.read(cx).detail.members_loading.is_none());
+            assert!(window.try_find("detail-members-error").is_some());
         })
         .unwrap();
     }

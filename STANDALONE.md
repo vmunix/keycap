@@ -26,7 +26,14 @@ put the matching helper beside the app executable. Build on each target OS.
   Upstream also starts its local HTTP listener. Keycap exposes only chat.
 
 Keycap creates its profile directory with mode 0700. It clears the child
-environment and pins the home directory. A custom home alone would still
+environment, pins the home directory, and forwards only an explicit
+allowlist of proxy and TLS certificate variables (`PROXY_TYPE`, `PROXY`,
+`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` and lowercase variants,
+`SSL_CERT_FILE`, `SSL_CERT_DIR`) for `serve` and `login` (plus
+`LANG`/`LC_CTYPE`/`LC_ALL` for `login`; `check` stays completely
+isolated). When an HTTP/HTTPS proxy is set without `PROXY_TYPE`, Keycap
+sets `PROXY_TYPE=http_connect` so Keybase's `ProxyDial` honors it (note
+that Keybase's custom `ProxyDial` does not consult `NO_PROXY`). A custom home alone would still
 share the [production keychain name](https://github.com/keybase/client/blob/5004df86d540/go/libkb/env.go#L1839-L1867).
 The helper forces Keybase’s file store on both platforms. It does not
 import your existing device or require the Keybase executable.

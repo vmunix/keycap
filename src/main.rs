@@ -181,43 +181,45 @@ fn run() -> Result<(), &'static str> {
                     cx.spawn(async move |cx| {
                         let (tx, rx) = async_channel::bounded(1);
                         std::thread::spawn(move || {
-                            let start = || -> Result<Backend, &'static str> {
-                                {
-                                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                                    if matches!(*guard, ServiceSlot::Stopped) {
-                                        return Err("Keycap is shutting down.");
-                                    }
-                                }
-                                let service = rpc::service::Service::spawn()?;
-                                let path = service.path();
-                                let mut watcher = service.ready_watcher()?;
-                                {
+                            let start = || -> Option<Result<Backend, &'static str>> {
+                                let (path, mut watcher) = {
                                     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
                                     if matches!(*guard, ServiceSlot::Stopped) {
-                                        drop(guard);
-                                        drop(service);
-                                        return Err("Keycap is shutting down.");
+                                        return None;
                                     }
-                                    // Store before blocking on readiness so on_app_quit
-                                    // shuts down the child and deletes TempDir immediately.
-                                    *guard = ServiceSlot::Running(service);
-                                }
-                                if let Err(err) = rpc::service::Service::wait_ready(&mut watcher) {
-                                    let failed = {
-                                        let mut guard =
-                                            slot.lock().unwrap_or_else(|e| e.into_inner());
-                                        std::mem::replace(&mut *guard, ServiceSlot::Stopped)
+                                    let service = match rpc::service::Service::spawn() {
+                                        Ok(service) => service,
+                                        Err(err) => return Some(Err(err)),
                                     };
-                                    drop(failed);
-                                    return Err(err);
+                                    let path = service.path();
+                                    let watcher = match service.ready_watcher() {
+                                        Ok(watcher) => watcher,
+                                        Err(err) => {
+                                            drop(service);
+                                            return Some(Err(err));
+                                        }
+                                    };
+                                    // Store under the lock before waiting so on_app_quit
+                                    // cannot miss the spawned helper or exit before cleanup.
+                                    *guard = ServiceSlot::Running(service);
+                                    (path, watcher)
+                                };
+                                if let Err(err) = rpc::service::Service::wait_ready(&mut watcher) {
+                                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                    let stopping = matches!(*guard, ServiceSlot::Stopped);
+                                    // Drop any failed service under the lock so on_app_quit
+                                    // waits for child teardown and TempDir cleanup.
+                                    *guard = ServiceSlot::Stopped;
+                                    return if stopping { None } else { Some(Err(err)) };
                                 }
-                                Ok(Backend(path))
+                                Some(Ok(Backend(path)))
                             };
-                            let result = start();
-                            if let Err(err) = result {
-                                eprintln!("{err}");
+                            if let Some(result) = start() {
+                                if let Err(err) = result {
+                                    eprintln!("{err}");
+                                }
+                                let _ = tx.send_blocking(result);
                             }
-                            let _ = tx.send_blocking(result);
                         });
                         if let Ok(result) = rx.recv().await {
                             let _ = weak.update(cx, |inbox, cx| {

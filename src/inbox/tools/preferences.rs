@@ -90,7 +90,12 @@ impl Inbox {
 
     pub(in crate::inbox) fn persist_settings(&mut self, cx: &mut Context<Self>) {
         if !cfg!(test) {
-            self.settings_error = self.settings.save().err();
+            if matches!(self.status, Status::Preview) || self.backend.is_some() {
+                self.settings_error = self.settings.save().err();
+            } else {
+                self.settings_error =
+                    Some("Settings are not saved while Keycap's service is unavailable.");
+            }
         }
         cx.notify();
     }

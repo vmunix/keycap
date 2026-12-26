@@ -44,6 +44,8 @@ fn helper_next_to(exe: &Path) -> PathBuf {
 }
 
 const SERVICE_ENV_ALLOWLIST: &[&str] = &[
+    "PROXY_TYPE",
+    "PROXY",
     "HTTPS_PROXY",
     "HTTP_PROXY",
     "NO_PROXY",
@@ -67,6 +69,35 @@ fn allowlisted_env(
     for &key in SERVICE_ENV_ALLOWLIST {
         if let Some(val) = lookup(key).filter(|v| !v.is_empty()) {
             vars.push((key, val));
+        }
+    }
+    // Keybase's libkb/env.go reads uppercase HTTPS_PROXY/HTTP_PROXY and requires
+    // PROXY_TYPE (socks | http_connect) before enabling proxy dialing.
+    let get = |vars: &[(&'static str, std::ffi::OsString)], name: &str| {
+        vars.iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.clone())
+    };
+    if get(&vars, "HTTPS_PROXY").is_none()
+        && let Some(val) = get(&vars, "https_proxy")
+    {
+        vars.push(("HTTPS_PROXY", val));
+    }
+    if get(&vars, "HTTP_PROXY").is_none()
+        && let Some(val) = get(&vars, "http_proxy")
+    {
+        vars.push(("HTTP_PROXY", val));
+    }
+    if get(&vars, "PROXY_TYPE").is_none()
+        && let Some(proxy) = get(&vars, "PROXY")
+            .or_else(|| get(&vars, "HTTPS_PROXY"))
+            .or_else(|| get(&vars, "HTTP_PROXY"))
+    {
+        let is_socks = proxy
+            .to_str()
+            .is_some_and(|s| s.to_ascii_lowercase().starts_with("socks"));
+        if !is_socks {
+            vars.push(("PROXY_TYPE", std::ffi::OsString::from("http_connect")));
         }
     }
     if mode == "login" {
@@ -328,6 +359,7 @@ mod tests {
             vec![
                 ("HTTPS_PROXY", OsString::from("http://proxy:8080")),
                 ("SSL_CERT_FILE", OsString::from("/etc/ssl/corp.pem")),
+                ("PROXY_TYPE", OsString::from("http_connect")),
             ]
         );
         let login = allowlisted_env("login", fake_env);
@@ -336,9 +368,44 @@ mod tests {
             vec![
                 ("HTTPS_PROXY", OsString::from("http://proxy:8080")),
                 ("SSL_CERT_FILE", OsString::from("/etc/ssl/corp.pem")),
+                ("PROXY_TYPE", OsString::from("http_connect")),
                 ("LANG", OsString::from("en_US.UTF-8")),
                 ("LC_CTYPE", OsString::from("UTF-8")),
             ]
+        );
+        // Lowercase https_proxy mirrors to HTTPS_PROXY and enables http_connect.
+        let lower = allowlisted_env("serve", |key| match key {
+            "https_proxy" => Some(OsString::from("http://lower:3128")),
+            _ => None,
+        });
+        assert_eq!(
+            lower,
+            vec![
+                ("https_proxy", OsString::from("http://lower:3128")),
+                ("HTTPS_PROXY", OsString::from("http://lower:3128")),
+                ("PROXY_TYPE", OsString::from("http_connect")),
+            ]
+        );
+        // Explicit PROXY_TYPE is preserved, and socks URLs do not force http_connect.
+        let socks_explicit = allowlisted_env("serve", |key| match key {
+            "PROXY_TYPE" => Some(OsString::from("socks")),
+            "PROXY" => Some(OsString::from("127.0.0.1:1080")),
+            _ => None,
+        });
+        assert_eq!(
+            socks_explicit,
+            vec![
+                ("PROXY_TYPE", OsString::from("socks")),
+                ("PROXY", OsString::from("127.0.0.1:1080")),
+            ]
+        );
+        let socks_url = allowlisted_env("serve", |key| match key {
+            "HTTPS_PROXY" => Some(OsString::from("socks5://127.0.0.1:1080")),
+            _ => None,
+        });
+        assert_eq!(
+            socks_url,
+            vec![("HTTPS_PROXY", OsString::from("socks5://127.0.0.1:1080"))]
         );
         assert!(allowlisted_env("check", fake_env).is_empty());
     }

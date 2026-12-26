@@ -217,6 +217,7 @@ impl Inbox {
         match result {
             Ok(backend) => {
                 self.backend = Some(backend);
+                self.settings_error = None;
                 self.status = Status::Loading;
                 self.connect(cx);
             }
