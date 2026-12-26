@@ -271,7 +271,14 @@ impl Inbox {
         }
         let body = draft.input.read(cx).value();
         if !draft.files.empty() {
-            self.upload_next(id, body, window, cx);
+            // Only the first file in a gallery batch carries a caption; retrying a
+            // later file must not attach newly typed text or split the gallery.
+            let title = if draft.files.mid_batch() {
+                SharedString::default()
+            } else {
+                body
+            };
+            self.upload_next(id, title, window, cx);
             return;
         }
         if body.trim().is_empty() {
