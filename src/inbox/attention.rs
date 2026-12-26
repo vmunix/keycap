@@ -197,6 +197,8 @@ pub(super) struct Attention {
     failed: BTreeSet<String>,
     read_only: bool,
     save_failed: bool,
+    pub selected: usize,
+    scroll: UniformListScrollHandle,
 }
 
 impl Attention {
@@ -552,11 +554,10 @@ impl Inbox {
         cx.notify();
     }
 
-    pub(super) fn attention_panel(&self, cx: &Context<Self>) -> impl IntoElement {
-        let state = &self.attention;
+    fn attention_items(&self) -> Vec<(std::cmp::Reverse<i64>, String, u32, String)> {
         let mut items = Vec::new();
         for chat in &self.chats {
-            if let Some(p) = state.index.get(&chat.id) {
+            if let Some(p) = self.attention.index.get(&chat.id) {
                 for (&key, hit) in &p.pending {
                     items.push((
                         std::cmp::Reverse(hit.time),
@@ -568,6 +569,59 @@ impl Inbox {
             }
         }
         items.sort();
+        items
+    }
+
+    pub(super) fn attention_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let items = self.attention_items();
+        if items.is_empty() {
+            return false;
+        }
+        let len = items.len();
+        let current = self.attention.selected.min(len - 1);
+        match key {
+            "up" | "down" => {
+                let next = if key == "up" {
+                    (current + len - 1) % len
+                } else {
+                    (current + 1) % len
+                };
+                self.attention.selected = next;
+                self.attention
+                    .scroll
+                    .scroll_to_item(next, ScrollStrategy::Nearest);
+                cx.notify();
+                true
+            }
+            "enter" => {
+                let (_, id, msg, _) = &items[current];
+                self.show_hit(id.clone(), *msg, window, cx);
+                true
+            }
+            "d" => {
+                let (_, id, msg, _) = &items[current];
+                if let Some(p) = self.attention.index.get_mut(id) {
+                    p.done(*msg);
+                    self.attention.save();
+                    let remaining = len.saturating_sub(1);
+                    self.attention.selected = current.min(remaining.saturating_sub(1));
+                    cx.notify();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn attention_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let state = &self.attention;
+        let items = self.attention_items();
+        let selected = (!items.is_empty()).then(|| state.selected.min(items.len() - 1));
         let muted = cx.theme().muted_foreground;
         let mut panel = div()
             .flex_1()
@@ -589,7 +643,7 @@ impl Inbox {
                     .child(self.close_button(cx)),
             )
             .child(div().text_sm().text_color(muted).child(
-                "Unread mentions, replies and messages from people in quiet feeds. Done hides an item without marking it read.",
+                "Unread mentions, replies and messages from people in quiet feeds. ↑/↓ select, Enter opens, d marks done without marking read.",
             ));
         if state.read_only || state.save_failed {
             panel = panel.child(
@@ -626,9 +680,12 @@ impl Inbox {
                 "attention-list",
                 items.len(),
                 cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                    let start = range.start;
                     items[range]
                         .iter()
-                        .filter_map(|(_, id, key, name)| {
+                        .enumerate()
+                        .filter_map(|(offset, (_, id, key, name))| {
+                            let row_index = start + offset;
                             let hit = s.attention.index.get(id)?.pending.get(key)?;
                             let reason = match hit.reason {
                                 Reason::Mention => "Mention",
@@ -654,9 +711,16 @@ impl Inbox {
                                     })
                                     .unwrap_or_default()
                             };
+                            let is_selected = selected == Some(row_index);
                             Some(
                                 div()
+                                    .id(("attention-item", row_index))
+                                    .test_support()
+                                    .aria_selected(is_selected)
                                     .h(px(96.))
+                                    .px_2()
+                                    .rounded_md()
+                                    .when(is_selected, |row| row.bg(cx.theme().accent))
                                     .flex()
                                     .items_center()
                                     .gap_2()
@@ -697,10 +761,11 @@ impl Inbox {
                                             .ghost()
                                             .small()
                                             .label("Done")
-                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                            .on_click(cx.listener(move |s, _, w, cx| {
                                                 if let Some(p) = s.attention.index.get_mut(&id) {
                                                     p.done(key);
                                                     s.attention.save();
+                                                    s.focus.focus(w, cx);
                                                     cx.notify();
                                                 }
                                             })),
@@ -710,6 +775,7 @@ impl Inbox {
                         .collect::<Vec<_>>()
                 }),
             )
+            .track_scroll(&state.scroll)
             .flex_1()
             .min_h_0(),
         )

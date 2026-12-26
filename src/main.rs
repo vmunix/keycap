@@ -23,12 +23,16 @@ actions!(
         FindChat,
         NextChat,
         PreviousChat,
+        NextUnread,
+        NeedsMe,
         NextEmojiCategory,
         PreviousEmojiCategory,
         Refresh,
         Commands,
         Preferences,
         FindMessage,
+        FindNext,
+        FindPrevious,
         Latest
     ]
 );
@@ -60,6 +64,20 @@ fn init(cx: &mut App) {
         ),
         KeyBinding::new(if mac { "cmd-," } else { "ctrl-," }, Preferences, None),
         KeyBinding::new(if mac { "cmd-f" } else { "ctrl-f" }, FindMessage, None),
+        KeyBinding::new(if mac { "cmd-g" } else { "ctrl-g" }, FindNext, None),
+        KeyBinding::new(
+            if mac { "cmd-shift-g" } else { "ctrl-shift-g" },
+            FindPrevious,
+            None,
+        ),
+        KeyBinding::new(
+            if mac { "cmd-shift-i" } else { "ctrl-shift-i" },
+            NeedsMe,
+            None,
+        ),
+        KeyBinding::new("alt-shift-down", NextUnread, None),
+        // Override gpui-base's Linux Input AddCursorBelow binding.
+        KeyBinding::new("alt-shift-down", NextUnread, Some("Input")),
         KeyBinding::new(if mac { "cmd-end" } else { "ctrl-end" }, Latest, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-q", Quit, None),
