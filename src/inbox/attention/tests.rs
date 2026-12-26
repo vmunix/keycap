@@ -2,7 +2,6 @@ use super::{Backend, Hit, Inbox, Progress, Reason, Scan, Step};
 use crate::{init, preview};
 use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 use serde_json::json;
-use std::io::{Read, Write};
 
 #[test]
 fn identity_and_reason_are_explicit() {
@@ -109,9 +108,7 @@ fn scan(last: LastPage) -> Option<Vec<(u32, Hit)>> {
     let server = std::thread::spawn(move || {
         for page in 0..2 {
             let (mut peer, _) = listener.accept().unwrap();
-            let n: usize = rmp_serde::from_read(&mut peer).unwrap();
-            let mut frame = vec![0; n];
-            peer.read_exact(&mut frame).unwrap();
+            let frame = crate::rpc::read_test_frame(&mut peer);
             #[derive(serde::Deserialize)]
             struct Args {
                 query: serde_json::Value,
@@ -151,9 +148,7 @@ fn scan(last: LastPage) -> Option<Vec<(u32, Hit)>> {
             let offline = page == 1 && matches!(last, LastPage::Offline);
             let data = rmp_serde::to_vec(&json!([1,seq,null,{"offline":offline,"thread":thread}]))
                 .unwrap();
-            peer.write_all(&rmp_serde::to_vec(&data.len()).unwrap())
-                .unwrap();
-            peer.write_all(&data).unwrap();
+            crate::rpc::write_test_frame(&mut peer, &data);
         }
     });
     let mut scan = Scan::new("dead".into(), 4, 105, true);

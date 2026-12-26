@@ -144,10 +144,7 @@ mod tests {
     use crate::chat::{Goal, HistoryQuery, ThreadPage};
     use serde::Deserialize;
     use serde_json::json;
-    use std::{
-        io::{Read, Write},
-        os::unix::net::UnixListener,
-    };
+    use std::os::unix::net::UnixListener;
 
     // Exercise the whole page walk, including the opaque cursor on the wire.
     fn walk(pages: &[(u32, u8, bool)]) -> Result<ThreadPage, &'static str> {
@@ -168,9 +165,7 @@ mod tests {
             let mut cursor: Option<u8> = None;
             for (id, next, offline) in pages {
                 let (mut peer, _) = listener.accept().unwrap();
-                let n: usize = rmp_serde::from_read(&mut peer).unwrap();
-                let mut frame = vec![0; n];
-                peer.read_exact(&mut frame).unwrap();
+                let frame = crate::rpc::read_test_frame(&mut peer);
                 let (_, seq, _, [args]): (u8, u32, String, [Args; 1]) =
                     rmp_serde::from_slice(&frame).unwrap();
                 assert_eq!(args.query["markAsRead"], false);
@@ -199,9 +194,7 @@ mod tests {
                     "offline":offline,"thread":{"messages":rows,"pagination":pagination}
                 }]))
                 .unwrap();
-                peer.write_all(&rmp_serde::to_vec(&frame.len()).unwrap())
-                    .unwrap();
-                peer.write_all(&frame).unwrap();
+                crate::rpc::write_test_frame(&mut peer, &frame);
             }
         });
         let request = Request::Thread(

@@ -359,7 +359,10 @@ impl Inbox {
                             .child(name),
                     )
                     .when_some(
-                        self.drafts.get(&chat.id).and_then(Draft::label),
+                        self.drafts
+                            .get(&chat.id)
+                            .and_then(Draft::label)
+                            .or_else(|| self.reactions.failed(&chat.id).map(|_| "Check action")),
                         |row, label| {
                             row.child(
                                 div()

@@ -14,9 +14,22 @@ pub(super) use picker::{Origin, Picker};
 #[derive(Default)]
 pub(super) struct Reactions {
     pending: HashMap<String, (u32, String, Pending)>,
+    failed: HashMap<String, &'static str>,
 }
 
 impl Reactions {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(super) fn failed(&self, id: &str) -> Option<&'static str> {
+        self.failed.get(id).copied()
+    }
+
+    pub(super) fn clear_failure(&mut self, id: &str) {
+        self.failed.remove(id);
+    }
+
     #[cfg(test)]
     pub(super) fn pending_for(&self, id: &str) -> Option<(u32, &str)> {
         self.pending
@@ -86,16 +99,15 @@ impl Inbox {
         if !self.can_react(id) {
             return;
         }
-        if let Some(draft) = self.drafts.get_mut(id) {
-            if draft
+        if let Some(draft) = self.drafts.get_mut(id)
+            && draft
                 .target
                 .as_ref()
                 .is_some_and(|t| t.mode == actions::Mode::Choose)
-            {
-                draft.target = None;
-            }
-            draft.set_action_failure(None);
+        {
+            draft.target = None;
         }
+        self.reactions.failed.remove(id);
         let request = Request::Action {
             id: id.to_owned(),
             action: Action::React(target, key.clone()),
@@ -114,10 +126,8 @@ impl Inbox {
                         let _ = this.update_in(cx, |inbox, _, cx| {
                             inbox.reactions.pending.remove(&chat_id);
                             inbox.samples.extend(sample);
-                            if let Err(reason) = result
-                                && let Some(draft) = inbox.drafts.get_mut(&chat_id)
-                            {
-                                draft.set_action_failure(Some(reason));
+                            if let Err(reason) = result {
+                                inbox.reactions.failed.insert(chat_id.clone(), reason);
                             }
                             inbox.reload(inbox.selected.as_ref() == Some(&chat_id), cx);
                             cx.notify();
