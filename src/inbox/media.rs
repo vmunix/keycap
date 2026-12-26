@@ -122,10 +122,7 @@ impl Inbox {
         }
         let path = path.clone();
         if item.video() && matches!(intent, Intent::Once) {
-            let cached = match self.media.state(&item) {
-                Some(State::Ready(Card::Video(_, data))) => Some(data.clone()),
-                _ => None,
-            };
+            let cached = self.media.video_bytes(&item);
             if let Some(old) = self.video.take() {
                 old.stop(cx);
             }
@@ -140,7 +137,12 @@ impl Inbox {
             return;
         }
         if matches!(intent, Intent::Stop) {
-            self.update_media(CacheKey::Once(item), State::Stopped, cx);
+            if self.media.stop_motion(&item, cx) {
+                self.history.remeasure();
+            } else {
+                self.remeasure_message(item.message);
+            }
+            cx.notify();
             return;
         }
         if matches!(state, Some(State::Loading { .. })) {
