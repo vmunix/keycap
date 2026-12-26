@@ -54,6 +54,10 @@ impl Draft {
         self.files = Default::default();
     }
 
+    pub(super) fn has_completion(&self) -> bool {
+        self.completion.is_some()
+    }
+
     pub(super) fn composing_response(&self) -> bool {
         matches!(
             self.target.as_ref().map(|t| t.mode),
@@ -188,6 +192,9 @@ impl Inbox {
                             let Some(draft) = inbox.drafts.get_mut(&id) else {
                                 return;
                             };
+                            if let Some(target) = &mut draft.target {
+                                target.confirm_discard = false;
+                            }
                             let state = input.read(cx);
                             let text = state.value();
                             let was_open = draft.completion.is_some();
@@ -421,6 +428,7 @@ impl Inbox {
         let id = chat.id.clone();
         let sending = draft.sending.is_some();
         let paste_chat = chat.id.clone();
+        let edit_chat = chat.id.clone();
         let view = cx.weak_entity();
         let button = Button::new("send")
             .primary()
@@ -497,6 +505,13 @@ impl Inbox {
                                 .test_support()
                                 .flex_1()
                                 .min_w_0()
+                                .capture_action(cx.listener(
+                                    move |s, _: &gpui_kit::component::input::MoveUp, window, cx| {
+                                        if s.edit_last_own(&edit_chat, window, cx) {
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
                                 .child(
                                     Textarea::new(&draft.input)
                                         .aria_label("Message")

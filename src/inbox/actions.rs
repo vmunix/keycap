@@ -14,7 +14,7 @@ use gpui_kit::{
 
 use super::reactions::{COMMON, glyph};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mode {
     Choose,
     Reply,
@@ -26,6 +26,8 @@ pub(super) struct Target {
     id: u32,
     label: String,
     pub mode: Mode,
+    original: Option<String>,
+    pub confirm_discard: bool,
 }
 
 impl Target {
@@ -63,6 +65,8 @@ impl Inbox {
             id: target,
             label,
             mode: Mode::Choose,
+            original: None,
+            confirm_discard: false,
         });
         cx.notify();
     }
@@ -200,6 +204,7 @@ impl Inbox {
                 draft.target = None;
             }
             Some(mode) => {
+                let mut original = None;
                 if mode == Mode::Edit {
                     // Editing never replaces an unsent draft.
                     if !draft.input.read(cx).value().is_empty() {
@@ -213,15 +218,95 @@ impl Inbox {
                     else {
                         return;
                     };
+                    original = Some(msg.body.clone());
                     draft.replace(&msg.body, window, cx);
                 }
-                draft.target.as_mut().unwrap().mode = mode;
+                let target = draft.target.as_mut().unwrap();
+                target.mode = mode;
+                target.original = original;
+                target.confirm_discard = false;
                 if mode == Mode::Reply || mode == Mode::Edit {
                     draft.input.read(cx).focus_handle(cx).focus(window, cx);
                 }
             }
         }
         cx.notify();
+    }
+
+    /// Cancel an active message action on Escape. Modified edits ask for a
+    /// second Escape (or Discard click) so work is not silently cleared.
+    pub(super) fn cancel_target(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.selected.clone() else {
+            return false;
+        };
+        let Some(draft) = self.drafts.get_mut(&id) else {
+            return false;
+        };
+        if draft.sending.is_some() {
+            return false;
+        }
+        let Some(target) = draft.target.as_mut() else {
+            return false;
+        };
+        if target.mode == Mode::Edit {
+            let current = draft.input.read(cx).value();
+            let modified = target.original.as_deref() != Some(current.as_ref());
+            if modified && !target.confirm_discard {
+                target.confirm_discard = true;
+                cx.notify();
+                return true;
+            }
+            draft.replace("", window, cx);
+        }
+        draft.target = None;
+        cx.notify();
+        true
+    }
+
+    pub(super) fn edit_last_own(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(draft) = self.drafts.get(id) else {
+            return false;
+        };
+        if draft.has_completion()
+            || draft.target.is_some()
+            || !draft.input.read(cx).value().is_empty()
+            || !self.can_act(id, draft)
+        {
+            return false;
+        }
+        let Some(me) = self.username.as_deref() else {
+            return false;
+        };
+        let Some((msg_id, label, body)) = self
+            .chats
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|chat| {
+                chat.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.id != 0 && m.meta.text && m.author.eq_ignore_ascii_case(me))
+            })
+            .map(|m| (m.id, excerpt(&m.author, &m.body), m.body.clone()))
+        else {
+            return false;
+        };
+        let draft = self.drafts.get_mut(id).unwrap();
+        draft.target = Some(Target {
+            id: msg_id,
+            label,
+            mode: Mode::Edit,
+            original: Some(body.clone()),
+            confirm_discard: false,
+        });
+        draft.replace(&body, window, cx);
+        cx.notify();
+        true
     }
 
     pub(super) fn action_panel(
@@ -250,8 +335,14 @@ impl Inbox {
         let prefix = match target.mode {
             Mode::Choose => "Actions",
             Mode::Reply => "Replying to",
+            Mode::Edit if target.confirm_discard => "Discard edit? Press Esc again",
             Mode::Edit => "Editing",
             Mode::ConfirmDelete => "Delete for everyone?",
+        };
+        let cancel_label = if target.confirm_discard {
+            "Discard"
+        } else {
+            "Cancel"
         };
         let mut panel = div().flex().flex_col().gap_1().child(
             div()
@@ -268,7 +359,7 @@ impl Inbox {
                         .text_color(cx.theme().muted_foreground)
                         .child(target.label.clone()),
                 )
-                .child(button("cancel-action", "Cancel", None).ghost()),
+                .child(button("cancel-action", cancel_label, None).ghost()),
         );
         if target.mode == Mode::Choose {
             let own = chat.messages.iter().find(|m| {
@@ -352,7 +443,8 @@ mod tests {
     use super::{Action, Inbox, Mode, Request};
     use crate::{backend::Backend, inbox::Status, init, preview};
     use gpui_kit::{
-        AppContext, Context, TestAppContext, Window, base::Root, px, size, test::TestWindowExt,
+        AppContext, Context, Focusable, TestAppContext, Window, base::Root, px, size,
+        test::TestWindowExt,
     };
 
     fn sample_inbox(username: &str, window: &mut Window, cx: &mut Context<Inbox>) -> Inbox {
@@ -441,5 +533,79 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn escape_cancels_targets_and_up_edits_last_own_message(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = sample_inbox("maya", window, cx);
+                // Put another user's message last, and maya's text message before it.
+                inbox.chats[0].messages.truncate(2);
+                inbox.chats[0].messages[0].id = 31;
+                inbox.chats[0].messages[0].author = "maya".into();
+                inbox.chats[0].messages[0].body = "first own".into();
+                inbox.chats[0].messages[0].meta.text = true;
+                inbox.chats[0].messages[1].id = 32;
+                inbox.chats[0].messages[1].author = "eli".into();
+                inbox.chats[0].messages[1].body = "someone else".into();
+                inbox.chats[0].messages[1].meta.text = true;
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Escape cancels Choose and Reply immediately.
+            entity.update(cx, |inbox, cx| inbox.choose("api", 31, cx));
+            window.press("escape", cx);
+            assert!(entity.read(cx).drafts["api"].target.is_none());
+
+            entity.update(cx, |inbox, cx| {
+                inbox.choose("api", 31, cx);
+                inbox.set_mode("api", Some(Mode::Reply), window, cx);
+            });
+            window.press("escape", cx);
+            assert!(entity.read(cx).drafts["api"].target.is_none());
+
+            // Up in empty composer edits last own text message (31, skipping eli's 32).
+            let input = entity.read(cx).drafts["api"].input.clone();
+            input.read(cx).focus_handle(cx).focus(window, cx);
+            window.press("up", cx);
+            let target = entity.read(cx).drafts["api"].target.as_ref().unwrap();
+            assert_eq!(target.mode, Mode::Edit);
+            assert_eq!(target.id, 31);
+            assert_eq!(input.read(cx).value(), "first own");
+
+            // Unmodified Edit cancels on a single Escape.
+            window.press("escape", cx);
+            assert!(entity.read(cx).drafts["api"].target.is_none());
+            assert!(input.read(cx).value().is_empty());
+
+            // Modified Edit requires a second Escape to discard.
+            window.press("up", cx);
+            window.input(" changed", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+            let target = entity.read(cx).drafts["api"].target.as_ref().unwrap();
+            assert!(target.confirm_discard);
+            window.press("escape", cx);
+            assert!(entity.read(cx).drafts["api"].target.is_none());
+            assert!(
+                entity.read(cx).drafts["api"]
+                    .input
+                    .read(cx)
+                    .value()
+                    .is_empty()
+            );
+        })
+        .unwrap();
     }
 }

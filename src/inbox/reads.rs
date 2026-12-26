@@ -7,7 +7,10 @@ pub(super) struct Reads {
     dwell: Option<(u32, Task<()>)>,
     pending: HashMap<String, Pending>,
     accepted: HashMap<String, u32>,
+    accepted_unread: HashMap<String, u32>,
     pub failed: HashMap<String, u32>,
+    // Suppress automatic mark-read for the current visit after manual Mark as unread.
+    pub suppressed: Option<String>,
 }
 
 impl Reads {
@@ -15,8 +18,8 @@ impl Reads {
         self.dwell = None;
     }
 
-    // Keybase accepts a local read before the inbox echoes the server cursor.
-    // Retire the overlay on confirmation so a later manual unread still wins.
+    // Keybase accepts a local read/unread before the inbox echoes the server cursor.
+    // Retire each overlay on online confirmation so later updates win.
     pub fn reconcile(&mut self, chats: &mut [Conversation], offline: bool) {
         for chat in chats {
             if let Some(&seen) = self.accepted.get(&chat.id) {
@@ -24,6 +27,13 @@ impl Reads {
                     self.accepted.remove(&chat.id);
                 } else {
                     chat.read = chat.read.max(seen);
+                }
+            }
+            if let Some(&target) = self.accepted_unread.get(&chat.id) {
+                if !offline && chat.read <= target {
+                    self.accepted_unread.remove(&chat.id);
+                } else {
+                    chat.read = chat.read.min(target);
                 }
             }
             if self.failed.get(&chat.id).is_some_and(|&id| chat.read >= id) {
@@ -53,6 +63,9 @@ impl Inbox {
             return None;
         }
         let id = self.selected.as_ref()?;
+        if self.reads.suppressed.as_deref() == Some(id.as_str()) {
+            return None;
+        }
         let chat = self.chats.iter().find(|c| &c.id == id)?;
         // A busy channel can advance several times during one dwell. Finish
         // through the painted ID, then let the next dwell cover new arrivals.
@@ -106,7 +119,7 @@ impl Inbox {
                                         && s.read_target(w, cx) == Some(latest);
                                     s.reads.cancel();
                                     if ready {
-                                        s.push_read(id, latest, cx);
+                                        s.push_read(id, latest, false, cx);
                                     }
                                 });
                             });
@@ -121,20 +134,62 @@ impl Inbox {
         .size(px(1.))
     }
 
-    fn push_read(&mut self, id: String, through: u32, cx: &mut Context<Self>) {
+    pub(super) fn mark_chat_read(&mut self, cx: &mut Context<Self>) {
+        if !self.has_composer() {
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some(chat) = self.chats.iter().find(|c| c.id == id) else {
+            return;
+        };
+        if chat.read >= chat.latest || self.reads.pending.contains_key(&id) {
+            return;
+        }
+        if self.reads.suppressed.as_deref() == Some(id.as_str()) {
+            self.reads.suppressed = None;
+        }
+        self.reads.cancel();
+        self.push_read(id, chat.latest, false, cx);
+    }
+
+    pub(super) fn mark_chat_unread(&mut self, cx: &mut Context<Self>) {
+        if !self.has_composer() {
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some(chat) = self.chats.iter().find(|c| c.id == id) else {
+            return;
+        };
+        if chat.latest == 0 || self.reads.pending.contains_key(&id) {
+            return;
+        }
+        self.reads.suppressed = Some(id.clone());
+        self.reads.cancel();
+        if chat.read < chat.latest {
+            return;
+        }
+        let target = chat.latest.saturating_sub(1);
+        self.push_read(id, target, true, cx);
+    }
+
+    fn push_read(&mut self, id: String, through: u32, force_unread: bool, cx: &mut Context<Self>) {
         let backend = self.backend.clone().expect("live thread");
         let target = id.clone();
         let key = id.clone();
         let pending = Pending::start(
             cx,
             |tx| async move {
-                let _ = tx.try_send(backend.mark_read(&target, through).await);
+                let _ = tx.try_send(backend.mark_read(&target, through, force_unread).await);
             },
             |rx, cx| {
                 cx.spawn(async move |this, cx| {
                     if let Ok(result) = rx.recv().await {
                         let _ = this.update(cx, |s, cx| {
-                            s.finish_read(id, through, result.is_ok(), cx);
+                            s.finish_read(id, through, force_unread, result.is_ok(), cx);
                         });
                     }
                 })
@@ -143,11 +198,18 @@ impl Inbox {
         self.reads.pending.insert(key, pending);
     }
 
-    fn finish_read(&mut self, id: String, through: u32, accepted: bool, cx: &mut Context<Self>) {
+    fn finish_read(
+        &mut self,
+        id: String,
+        through: u32,
+        force_unread: bool,
+        accepted: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.reads.pending.remove(&id);
         self.reads.failed.remove(&id);
         if let Some(chat) = self.chats.iter_mut().find(|c| c.id == id)
-            && chat.read < through
+            && (force_unread || chat.read < through)
         {
             if accepted {
                 chat.read = through;
@@ -156,8 +218,19 @@ impl Inbox {
                 if self.selected.as_ref() == Some(&id) {
                     self.history.remeasure();
                 }
-                self.reads.accepted.insert(id, through);
+                if force_unread {
+                    self.reads.accepted.remove(&id);
+                    self.reads.accepted_unread.insert(id, through);
+                } else {
+                    self.reads.accepted_unread.remove(&id);
+                    self.reads.accepted.insert(id, through);
+                }
                 self.sort_chats();
+            } else if force_unread {
+                if self.reads.suppressed.as_deref() == Some(id.as_str()) {
+                    self.reads.suppressed = None;
+                }
+                self.reads.failed.insert(id, chat.latest);
             } else {
                 self.reads.failed.insert(id, through);
             }
@@ -201,9 +274,9 @@ mod tests {
                 s.chats[0].read = 2;
                 s.preview_attention();
                 assert_eq!(s.attention.count(&s.chats), 2);
-                s.finish_read("api".into(), 5, false, cx);
+                s.finish_read("api".into(), 5, false, false, cx);
                 assert_eq!(s.attention.count(&s.chats), 2);
-                s.finish_read("api".into(), 5, true, cx);
+                s.finish_read("api".into(), 5, false, true, cx);
                 assert_eq!(s.attention.count(&s.chats), 1);
                 assert_eq!(s.reads.accepted["api"], 5);
                 s
@@ -279,5 +352,61 @@ mod tests {
             assert_eq!(s.reads.failed.get("dead"), Some(&5));
             assert_eq!(s.chats[0].read, 1);
         });
+    }
+
+    #[gpui_kit::test]
+    fn mark_chat_unread_suppresses_dwell_until_manual_read_or_switch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{Backend, Inbox, Status};
+        use gpui_kit::{AppContext, base::Root, px, size};
+        cx.update(crate::init);
+        let mut view = None;
+        let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let entity = cx.new(|cx| {
+                let mut chats = crate::preview::conversations();
+                chats[0].read = 5;
+                chats[0].latest = 5;
+                let mut s = Inbox::new(chats, window, cx);
+                s.backend = Some(Backend("unused".into()));
+                s.selected = Some("api".into());
+                s.status = Status::Ready {
+                    thread_offline: false,
+                };
+                s.timeline.newest = 5;
+                s.history.set_follow_mode(super::FollowMode::Tail);
+                s
+            });
+            view = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.activate_window();
+            view.update(cx, |s, cx| {
+                s.mark_chat_unread(cx);
+                assert_eq!(s.reads.suppressed.as_deref(), Some("api"));
+                // Simulate accepted force_unread RPC moving read cursor back.
+                s.finish_read("api".into(), 4, true, true, cx);
+                assert_eq!(s.chats[0].read, 4);
+                assert!(s.read_target(window, cx).is_none());
+                // A stale inbox refresh before server echo must not revert the unread overlay.
+                s.chats[0].read = 5;
+                s.reads.reconcile(&mut s.chats, false);
+                assert_eq!(s.chats[0].read, 4);
+                assert!(s.reads.accepted_unread.contains_key("api"));
+                // Online confirmation retires the unread overlay.
+                s.chats[0].read = 4;
+                s.reads.reconcile(&mut s.chats, false);
+                assert!(!s.reads.accepted_unread.contains_key("api"));
+                // Manual mark_chat_read lifts suppression and pushes read.
+                s.mark_chat_read(cx);
+                assert!(s.reads.suppressed.is_none());
+                assert!(s.reads.pending.contains_key("api"));
+                s.finish_read("api".into(), 5, false, true, cx);
+                assert_eq!(s.chats[0].read, 5);
+            });
+        })
+        .unwrap();
     }
 }

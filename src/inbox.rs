@@ -16,7 +16,8 @@ mod composer;
 mod updates;
 
 use crate::{
-    FindChat, NextChat, PreviousChat, Refresh, backend::Backend, chat::Conversation, timing::Sample,
+    FindChat, FindNext, FindPrevious, NeedsMe, NextChat, NextUnread, PreviousChat, Refresh,
+    backend::Backend, chat::Conversation, timing::Sample,
 };
 use composer::Draft;
 use gpui_kit::{
@@ -201,6 +202,9 @@ impl Inbox {
         }
         self.picker = None;
         self.reads.failed.remove(&id);
+        if self.reads.suppressed.as_deref() != Some(id.as_str()) {
+            self.reads.suppressed = None;
+        }
         self.remember_position();
         let old = self.selected.replace(id.clone());
         if let Some(previous) = old.as_ref()
@@ -294,6 +298,24 @@ impl Inbox {
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
+        }
+    }
+
+    pub(super) fn step_unread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chats.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.chats.iter().position(|c| &c.id == id))
+            .unwrap_or(self.chats.len() - 1);
+        let len = self.chats.len();
+        if let Some(id) = (1..=len).find_map(|delta| {
+            let chat = &self.chats[(current + delta) % len];
+            self.settings.signals_unread(chat).then(|| chat.id.clone())
+        }) {
+            self.select(id, window, cx);
         }
     }
 
@@ -486,6 +508,7 @@ impl Render for Inbox {
         self.reveal_active = false;
         let theme = cx.theme();
         let view = div()
+            .relative()
             .size_full()
             .flex()
             .text_sm()
@@ -493,15 +516,37 @@ impl Render for Inbox {
             .text_color(theme.foreground)
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
-                if s.panel == Some(Panel::Commands)
-                    && matches!(e.keystroke.key.as_str(), "up" | "down")
-                {
-                    s.move_command(e.keystroke.key == "up", cx);
-                    cx.stop_propagation();
+                if e.keystroke.modifiers != Modifiers::default() {
+                    return;
                 }
-                if s.panel.is_some() && e.keystroke.key == "escape" {
-                    s.close_panel(window, cx);
+                let key = e.keystroke.key.as_str();
+                if s.panel == Some(Panel::Commands) && matches!(key, "up" | "down") {
+                    s.move_command(key == "up", cx);
                     cx.stop_propagation();
+                    return;
+                }
+                if s.panel == Some(Panel::Attention)
+                    && s.focus.is_focused(window)
+                    && s.attention_key(key, window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                if s.search.read(cx).focus_handle(cx).is_focused(window)
+                    && !matches!(s.panel, Some(Panel::Sections | Panel::Feeds))
+                    && matches!(key, "up" | "down")
+                {
+                    s.step(key == "up", window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && s.picker.is_none() {
+                    if s.panel.is_some() {
+                        s.close_panel(window, cx);
+                        cx.stop_propagation();
+                    } else if s.cancel_target(window, cx) {
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_action(cx.listener(Self::refresh))
@@ -514,6 +559,22 @@ impl Render for Inbox {
             .on_action(cx.listener(|inbox, _: &crate::FindMessage, window, cx| {
                 inbox.show_panel(Panel::Find, window, cx)
             }))
+            .on_action(cx.listener(|inbox, _: &FindNext, _, cx| {
+                if inbox.panel == Some(Panel::Find) {
+                    inbox.find_next(false, cx);
+                }
+            }))
+            .on_action(cx.listener(|inbox, _: &FindPrevious, _, cx| {
+                if inbox.panel == Some(Panel::Find) {
+                    inbox.find_next(true, cx);
+                }
+            }))
+            .on_action(cx.listener(|inbox, _: &NeedsMe, window, cx| {
+                inbox.show_panel(Panel::Attention, window, cx)
+            }))
+            .on_action(
+                cx.listener(|inbox, _: &NextUnread, window, cx| inbox.step_unread(window, cx)),
+            )
             .on_action(cx.listener(|inbox, _: &crate::Latest, _, cx| inbox.jump_latest(cx)))
             .on_action(cx.listener(|inbox, _: &FindChat, window, cx| {
                 if !matches!(inbox.panel, Some(Panel::Sections | Panel::Feeds)) {
@@ -526,7 +587,6 @@ impl Render for Inbox {
                 cx.listener(|inbox, _: &PreviousChat, window, cx| inbox.step(true, window, cx)),
             );
         let content = match self.panel {
-            Some(Panel::Commands) => view_panel.child(self.command_palette(cx)),
             Some(Panel::Attention) => view_panel.child(self.attention_panel(cx)),
             Some(Panel::Feeds) => view_panel.child(self.feed_editor(cx)),
             Some(Panel::Sections) => view_panel.child(self.section_editor(cx)),
@@ -548,7 +608,11 @@ impl Render for Inbox {
                 ),
             },
         };
-        let view = view.child(split.child(content));
+        let view = view
+            .child(split.child(content))
+            .when(self.panel == Some(Panel::Commands), |root| {
+                root.child(self.command_palette(cx))
+            });
         if self.confirm_quit && !self.has_pending_send() && !self.has_unsent_drafts(cx) {
             self.confirm_quit = false;
         }
@@ -641,6 +705,56 @@ mod tests {
             window.press("escape", cx);
             assert_eq!(window.find("thread").label(), Some("forge #api"));
             assert_eq!(history.logical_scroll_top().item_ix, initial.item_ix);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn quick_switcher_arrows_and_next_unread_navigation(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                for chat in &mut chats {
+                    chat.read = chat.latest;
+                }
+                chats[1].read = chats[1].latest.saturating_sub(1);
+                chats[2].read = chats[2].latest.saturating_sub(1);
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.selected = Some(inbox.chats[0].id.clone());
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        let ids: Vec<String> = cx.read_entity(&entity, |inbox, _| {
+            inbox.chats.iter().map(|c| c.id.clone()).collect()
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-k"
+                } else {
+                    "ctrl-k"
+                },
+                cx,
+            );
+            window.press("down", cx);
+            assert_eq!(entity.read(cx).selected.as_deref(), Some(ids[1].as_str()));
+            window.press("up", cx);
+            assert_eq!(entity.read(cx).selected.as_deref(), Some(ids[0].as_str()));
+            window.press("escape", cx);
+
+            // Alt+Shift+Down jumps between unread chats and wraps.
+            window.press("alt-shift-down", cx);
+            assert_eq!(entity.read(cx).selected.as_deref(), Some(ids[1].as_str()));
+            window.press("alt-shift-down", cx);
+            assert_eq!(entity.read(cx).selected.as_deref(), Some(ids[2].as_str()));
+            window.press("alt-shift-down", cx);
+            assert_eq!(entity.read(cx).selected.as_deref(), Some(ids[1].as_str()));
         })
         .unwrap();
     }

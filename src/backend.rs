@@ -10,8 +10,13 @@ use std::{path::PathBuf, time::Instant};
 pub struct Backend(pub PathBuf);
 
 impl Backend {
-    pub async fn mark_read(&self, id: &str, through: u32) -> Result<(), &'static str> {
-        rpc::mark_read(&self.0, id, through).await
+    pub async fn mark_read(
+        &self,
+        id: &str,
+        through: u32,
+        force_unread: bool,
+    ) -> Result<(), &'static str> {
+        rpc::mark_read(&self.0, id, through, force_unread).await
     }
 
     pub async fn listen(self, events: async_channel::Sender<Change>) -> Result<(), &'static str> {
