@@ -275,7 +275,7 @@ impl Attention {
 
     fn save(&mut self) {
         if !self.read_only && !self.uid.is_empty() && !cfg!(test) {
-            self.save_failed = crate::settings::save(&self.file(), &self.index).is_err();
+            self.save_failed = crate::settings::save_state(&self.file(), &self.index).is_err();
         }
     }
 
@@ -323,7 +323,7 @@ impl Inbox {
                 ..Default::default()
             };
             if !state.uid.is_empty() && !cfg!(test) {
-                match crate::settings::load(&state.file()) {
+                match crate::settings::load_state(&state.file()) {
                     Ok(index) => state.index = index,
                     Err(_) => state.read_only = true,
                 }

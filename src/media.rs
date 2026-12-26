@@ -66,6 +66,20 @@ fn gallery_metadata<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Gal
     }))
 }
 
+const EXTENSIONLESS_UPLOADS: &[&str] = &[
+    "dockerfile",
+    "makefile",
+    "justfile",
+    "containerfile",
+    "procfile",
+    "brewfile",
+    "gemfile",
+    "rakefile",
+    "vagrantfile",
+    "license",
+    "readme",
+];
+
 pub(crate) fn validate_upload(path: &std::path::Path) -> Result<(), &'static str> {
     if !path.is_absolute() || path.to_str().is_none() {
         return Err("Choose a local file with a UTF-8 path");
@@ -73,45 +87,56 @@ pub(crate) fn validate_upload(path: &std::path::Path) -> Result<(), &'static str
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if !matches!(
-        ext.as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "webp"
-            | "gif"
-            | "mp4"
-            | "webm"
-            | "mov"
-            | "txt"
-            | "md"
-            | "log"
-            | "diff"
-            | "patch"
-            | "json"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "csv"
-            | "xml"
-            | "html"
-            | "css"
-            | "js"
-            | "ts"
-            | "tsx"
-            | "rs"
-            | "go"
-            | "py"
-            | "sh"
-            | "sql"
-            | "pdf"
-            | "zip"
-            | "tar"
-            | "gz"
-            | "tgz"
-    ) {
+        .map(str::to_ascii_lowercase);
+    let allowed = match ext.as_deref() {
+        Some(ext) => matches!(
+            ext,
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "mp4"
+                | "webm"
+                | "mov"
+                | "txt"
+                | "md"
+                | "log"
+                | "diff"
+                | "patch"
+                | "json"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "csv"
+                | "xml"
+                | "html"
+                | "css"
+                | "js"
+                | "ts"
+                | "tsx"
+                | "rs"
+                | "go"
+                | "py"
+                | "sh"
+                | "sql"
+                | "pdf"
+                | "docx"
+                | "xlsx"
+                | "pptx"
+                | "zip"
+                | "tar"
+                | "gz"
+                | "tgz"
+        ),
+        None => path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                EXTENSIONLESS_UPLOADS.contains(&name.to_ascii_lowercase().as_str())
+            }),
+    };
+    if !allowed {
         return Err("Unsupported file type");
     }
     let info = path
@@ -730,6 +755,11 @@ mod tests {
             "data.json",
             "spec.pdf",
             "logs.zip",
+            "Dockerfile",
+            "Makefile",
+            "design.docx",
+            "metrics.xlsx",
+            "slides.pptx",
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, b"payload").unwrap();
@@ -738,6 +768,9 @@ mod tests {
         let bad = dir.path().join("installer.dmg");
         std::fs::write(&bad, b"payload").unwrap();
         assert!(validate_upload(&bad).is_err());
+        let bad_extless = dir.path().join("binary_blob");
+        std::fs::write(&bad_extless, b"payload").unwrap();
+        assert!(validate_upload(&bad_extless).is_err());
 
         assert_eq!(
             sanitize_filename("../../.secret.log", "attachment"),
@@ -762,6 +795,14 @@ mod tests {
         assert!(make("archive.zip", "application/zip").is_document());
         assert!(!make("archive.zip", "application/zip").can_open_externally());
         assert!(!make("run.sh", "text/x-shellscript").can_open_externally());
+        assert!(!make("Dockerfile", "text/plain").can_open_externally());
+        assert!(
+            !make(
+                "design.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            )
+            .can_open_externally()
+        );
         // Leading-dot filenames become extensionless after sanitization and stay Save-only.
         assert!(!make("..pdf", "application/pdf").can_open_externally());
         assert!(!make("...txt", "text/plain").can_open_externally());

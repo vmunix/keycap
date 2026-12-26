@@ -36,6 +36,7 @@ use std::time::Instant;
 
 enum Status {
     Preview,
+    Starting,
     Loading,
     Ready { thread_offline: bool },
     Failed(&'static str),
@@ -191,13 +192,34 @@ impl Inbox {
         }
     }
 
-    pub fn live(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn starting(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut inbox = Self::new(Vec::new(), window, cx);
-        inbox.timeline = history::Timeline::restore(Session::load());
-        inbox.backend = Some(backend);
-        inbox.status = Status::Loading;
-        inbox.connect(cx);
+        let session = if cfg!(test) {
+            Session::default()
+        } else {
+            Session::load()
+        };
+        inbox.timeline = history::Timeline::restore(session);
+        inbox.status = Status::Starting;
         inbox
+    }
+
+    pub fn attach_backend(
+        &mut self,
+        result: Result<Backend, &'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(backend) => {
+                self.backend = Some(backend);
+                self.status = Status::Loading;
+                self.connect(cx);
+            }
+            Err(error) => {
+                self.status = Status::Failed(error);
+            }
+        }
+        cx.notify();
     }
 
     fn open(&mut self, id: String, cx: &mut Context<Self>) {
@@ -244,7 +266,7 @@ impl Inbox {
     }
 
     fn refresh(&mut self, _: &Refresh, _window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.status, Status::Preview) {
+        if self.backend.is_some() && !matches!(self.status, Status::Preview | Status::Starting) {
             self.connect(cx);
             cx.notify();
         }
@@ -488,6 +510,7 @@ impl Inbox {
     fn notice(&self, chat: Option<&Conversation>) -> Option<&'static str> {
         match self.status {
             Status::Preview => None,
+            Status::Starting => Some("Starting Keybase service…"),
             Status::Failed(reason) if self.chats.is_empty() => Some(reason),
             Status::Loading if self.chats.is_empty() => Some("Loading inbox…"),
             _ if self.chats.is_empty() => Some("Your inbox is empty"),
@@ -790,6 +813,42 @@ mod tests {
             assert_eq!(entity.read(cx).selected.as_deref(), Some(ids[2].as_str()));
             window.press("alt-shift-down", cx);
             assert_eq!(entity.read(cx).selected.as_deref(), Some(ids[1].as_str()));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn starting_state_transitions_to_failed_or_loading(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| Inbox::starting(window, cx));
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                entity.read(cx).notice(None),
+                Some("Starting Keybase service…")
+            );
+            assert_eq!(entity.read(cx).connection_label(), "Starting service…");
+            assert!(window.try_find("refresh").is_none());
+            entity.update(cx, |inbox, cx| {
+                inbox.attach_backend(Err("Helper failed to start"), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(entity.read(cx).notice(None), Some("Helper failed to start"));
+            assert_eq!(entity.read(cx).connection_label(), "Service unavailable");
+            assert!(window.try_find("refresh").is_none());
+
+            entity.update(cx, |inbox, cx| {
+                inbox.attach_backend(Ok(super::Backend("unused".into())), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(entity.read(cx).notice(None), Some("Loading inbox…"));
+            assert!(window.try_find("refresh").is_some());
         })
         .unwrap();
     }

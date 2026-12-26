@@ -43,6 +43,42 @@ fn helper_next_to(exe: &Path) -> PathBuf {
         .with_file_name("keycap-service")
 }
 
+const SERVICE_ENV_ALLOWLIST: &[&str] = &[
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+const LOGIN_ENV_ALLOWLIST: &[&str] = &["LANG", "LC_CTYPE", "LC_ALL"];
+
+fn allowlisted_env(
+    mode: &str,
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    if !matches!(mode, "serve" | "login") {
+        return Vec::new();
+    }
+    let mut vars = Vec::new();
+    for &key in SERVICE_ENV_ALLOWLIST {
+        if let Some(val) = lookup(key).filter(|v| !v.is_empty()) {
+            vars.push((key, val));
+        }
+    }
+    if mode == "login" {
+        for &key in LOGIN_ENV_ALLOWLIST {
+            if let Some(val) = lookup(key).filter(|v| !v.is_empty()) {
+                vars.push((key, val));
+            }
+        }
+    }
+    vars
+}
+
 fn command(home: &Path, mode: &str, socket: &Path) -> Result<Command, &'static str> {
     // Packaged builds always use their own helper, even on the build machine.
     #[cfg(keycap_bundled)]
@@ -63,6 +99,9 @@ fn command(home: &Path, mode: &str, socket: &Path) -> Result<Command, &'static s
         .current_dir(home)
         .arg(mode)
         .arg(socket);
+    for (key, val) in allowlisted_env(mode, |k| std::env::var_os(k)) {
+        command.env(key, val);
+    }
     Ok(command)
 }
 
@@ -100,11 +139,34 @@ pub struct Service {
 }
 
 impl Service {
+    #[cfg(test)]
     pub fn start() -> Result<Self, &'static str> {
         Self::launch(Some(profile()?))
     }
 
-    fn launch(home: Option<PathBuf>) -> Result<Self, &'static str> {
+    pub fn spawn() -> Result<Self, &'static str> {
+        Self::spawn_in(Some(profile()?))
+    }
+
+    pub fn ready_watcher(&self) -> Result<UnixStream, &'static str> {
+        let watcher = self.control.try_clone().map_err(|_| TRANSPORT)?;
+        watcher
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .map_err(|_| TRANSPORT)?;
+        Ok(watcher)
+    }
+
+    pub fn wait_ready(watcher: &mut UnixStream) -> Result<(), &'static str> {
+        let mut ready = [0];
+        if watcher.read_exact(&mut ready).is_err() || ready != [1] {
+            return Err(
+                "Close any other Keycap instance. Run the Keycap executable in a terminal for details. To sign in, add --login.",
+            );
+        }
+        Ok(())
+    }
+
+    fn spawn_in(home: Option<PathBuf>) -> Result<Self, &'static str> {
         let runtime = runtime()?;
         let (mode, home) = match home.as_deref() {
             Some(home) => ("serve", home),
@@ -118,22 +180,17 @@ impl Service {
             .stdout(Stdio::null())
             .spawn()
             .map_err(|_| "Could not start the managed service.")?;
-        let mut service = Self {
+        Ok(Self {
             child,
             control,
             runtime,
-        };
-        // Go signals after binding a private listener and initializing the chat server.
-        service
-            .control
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .map_err(|_| TRANSPORT)?;
-        let mut ready = [0];
-        if service.control.read_exact(&mut ready).is_err() || ready != [1] {
-            return Err(
-                "Close any other Keycap instance. Run the Keycap executable in a terminal for details. To sign in, add --login.",
-            );
-        }
+        })
+    }
+
+    fn launch(home: Option<PathBuf>) -> Result<Self, &'static str> {
+        let service = Self::spawn_in(home)?;
+        let mut watcher = service.ready_watcher()?;
+        Self::wait_ready(&mut watcher)?;
         Ok(service)
     }
 
@@ -251,5 +308,38 @@ mod tests {
             helper_next_to(&link),
             fs::canonicalize(&bundle).unwrap().join("keycap-service")
         );
+    }
+
+    #[test]
+    fn env_allowlist_passes_proxy_certs_and_login_locale_only() {
+        use std::ffi::OsString;
+        let fake_env = |key: &str| match key {
+            "HTTPS_PROXY" => Some(OsString::from("http://proxy:8080")),
+            "SSL_CERT_FILE" => Some(OsString::from("/etc/ssl/corp.pem")),
+            "HTTP_PROXY" => Some(OsString::from("")),
+            "LANG" => Some(OsString::from("en_US.UTF-8")),
+            "LC_CTYPE" => Some(OsString::from("UTF-8")),
+            "KEYCAP_GITHUB_TOKEN" => Some(OsString::from("secret")),
+            _ => None,
+        };
+        let serve = allowlisted_env("serve", fake_env);
+        assert_eq!(
+            serve,
+            vec![
+                ("HTTPS_PROXY", OsString::from("http://proxy:8080")),
+                ("SSL_CERT_FILE", OsString::from("/etc/ssl/corp.pem")),
+            ]
+        );
+        let login = allowlisted_env("login", fake_env);
+        assert_eq!(
+            login,
+            vec![
+                ("HTTPS_PROXY", OsString::from("http://proxy:8080")),
+                ("SSL_CERT_FILE", OsString::from("/etc/ssl/corp.pem")),
+                ("LANG", OsString::from("en_US.UTF-8")),
+                ("LC_CTYPE", OsString::from("UTF-8")),
+            ]
+        );
+        assert!(allowlisted_env("check", fake_env).is_empty());
     }
 }

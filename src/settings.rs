@@ -153,9 +153,36 @@ fn directory() -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or(std::env::home_dir()?.join(".config"))
+        .or_else(|| std::env::home_dir().map(|h| h.join(".config")))?
         .join("keycap");
     Some(dir)
+}
+
+fn state_directory() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("KEYCAP_CONFIG_DIR").filter(|s| !s.is_empty()) {
+        return Some(path.into());
+    }
+    #[cfg(target_os = "macos")]
+    let dir = std::env::home_dir()?.join("Library/Application Support/Keycap");
+    #[cfg(not(target_os = "macos"))]
+    let dir = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|h| h.join(".local/state")))?
+        .join("keycap");
+    Some(dir)
+}
+
+fn save_bytes(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    use io::Write;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!(".{name}."))
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(dir)?;
+    file.write_all(bytes)?;
+    file.persist(dir.join(name)).map_err(|e| e.error)?;
+    Ok(())
 }
 
 fn load_from<T: serde::de::DeserializeOwned + Default>(dir: &Path, name: &str) -> io::Result<T> {
@@ -166,25 +193,46 @@ fn load_from<T: serde::de::DeserializeOwned + Default>(dir: &Path, name: &str) -
     }
 }
 
-pub(crate) fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> io::Result<T> {
-    let dir = directory().ok_or_else(|| io::Error::other("Missing configuration directory"))?;
-    load_from(&dir, name)
+fn load_state_from<T: serde::de::DeserializeOwned + Default>(
+    state_dir: &Path,
+    legacy_dir: Option<&Path>,
+    name: &str,
+) -> io::Result<T> {
+    match fs::read(state_dir.join(name)) {
+        Ok(bytes) => return Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        Err(_) => {}
+    }
+    if let Some(legacy) = legacy_dir
+        && legacy != state_dir
+    {
+        match fs::read(legacy.join(name)) {
+            Ok(bytes) => {
+                let value: T = serde_json::from_slice(&bytes)?;
+                if save_bytes(state_dir, name, &bytes).is_ok() {
+                    let _ = fs::remove_file(legacy.join(name));
+                }
+                return Ok(value);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(T::default())
+}
+
+pub(crate) fn load_state<T: serde::de::DeserializeOwned + Default>(name: &str) -> io::Result<T> {
+    let dir = state_directory().ok_or_else(|| io::Error::other("Missing state directory"))?;
+    let legacy = directory();
+    load_state_from(&dir, legacy.as_deref(), name)
 }
 
 fn save_to<T: Serialize>(dir: &Path, name: &str, data: &T) -> io::Result<()> {
-    use io::Write;
-    fs::create_dir_all(dir)?;
-    let mut file = tempfile::Builder::new()
-        .prefix(&format!(".{name}."))
-        .permissions(fs::Permissions::from_mode(0o600))
-        .tempfile_in(dir)?;
-    file.write_all(&serde_json::to_vec_pretty(data)?)?;
-    file.persist(dir.join(name)).map_err(|e| e.error)?;
-    Ok(())
+    save_bytes(dir, name, &serde_json::to_vec_pretty(data)?)
 }
 
-pub(crate) fn save<T: Serialize>(name: &str, data: &T) -> io::Result<()> {
-    let dir = directory().ok_or_else(|| io::Error::other("Missing configuration directory"))?;
+pub(crate) fn save_state<T: Serialize>(name: &str, data: &T) -> io::Result<()> {
+    let dir = state_directory().ok_or_else(|| io::Error::other("Missing state directory"))?;
     save_to(&dir, name, data)
 }
 
@@ -235,23 +283,29 @@ impl Settings {
 }
 
 impl Session {
-    fn load_from_dir(dir: &Path) -> Self {
-        let mut session: Self = load_from(dir, "session.json").unwrap_or_default();
-        if let Some(pos) = &mut session.position
+    fn sanitize(mut self) -> Self {
+        if let Some(pos) = &mut self.position
             && !pos.offset.is_finite()
         {
             pos.offset = 0.;
         }
-        session
+        self
+    }
+
+    #[cfg(test)]
+    fn load_from_dir(dir: &Path) -> Self {
+        load_from::<Self>(dir, "session.json")
+            .unwrap_or_default()
+            .sanitize()
     }
 
     pub fn load() -> Self {
-        directory()
-            .map(|dir| Self::load_from_dir(&dir))
+        load_state::<Self>("session.json")
             .unwrap_or_default()
+            .sanitize()
     }
     pub fn save(&self) {
-        if save("session.json", self).is_err() {
+        if save_state("session.json", self).is_err() {
             eprintln!("Could not save reading position");
         }
     }
@@ -344,5 +398,44 @@ mod tests {
         .unwrap();
         let sanitized = Session::load_from_dir(dir.path());
         assert_eq!(sanitized.position.unwrap().offset, 0.);
+    }
+
+    #[test]
+    fn state_load_migrates_from_legacy_config_dir_without_losing_corrupt_files() {
+        let legacy = tempfile::tempdir().unwrap();
+        let state_parent = tempfile::tempdir().unwrap();
+        let state = state_parent.path().join("nested/keycap");
+        let saved = Session {
+            chat: Some("abc".into()),
+            position: Some(Position {
+                message: 7,
+                offset: 1.5,
+            }),
+        };
+        save_to(legacy.path(), "session.json", &saved).unwrap();
+        let loaded: Session = load_state_from(&state, Some(legacy.path()), "session.json").unwrap();
+        assert_eq!(loaded.chat.as_deref(), Some("abc"));
+        assert!(state.join("session.json").exists());
+        assert!(!legacy.path().join("session.json").exists());
+
+        // State dir takes precedence when both exist.
+        let newer = Session {
+            chat: Some("newer".into()),
+            position: None,
+        };
+        save_to(&state, "session.json", &newer).unwrap();
+        save_to(legacy.path(), "session.json", &saved).unwrap();
+        let loaded: Session = load_state_from(&state, Some(legacy.path()), "session.json").unwrap();
+        assert_eq!(loaded.chat.as_deref(), Some("newer"));
+
+        // Corrupt legacy file returns Err and stays untouched.
+        fs::write(legacy.path().join("attention-1.json"), b"{bad").unwrap();
+        assert!(
+            load_state_from::<Session>(&state, Some(legacy.path()), "attention-1.json").is_err()
+        );
+        assert_eq!(
+            fs::read(legacy.path().join("attention-1.json")).unwrap(),
+            b"{bad"
+        );
     }
 }

@@ -146,6 +146,12 @@ impl Inbox {
         if matches!(self.status, Status::Preview) {
             return "Offline preview · Sample chats";
         }
+        if matches!(self.status, Status::Starting) {
+            return "Starting service…";
+        }
+        if self.backend.is_none() {
+            return "Service unavailable";
+        }
         if self.updates.listener.is_none() {
             if self.updates.listener_error == Some(crate::rpc::SERVICE_STOPPED) {
                 return crate::rpc::SERVICE_STOPPED;

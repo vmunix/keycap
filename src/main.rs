@@ -114,67 +114,40 @@ fn init(cx: &mut App) {
 fn main() {
     if let Err(error) = run() {
         eprintln!("{error}");
-        // A desktop launcher has no terminal for login or startup diagnostics.
-        if cfg!(keycap_bundled) && std::env::args_os().len() == 1 {
-            gpui_kit::application()
-                .with_assets(assets::Assets)
-                .with_quit_mode(QuitMode::LastWindowClosed)
-                .run(move |cx| {
-                    init(cx);
-                    cx.on_action(|_: &Quit, cx| cx.quit())
-                        .on_action(|_: &CloseWindow, cx| cx.quit());
-                    let bounds = Bounds::centered(None, size(px(520.), px(210.)), cx);
-                    let options = WindowOptions {
-                        app_id: Some(APP_ID.into()),
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        ..Default::default()
-                    };
-                    gpui_kit::open_window(options, cx, move |window, cx| {
-                        window.set_window_title("Keycap");
-                        cx.activate(true);
-                        cx.new(|_| StartupError(error))
-                    })
-                    .detach();
-                });
-        }
         std::process::exit(1);
     }
 }
 
-struct StartupError(&'static str);
-
-impl Render for StartupError {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child("Keycap could not start")
-            .child(self.0)
-    }
+enum ServiceSlot {
+    Starting,
+    Running(#[allow(dead_code)] rpc::service::Service),
+    Stopped,
 }
 
 fn run() -> Result<(), &'static str> {
     use backend::Backend;
+    use std::sync::{Arc, Mutex};
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let mut service = match args.as_slice() {
-        [] => Some(rpc::service::Service::start()?),
-        [arg] if arg == "--preview" => None,
+    let live = match args.as_slice() {
+        [] => true,
+        [arg] if arg == "--preview" => false,
         [arg] if arg == "--service-check" => return rpc::service::check(),
         [arg] if arg == "--login" => return rpc::service::login(),
         _ => return Err("Usage: keycap [--preview | --login | --service-check]"),
     };
-    let backend = service.as_ref().map(|helper| Backend(helper.path()));
+    let slot = live.then(|| Arc::new(Mutex::new(ServiceSlot::Starting)));
     gpui_kit::application()
         .with_assets(assets::Assets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             init(cx);
-            if service.is_some() {
+            if let Some(slot) = slot.clone() {
                 // macOS can terminate the process without unwinding run().
                 cx.on_app_quit(move |_| {
-                    let helper = service.take();
+                    let helper = {
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        std::mem::replace(&mut *guard, ServiceSlot::Stopped)
+                    };
                     async move { drop(helper) }
                 })
                 .detach();
@@ -193,13 +166,65 @@ fn run() -> Result<(), &'static str> {
                 window.set_window_title("Keycap");
                 cx.activate(true);
                 let inbox = cx.new(|cx| {
-                    let mut inbox = match backend {
-                        None => Inbox::new(preview::conversations(), window, cx),
-                        Some(backend) => Inbox::live(backend, window, cx),
+                    let mut inbox = if live {
+                        Inbox::starting(window, cx)
+                    } else {
+                        Inbox::new(preview::conversations(), window, cx)
                     };
                     inbox.load_settings(window, cx);
                     inbox
                 });
+                if let Some(slot) = slot {
+                    let weak = inbox.downgrade();
+                    cx.spawn(async move |cx| {
+                        let (tx, rx) = async_channel::bounded(1);
+                        std::thread::spawn(move || {
+                            let start = || -> Result<Backend, &'static str> {
+                                {
+                                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                    if matches!(*guard, ServiceSlot::Stopped) {
+                                        return Err("Keycap is shutting down.");
+                                    }
+                                }
+                                let service = rpc::service::Service::spawn()?;
+                                let path = service.path();
+                                let mut watcher = service.ready_watcher()?;
+                                {
+                                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                    if matches!(*guard, ServiceSlot::Stopped) {
+                                        drop(guard);
+                                        drop(service);
+                                        return Err("Keycap is shutting down.");
+                                    }
+                                    // Store before blocking on readiness so on_app_quit
+                                    // shuts down the child and deletes TempDir immediately.
+                                    *guard = ServiceSlot::Running(service);
+                                }
+                                if let Err(err) = rpc::service::Service::wait_ready(&mut watcher) {
+                                    let failed = {
+                                        let mut guard =
+                                            slot.lock().unwrap_or_else(|e| e.into_inner());
+                                        std::mem::replace(&mut *guard, ServiceSlot::Stopped)
+                                    };
+                                    drop(failed);
+                                    return Err(err);
+                                }
+                                Ok(Backend(path))
+                            };
+                            let result = start();
+                            if let Err(err) = result {
+                                eprintln!("{err}");
+                            }
+                            let _ = tx.send_blocking(result);
+                        });
+                        if let Ok(result) = rx.recv().await {
+                            let _ = weak.update(cx, |inbox, cx| {
+                                inbox.attach_backend(result, cx);
+                            });
+                        }
+                    })
+                    .detach();
+                }
                 // Closing the inbox also closes any remaining image windows.
                 let main = window.window_handle();
                 cx.on_window_closed(move |cx, id| {

@@ -778,7 +778,7 @@ impl Inbox {
                     .items_center()
                     .justify_between()
                     .child(self.connection_label())
-                    .when(!matches!(self.status, Status::Preview), |bar| {
+                    .when(self.backend.is_some(), |bar| {
                         bar.child(Button::new("refresh").small().label("Refresh").on_click(
                             cx.listener(|inbox, _, window, cx| inbox.refresh(&Refresh, window, cx)),
                         ))
