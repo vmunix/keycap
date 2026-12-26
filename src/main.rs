@@ -9,6 +9,7 @@ mod media;
 mod preview;
 mod rpc;
 mod settings;
+mod themes;
 mod timing;
 mod worker;
 
@@ -57,6 +58,7 @@ fn set_dock_icon() {
 
 fn init(cx: &mut App) {
     gpui_kit::init(cx);
+    themes::init(cx);
     let mac = cfg!(target_os = "macos");
     cx.bind_keys([
         KeyBinding::new(

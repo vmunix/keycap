@@ -1,0 +1,342 @@
+//! Built-in and user-supplied GPUI Kit themes.
+use gpui_kit::{
+    App, Global,
+    component::{ThemeConfig, ThemeMode, ThemeRegistry, ThemeSet},
+};
+use std::{fs, path::Path, rc::Rc};
+
+const BUILTIN_SETS: &[&str] = &[
+    include_str!("themes/catppuccin.json"),
+    include_str!("themes/tokyo-night.json"),
+    include_str!("themes/gruvbox.json"),
+    include_str!("themes/rose-pine.json"),
+    include_str!("themes/nord.json"),
+];
+
+pub struct ThemeCatalog {
+    default_light: Rc<ThemeConfig>,
+    default_dark: Rc<ThemeConfig>,
+    themes: Vec<Rc<ThemeConfig>>,
+    failed_files: Vec<(String, String)>,
+}
+
+impl Global for ThemeCatalog {}
+
+impl ThemeCatalog {
+    pub fn global(cx: &App) -> &Self {
+        cx.global::<Self>()
+    }
+
+    fn build(
+        default_light: Rc<ThemeConfig>,
+        default_dark: Rc<ThemeConfig>,
+        user_dir: Option<&Path>,
+    ) -> Self {
+        let mut default_light = default_light;
+        let mut default_dark = default_dark;
+        let mut themes = vec![default_light.clone(), default_dark.clone()];
+        let mut insert = |cfg: ThemeConfig| {
+            let rc = Rc::new(cfg);
+            if rc.mode == ThemeMode::Light && rc.name == default_light.name {
+                default_light = rc.clone();
+            } else if rc.mode == ThemeMode::Dark && rc.name == default_dark.name {
+                default_dark = rc.clone();
+            }
+            if let Some(slot) = themes
+                .iter_mut()
+                .find(|t| t.mode == rc.mode && t.name == rc.name)
+            {
+                *slot = rc;
+            } else {
+                themes.push(rc);
+            }
+        };
+        for raw in BUILTIN_SETS {
+            let set: ThemeSet = serde_json::from_str(raw).expect("valid built-in theme JSON");
+            for theme in set.themes {
+                insert(theme);
+            }
+        }
+        let mut failed_files = Vec::new();
+        if let Some(dir) = user_dir
+            && dir.is_dir()
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            let mut paths: Vec<_> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                        && !p.is_dir()
+                })
+                .collect();
+            paths.sort();
+            for path in paths {
+                let label = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("theme.json")
+                    .to_owned();
+                let parsed = fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| serde_json::from_str::<ThemeSet>(&s).map_err(|e| e.to_string()));
+                match parsed {
+                    Ok(set) => {
+                        for theme in set.themes {
+                            if !theme.name.trim().is_empty() {
+                                insert(theme);
+                            }
+                        }
+                    }
+                    Err(err) => failed_files.push((label, err)),
+                }
+            }
+        }
+        Self {
+            default_light,
+            default_dark,
+            themes,
+            failed_files,
+        }
+    }
+
+    pub fn names_for(&self, mode: ThemeMode) -> Vec<String> {
+        self.themes
+            .iter()
+            .filter(|t| t.mode == mode)
+            .map(|t| t.name.to_string())
+            .collect()
+    }
+
+    pub fn resolve(&self, mode: ThemeMode, requested: &str) -> Rc<ThemeConfig> {
+        if !requested.is_empty()
+            && let Some(found) = self
+                .themes
+                .iter()
+                .find(|t| t.mode == mode && t.name.as_ref() == requested)
+        {
+            return found.clone();
+        }
+        if mode.is_dark() {
+            self.default_dark.clone()
+        } else {
+            self.default_light.clone()
+        }
+    }
+
+    pub fn default_name(&self, mode: ThemeMode) -> &str {
+        if mode.is_dark() {
+            self.default_dark.name.as_ref()
+        } else {
+            self.default_light.name.as_ref()
+        }
+    }
+
+    pub fn failed_files(&self) -> &[(String, String)] {
+        &self.failed_files
+    }
+}
+
+pub fn init(cx: &mut App) {
+    let registry = ThemeRegistry::global(cx);
+    let default_light = registry.default_light_theme().clone();
+    let default_dark = registry.default_dark_theme().clone();
+    let user_dir = (!cfg!(test))
+        .then(crate::settings::themes_directory)
+        .flatten();
+    cx.set_global(ThemeCatalog::build(
+        default_light,
+        default_dark,
+        user_dir.as_deref(),
+    ));
+}
+
+pub fn reload(cx: &mut App) {
+    if cfg!(test) {
+        return;
+    }
+    let (default_light, default_dark) = {
+        let catalog = ThemeCatalog::global(cx);
+        (catalog.default_light.clone(), catalog.default_dark.clone())
+    };
+    let user_dir = crate::settings::themes_directory();
+    cx.set_global(ThemeCatalog::build(
+        default_light,
+        default_dark,
+        user_dir.as_deref(),
+    ));
+}
+
+pub fn open_folder() -> bool {
+    let Some(dir) = crate::settings::themes_directory() else {
+        return false;
+    };
+    if fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let Ok(dir) = fs::canonicalize(&dir) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("--")
+            .arg(&dir)
+            .env_remove("KEYCAP_GITHUB_TOKEN")
+            .env_remove("KEYCAP_LINEAR_API_KEY")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .env_remove("KEYCAP_GITHUB_TOKEN")
+            .env_remove("KEYCAP_LINEAR_API_KEY")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_builtin_themes_declare_only_known_color_keys() {
+        for raw in BUILTIN_SETS {
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            for theme in value["themes"].as_array().unwrap() {
+                let declared = theme["colors"].as_object().unwrap();
+                let config: ThemeConfig = serde_json::from_value(theme.clone()).unwrap();
+                let parsed = serde_json::to_value(&config.colors).unwrap();
+                let parsed = parsed.as_object().unwrap();
+                let mut unknown: Vec<_> = declared
+                    .keys()
+                    .filter(|k| parsed.get(k.as_str()).is_none_or(|v| v.is_null()))
+                    .map(String::as_str)
+                    .collect();
+                unknown.sort_unstable();
+                assert!(
+                    unknown.is_empty(),
+                    "{} declares unknown color keys: {unknown:?}",
+                    theme["name"]
+                );
+                assert!(
+                    config.highlight.is_some(),
+                    "{} should define highlight colors",
+                    theme["name"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn user_themes_load_override_and_report_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("custom.json"),
+            r##"{
+                "name": "Custom",
+                "themes": [
+                    {"name": "Midnight Custom", "mode": "dark", "colors": {"background": "#101218"}},
+                    {"name": "Catppuccin Mocha", "mode": "dark", "colors": {"background": "#111111"}},
+                    {"name": "Nord", "mode": "light", "colors": {"background": "#f8f9fb"}},
+                    {"name": "Default Dark", "mode": "dark", "colors": {"background": "#141414"}}
+                ]
+            }"##,
+        )
+        .unwrap();
+        fs::write(dir.path().join("broken.json"), "{ invalid").unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("missing-target.json"),
+            dir.path().join("dangling.json"),
+        )
+        .unwrap();
+
+        let default_light = Rc::new(
+            serde_json::from_str::<ThemeConfig>(
+                r#"{"name": "Default Light", "mode": "light", "is_default": true}"#,
+            )
+            .unwrap(),
+        );
+        let default_dark = Rc::new(
+            serde_json::from_str::<ThemeConfig>(
+                r#"{"name": "Default Dark", "mode": "dark", "is_default": true}"#,
+            )
+            .unwrap(),
+        );
+        let catalog = ThemeCatalog::build(default_light, default_dark, Some(dir.path()));
+        let dark_names = catalog.names_for(ThemeMode::Dark);
+        assert!(dark_names.iter().any(|n| n == "Catppuccin Mocha"));
+        assert!(dark_names.iter().any(|n| n == "Midnight Custom"));
+        // Cross-mode same-name theme ("Nord" light) must not overwrite dark "Nord".
+        assert!(dark_names.iter().any(|n| n == "Nord"));
+        assert!(
+            catalog
+                .names_for(ThemeMode::Light)
+                .iter()
+                .any(|n| n == "Nord")
+        );
+        assert_eq!(
+            catalog
+                .resolve(ThemeMode::Light, "Nord")
+                .colors
+                .background
+                .as_deref(),
+            Some("#f8f9fb")
+        );
+        assert_eq!(
+            catalog
+                .resolve(ThemeMode::Dark, "Nord")
+                .colors
+                .background
+                .as_deref(),
+            Some("#2e3440")
+        );
+        assert!(
+            catalog
+                .names_for(ThemeMode::Light)
+                .iter()
+                .any(|n| n == "Catppuccin Latte")
+        );
+        // User theme overrides built-in by name, including Default Dark.
+        let mocha = catalog.resolve(ThemeMode::Dark, "Catppuccin Mocha");
+        assert_eq!(mocha.colors.background.as_deref(), Some("#111111"));
+        assert_eq!(
+            catalog
+                .resolve(ThemeMode::Dark, "")
+                .colors
+                .background
+                .as_deref(),
+            Some("#141414")
+        );
+        // Mode mismatch or unknown name falls back to mode default.
+        assert_eq!(
+            catalog
+                .resolve(ThemeMode::Light, "Catppuccin Mocha")
+                .name
+                .as_ref(),
+            "Default Light"
+        );
+        assert_eq!(
+            catalog.resolve(ThemeMode::Dark, "Missing").name.as_ref(),
+            "Default Dark"
+        );
+        // Malformed JSON and dangling symlinks are both reported cleanly without aborting load.
+        let failed: Vec<&str> = catalog
+            .failed_files()
+            .iter()
+            .map(|(f, _)| f.as_str())
+            .collect();
+        assert_eq!(failed, vec!["broken.json", "dangling.json"]);
+    }
+}

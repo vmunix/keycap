@@ -6,7 +6,7 @@ use gpui_kit::component::{
     select::{SearchableVec, Select, SelectEvent, SelectState},
 };
 
-pub(in crate::inbox) type FontPicker = SelectState<SearchableVec<String>>;
+pub(in crate::inbox) type SelectPicker = SelectState<SearchableVec<String>>;
 const SYSTEM_FONT: &str = "System default";
 
 impl Settings {
@@ -46,6 +46,26 @@ impl Inbox {
             Appearance::Dark => ThemeMode::Dark,
             Appearance::Light => ThemeMode::Light,
         };
+        let (light_cfg, dark_cfg) = {
+            let catalog = crate::themes::ThemeCatalog::global(cx);
+            (
+                catalog.resolve(ThemeMode::Light, &self.settings.light_theme),
+                catalog.resolve(ThemeMode::Dark, &self.settings.dark_theme),
+            )
+        };
+        // Reset optional fields that Theme::apply_config only overwrites when Some,
+        // so switching away from a custom user theme leaves no stale overrides.
+        let defaults = Theme::default();
+        let theme = Theme::global_mut(cx);
+        theme.font_family = defaults.font_family;
+        theme.mono_font_family = defaults.mono_font_family;
+        theme.mono_font_size = defaults.mono_font_size;
+        theme.radius = defaults.radius;
+        theme.radius_lg = defaults.radius_lg;
+        theme.window_radius = defaults.window_radius;
+        theme.shadow = defaults.shadow;
+        theme.light_theme = light_cfg;
+        theme.dark_theme = dark_cfg;
         Theme::change(mode, Some(window), cx);
         self.apply_scale(cx);
     }
@@ -56,7 +76,71 @@ impl Inbox {
         Theme::update(cx, |theme| theme.font_size = base);
     }
 
-    pub(super) fn open_font_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_preferences_pickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::themes::reload(cx);
+        self.apply_theme(window, cx);
+        self.open_font_picker(window, cx);
+        self.open_theme_pickers(window, cx);
+    }
+
+    fn build_theme_picker(
+        &mut self,
+        mode: ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SelectPicker> {
+        let requested = if mode.is_dark() {
+            self.settings.dark_theme.as_str()
+        } else {
+            self.settings.light_theme.as_str()
+        };
+        let (names, selected) = {
+            let catalog = crate::themes::ThemeCatalog::global(cx);
+            (
+                catalog.names_for(mode),
+                catalog.resolve(mode, requested).name.to_string(),
+            )
+        };
+        let picker = cx.new(|cx| {
+            let mut state =
+                SelectPicker::new(SearchableVec::new(names), None, window, cx).searchable(true);
+            state.set_selected_value(&selected, window, cx);
+            state
+        });
+        cx.subscribe_in(
+            &picker,
+            window,
+            move |s, _, selection: &SelectEvent<SearchableVec<String>>, window, cx| {
+                let SelectEvent::Confirm(Some(name)) = selection else {
+                    return;
+                };
+                let default = crate::themes::ThemeCatalog::global(cx)
+                    .default_name(mode)
+                    .to_owned();
+                let stored = if *name == default {
+                    String::new()
+                } else {
+                    name.clone()
+                };
+                if mode.is_dark() {
+                    s.settings.dark_theme = stored;
+                } else {
+                    s.settings.light_theme = stored;
+                }
+                s.apply_theme(window, cx);
+                s.save_settings(cx);
+            },
+        )
+        .detach();
+        picker
+    }
+
+    fn open_theme_pickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.light_theme_picker = Some(self.build_theme_picker(ThemeMode::Light, window, cx));
+        self.dark_theme_picker = Some(self.build_theme_picker(ThemeMode::Dark, window, cx));
+    }
+
+    fn open_font_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut names = cx.text_system().all_font_names();
         names.insert(0, SYSTEM_FONT.to_owned());
         let name = if self.settings.font_family.is_empty() {
@@ -66,7 +150,7 @@ impl Inbox {
         };
         let picker = cx.new(|cx| {
             let mut state =
-                FontPicker::new(SearchableVec::new(names), None, window, cx).searchable(true);
+                SelectPicker::new(SearchableVec::new(names), None, window, cx).searchable(true);
             state.set_selected_value(&name, window, cx);
             state
         });
@@ -216,6 +300,39 @@ impl Inbox {
             .font_picker
             .as_ref()
             .expect("Preferences opens the font picker");
+        let light_picker = self
+            .light_theme_picker
+            .as_ref()
+            .expect("Preferences opens the light theme picker");
+        let dark_picker = self
+            .dark_theme_picker
+            .as_ref()
+            .expect("Preferences opens the dark theme picker");
+        let theme_row = |label: &'static str, id: &'static str, state: &Entity<SelectPicker>| {
+            div()
+                .id(id)
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_2()
+                .py_1()
+                .child(div().flex_1().child(label))
+                .child(
+                    div().w(relative(0.7)).max_w(rems(20.)).min_w_0().child(
+                        Select::new(state)
+                            .id((id, 0usize))
+                            .small()
+                            .search_placeholder("Search themes")
+                            .menu_max_h(px(230.)),
+                    ),
+                )
+        };
+        let themes_dir_hint = crate::settings::themes_directory()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "themes/".to_owned());
+        let failed_themes = crate::themes::ThemeCatalog::global(cx)
+            .failed_files()
+            .to_vec();
         let sample = div()
             .bg(theme.muted)
             .rounded_md()
@@ -242,10 +359,72 @@ impl Inbox {
                     .items_center()
                     .gap_2()
                     .py_1()
-                    .child(div().flex_1().child("Theme"))
+                    .child(div().flex_1().child("Mode"))
                     .child(theme_choice(Appearance::System, "System"))
                     .child(theme_choice(Appearance::Light, "Light"))
                     .child(theme_choice(Appearance::Dark, "Dark")),
+            )
+            .when(setting.appearance == Appearance::Light, |el| {
+                el.child(theme_row("Theme", "light-theme-select", light_picker))
+            })
+            .when(setting.appearance == Appearance::Dark, |el| {
+                el.child(theme_row("Theme", "dark-theme-select", dark_picker))
+            })
+            .when(setting.appearance == Appearance::System, |el| {
+                el.child(theme_row("Light theme", "light-theme-select", light_picker))
+                    .child(theme_row("Dark theme", "dark-theme-select", dark_picker))
+            })
+            .child(
+                div()
+                    .py_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(format!("Custom themes: {themes_dir_hint}")),
+                            )
+                            .child(
+                                Button::new("open-themes-folder")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Open folder")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.background_spawn(async {
+                                            crate::themes::open_folder();
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                Button::new("reload-themes")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Reload")
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        crate::themes::reload(cx);
+                                        s.open_theme_pickers(window, cx);
+                                        s.apply_theme(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .children(failed_themes.into_iter().map(|(file, err)| {
+                        div()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(format!("Could not load {file}: {err}"))
+                    })),
             )
             .child(stepper(
                 "UI scale",
@@ -436,15 +615,45 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click("settings", cx);
+            window.render_frame(cx);
+            // System mode shows both Light and Dark theme pickers.
+            assert!(window.try_find("light-theme-select").is_some());
+            assert!(window.try_find("dark-theme-select").is_some());
             window.click("Enter sends messages", cx);
             window.click("font-larger", cx);
             window.click("scale-up", cx);
             window.click("Dark", cx);
             window.render_frame(cx);
+            assert!(window.try_find("light-theme-select").is_none());
+            assert!(window.try_find("dark-theme-select").is_some());
             assert_eq!(window.rem_size(), px(17.6));
-            window.click("Light", cx);
+            // Selecting a named dark theme applies it and keeps UI scale intact.
+            let dark_picker = entity.read(cx).dark_theme_picker.as_ref().unwrap().clone();
+            dark_picker.update(cx, |_, cx| {
+                cx.emit(SelectEvent::<SearchableVec<String>>::Confirm(Some(
+                    "Catppuccin Mocha".into(),
+                )))
+            });
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(window.rem_size(), px(17.6));
+            assert_eq!(
+                gpui_kit::component::Theme::global(cx).theme_name().as_ref(),
+                "Catppuccin Mocha"
+            );
+            window.click("Light", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("light-theme-select").is_some());
+            assert!(window.try_find("dark-theme-select").is_none());
+            assert_eq!(window.rem_size(), px(17.6));
+            let light_picker = entity.read(cx).light_theme_picker.as_ref().unwrap().clone();
+            light_picker.update(cx, |_, cx| {
+                cx.emit(SelectEvent::<SearchableVec<String>>::Confirm(Some(
+                    "Catppuccin Latte".into(),
+                )))
+            });
             let picker = entity.read(cx).font_picker.as_ref().unwrap().clone();
             picker.update(cx, |_, cx| {
                 cx.emit(SelectEvent::<SearchableVec<String>>::Confirm(Some(
@@ -454,12 +663,26 @@ mod tests {
         })
         .unwrap();
         cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.rem_size(), px(17.6));
+            assert_eq!(
+                gpui_kit::component::Theme::global(cx).theme_name().as_ref(),
+                "Catppuccin Latte"
+            );
             let settings = &entity.read(cx).settings;
             let json = serde_json::to_string(settings).unwrap();
             let saved: Settings = serde_json::from_str(&json).unwrap();
             assert_eq!((saved.ui_scale, saved.font_size), (110, 15));
             assert!(!saved.enter_sends);
             assert_eq!(saved.font_family, "Example Sans");
+            assert_eq!(saved.dark_theme, "Catppuccin Mocha");
+            assert_eq!(saved.light_theme, "Catppuccin Latte");
+            let light_picker = entity.read(cx).light_theme_picker.as_ref().unwrap().clone();
+            light_picker.update(cx, |_, cx| {
+                cx.emit(SelectEvent::<SearchableVec<String>>::Confirm(Some(
+                    "Default Light".into(),
+                )))
+            });
             let picker = entity.read(cx).font_picker.as_ref().unwrap().clone();
             picker.update(cx, |_, cx| {
                 cx.emit(SelectEvent::<SearchableVec<String>>::Confirm(Some(
@@ -469,6 +692,9 @@ mod tests {
             window.click("close-panel", cx);
         })
         .unwrap();
-        cx.read(|cx| assert!(entity.read(cx).settings.font_family.is_empty()));
+        cx.read(|cx| {
+            assert!(entity.read(cx).settings.font_family.is_empty());
+            assert!(entity.read(cx).settings.light_theme.is_empty());
+        });
     }
 }

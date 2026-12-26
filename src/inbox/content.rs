@@ -6,12 +6,22 @@ use crate::{
 };
 use gpui_kit::{
     base::{SelectableText, TextView},
-    component::{ActiveTheme, InteractiveElementExt as _, Sizable, button::Button, label::Label},
+    component::{
+        ActiveTheme, InteractiveElementExt as _, Sizable,
+        button::Button,
+        highlighter::{HighlightTheme, SyntaxColors},
+        label::Label,
+    },
     prelude::*,
     *,
 };
-use std::{ops::Range, sync::LazyLock, time::Duration};
-use syntect::{easy::HighlightLines, highlighting::ThemeSet, util::LinesWithEndings};
+use std::{collections::HashMap, ops::Range, sync::Arc, sync::LazyLock, time::Duration};
+use syntect::{
+    easy::HighlightLines,
+    highlighting::ThemeSet,
+    parsing::{ParseState, Scope, ScopeStack},
+    util::LinesWithEndings,
+};
 
 type Highlights = Vec<(Range<usize>, HighlightStyle)>;
 
@@ -438,18 +448,28 @@ fn snippet(
     let copy = CopyButton { text: code.clone() };
     let dark = theme.is_dark();
     let matches = query.map(|q| find_ranges(source, q)).unwrap_or_default();
+    let active_cfg = if dark {
+        &theme.dark_theme
+    } else {
+        &theme.light_theme
+    };
     let content = if syntax && !patch && !language.is_empty() && source.len() <= 32 * 1024 {
         Syntax {
             code,
             language: language.clone(),
             dark,
+            theme_name: theme.theme_name().clone(),
+            highlight_theme: active_cfg
+                .highlight
+                .is_some()
+                .then(|| theme.highlight_theme.clone()),
             matches,
             highlight_color,
         }
         .into_any_element()
     } else {
         let base = if diffs && patch {
-            diff_styles(source, dark)
+            diff_styles(source, DiffColors::from_theme(theme))
         } else {
             Vec::new()
         };
@@ -496,7 +516,26 @@ fn snippet(
         )
 }
 
-fn diff_styles(source: &str, dark: bool) -> Highlights {
+#[derive(Clone, Copy)]
+struct DiffColors {
+    add: Hsla,
+    remove: Hsla,
+    hunk: Hsla,
+    header: Hsla,
+}
+
+impl DiffColors {
+    fn from_theme(theme: &gpui_kit::component::Theme) -> Self {
+        Self {
+            add: theme.green,
+            remove: theme.red,
+            hunk: theme.blue,
+            header: theme.muted_foreground,
+        }
+    }
+}
+
+fn diff_styles(source: &str, palette: DiffColors) -> Highlights {
     let mut start = 0;
     let mut spans = Vec::new();
     let mut in_hunk = false;
@@ -507,27 +546,26 @@ fn diff_styles(source: &str, dark: bool) -> Highlights {
         } else if line.starts_with("@@") {
             in_hunk = true;
         }
-        let colors = if !in_hunk
+        let color = if !in_hunk
             && (line.starts_with("+++ ")
                 || line.starts_with("--- ")
                 || line.starts_with("diff --git "))
         {
-            Some((0x57606a, 0x8b949e))
+            Some(palette.header)
         } else {
             match line.as_bytes()[0] {
-                b'+' => Some((0x116329, 0xacf2bd)),
-                b'-' => Some((0xa40e26, 0xffb3ad)),
-                b'@' if line.starts_with("@@") => Some((0x0550ae, 0x90c5ff)),
+                b'+' => Some(palette.add),
+                b'-' => Some(palette.remove),
+                b'@' if line.starts_with("@@") => Some(palette.hunk),
                 _ => None,
             }
         };
-        if let Some((light, night)) = colors {
-            let color: Hsla = rgb(if dark { night } else { light }).into();
+        if let Some(color) = color {
             spans.push((
                 start..end,
                 HighlightStyle {
                     color: Some(color),
-                    background_color: Some(color.opacity(0.10)),
+                    background_color: Some(color.opacity(0.12)),
                     ..Default::default()
                 },
             ));
@@ -537,11 +575,13 @@ fn diff_styles(source: &str, dark: bool) -> Highlights {
     spans
 }
 
-#[derive(IntoElement, Clone, PartialEq)]
+#[derive(IntoElement, Clone)]
 struct Syntax {
     code: SharedString,
     language: String,
     dark: bool,
+    theme_name: SharedString,
+    highlight_theme: Option<Arc<HighlightTheme>>,
     matches: Vec<Range<usize>>,
     highlight_color: Hsla,
 }
@@ -551,6 +591,8 @@ struct SyntaxKey {
     code: SharedString,
     language: String,
     dark: bool,
+    theme_name: SharedString,
+    highlight_theme: Option<Arc<HighlightTheme>>,
 }
 
 struct CachedSyntax {
@@ -567,6 +609,8 @@ impl RenderOnce for Syntax {
             code: self.code.clone(),
             language: self.language.clone(),
             dark: self.dark,
+            theme_name: self.theme_name.clone(),
+            highlight_theme: self.highlight_theme.clone(),
         };
         let state = window.use_state(cx, |_, _| None::<CachedSyntax>);
         if state.read(cx).as_ref().is_none_or(|s| s.input != key) {
@@ -600,9 +644,129 @@ impl RenderOnce for Syntax {
     }
 }
 
+fn semantic_scope_name(scope: Scope) -> Option<&'static str> {
+    semantic_scope_name_str(&scope.build_string())
+}
+
+fn semantic_scope_name_str(scope: &str) -> Option<&'static str> {
+    let is = |prefix: &str| {
+        scope == prefix
+            || scope
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('.'))
+    };
+    if is("meta.preprocessor") {
+        return Some("preproc");
+    }
+    if is("meta.mapping.key") {
+        return Some("property");
+    }
+    if is("punctuation.definition.string")
+        || is("punctuation.definition.comment")
+        || is("invalid")
+        || is("meta")
+        || is("source")
+        || is("text")
+    {
+        return None;
+    }
+    Some(
+        if is("comment.block.documentation") || is("comment.line.documentation") {
+            "comment.doc"
+        } else if is("comment") {
+            "comment"
+        } else if is("constant.character.escape") {
+            "string.escape"
+        } else if is("string.regexp") {
+            "string.regex"
+        } else if is("string") {
+            "string"
+        } else if is("constant.numeric") {
+            "number"
+        } else if is("constant.language.boolean") {
+            "boolean"
+        } else if is("constant") || is("support.constant") || is("entity.name.constant") {
+            "constant"
+        } else if is("keyword.operator") {
+            "operator"
+        } else if is("keyword.control.import") {
+            "preproc"
+        } else if is("keyword") || is("storage.modifier") {
+            "keyword"
+        } else if is("storage.type") {
+            let is_decl = scope.strip_prefix("storage.type.").is_some_and(|rest| {
+                rest.split('.').any(|seg| {
+                    matches!(
+                        seg,
+                        "class"
+                            | "enum"
+                            | "function"
+                            | "impl"
+                            | "interface"
+                            | "module"
+                            | "namespace"
+                            | "struct"
+                            | "trait"
+                            | "type"
+                            | "let"
+                            | "var"
+                            | "const"
+                    )
+                })
+            });
+            if is_decl { "keyword" } else { "type" }
+        } else if is("entity.name.function") || is("support.function") || is("variable.function") {
+            "function"
+        } else if is("entity.name.type")
+            || is("entity.name.class")
+            || is("entity.name.struct")
+            || is("entity.name.enum")
+            || is("entity.name.trait")
+            || is("entity.name.interface")
+            || is("entity.other.inherited-class")
+            || is("support.type")
+            || is("support.class")
+        {
+            "type"
+        } else if is("entity.name.tag") {
+            "tag"
+        } else if is("entity.other.attribute-name") {
+            "attribute"
+        } else if is("entity.name.label") {
+            "label"
+        } else if is("entity.name.section") || is("markup.heading") {
+            "title"
+        } else if is("variable.language") {
+            "variable.special"
+        } else if is("variable.other.member")
+            || is("variable.other.property")
+            || is("support.variable.property")
+        {
+            "property"
+        } else if is("variable") {
+            "variable"
+        } else if is("markup.bold") {
+            "emphasis.strong"
+        } else if is("markup.italic") {
+            "emphasis"
+        } else if is("markup.underline.link") {
+            "link_uri"
+        } else if is("markup.raw") {
+            "text.literal"
+        } else if is("punctuation.section") || is("punctuation.definition.block") {
+            "punctuation.bracket"
+        } else if is("punctuation.separator") || is("punctuation.terminator") {
+            "punctuation.delimiter"
+        } else if is("punctuation") {
+            "punctuation"
+        } else {
+            return None;
+        },
+    )
+}
+
 impl Syntax {
     fn highlight(&self) -> Highlights {
-        static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
         let set = syntaxes::syntax_set();
         let tag = match self.language.as_str() {
             "shell" | "bash" | "zsh" => "sh",
@@ -615,6 +779,60 @@ impl Syntax {
         let Some(syntax) = set.find_syntax_by_token(tag) else {
             return Vec::new();
         };
+        if let Some(theme) = &self.highlight_theme {
+            let colors = &theme.style.syntax;
+            if colors != &SyntaxColors::default() {
+                let mut parser = ParseState::new(syntax);
+                let mut scopes = ScopeStack::new();
+                let mut names = HashMap::<Scope, Option<&'static str>>::new();
+                let mut spans: Highlights = Vec::new();
+                let default_style = HighlightStyle {
+                    color: theme.style.editor_foreground,
+                    ..Default::default()
+                };
+                let mut push = |range: Range<usize>, scopes: &ScopeStack| {
+                    if range.is_empty() {
+                        return;
+                    }
+                    let style = scopes
+                        .scopes
+                        .iter()
+                        .rev()
+                        .find_map(|scope| {
+                            let name = *names
+                                .entry(*scope)
+                                .or_insert_with(|| semantic_scope_name(*scope));
+                            name.and_then(|n| colors.style(n))
+                        })
+                        .unwrap_or(default_style);
+                    match spans.last_mut() {
+                        Some((last, last_style))
+                            if last.end == range.start && *last_style == style =>
+                        {
+                            last.end = range.end;
+                        }
+                        _ => spans.push((range, style)),
+                    }
+                };
+                let mut offset = 0;
+                for line in LinesWithEndings::from(&self.code) {
+                    if let Ok(ops) = parser.parse_line(line, set) {
+                        let mut cursor = 0;
+                        for (index, op) in ops {
+                            push(offset + cursor..offset + index, &scopes);
+                            let _ = scopes.apply(&op);
+                            cursor = index;
+                        }
+                        push(offset + cursor..offset + line.len(), &scopes);
+                    } else {
+                        push(offset..offset + line.len(), &scopes);
+                    }
+                    offset += line.len();
+                }
+                return spans;
+            }
+        }
+        static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
         let theme = if self.dark {
             "base16-ocean.dark"
         } else {
@@ -702,15 +920,21 @@ mod tests {
 
     #[test]
     fn diff_preserves_context_and_utf8_offsets() {
+        let palette = super::DiffColors {
+            add: gpui_kit::rgb(0xa6e3a1).into(),
+            remove: gpui_kit::rgb(0xf38ba8).into(),
+            hunk: gpui_kit::rgb(0x89b4fa).into(),
+            header: gpui_kit::rgb(0xa6adc8).into(),
+        };
         let text = "@@ -1 +1 @@\n context\n-🔧 old\n+🎉 new";
-        let spans = diff_styles(text, true);
+        let spans = diff_styles(text, palette);
         assert_eq!(spans.len(), 3);
         assert_eq!(&text[spans[1].0.clone()], "-🔧 old");
         assert_eq!(&text[spans[2].0.clone()], "+🎉 new");
         assert_ne!(spans[1].1.color, spans[2].1.color);
 
         let headers = "--- a/file\n+++ b/file\n@@ -1 +1 @@\n--- sql comment\n+new";
-        let header_spans = diff_styles(headers, true);
+        let header_spans = diff_styles(headers, palette);
         assert_eq!(header_spans[0].1.color, header_spans[1].1.color);
         assert_ne!(header_spans[0].1.color, header_spans[3].1.color);
         assert_ne!(header_spans[1].1.color, header_spans[4].1.color);
@@ -722,6 +946,8 @@ mod tests {
             code: "fn main() {\n  let s = \"🪴\";\n}".into(),
             language: "rs".into(),
             dark: false,
+            theme_name: "Default Light".into(),
+            highlight_theme: None,
             matches: Vec::new(),
             highlight_color: gpui_kit::Hsla::default(),
         };
@@ -736,6 +962,83 @@ mod tests {
                 .windows(2)
                 .any(|parts| parts[0].1.color != parts[1].1.color)
         );
+    }
+
+    #[gpui_kit::test]
+    fn theme_highlight_colors_drive_syntax_highlighting(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(crate::init);
+        let highlight_theme = cx.update(|cx| {
+            let mocha = crate::themes::ThemeCatalog::global(cx)
+                .resolve(gpui_kit::component::ThemeMode::Dark, "Catppuccin Mocha");
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.dark_theme = mocha;
+            });
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            gpui_kit::component::Theme::global(cx)
+                .highlight_theme
+                .clone()
+        });
+        let code = "fn main() { let msg = \"hello\"; }";
+        let spans = Syntax {
+            code: code.into(),
+            language: "rs".into(),
+            dark: true,
+            theme_name: "Catppuccin Mocha".into(),
+            highlight_theme: Some(highlight_theme.clone()),
+            matches: Vec::new(),
+            highlight_color: gpui_kit::Hsla::default(),
+        }
+        .highlight();
+        let covered: String = spans.iter().map(|(r, _)| &code[r.clone()]).collect();
+        assert_eq!(covered, code);
+        let kw_color = highlight_theme.style.syntax.keyword.unwrap().color;
+        let str_color = highlight_theme.style.syntax.string.unwrap().color;
+        assert!(spans.iter().any(|(_, s)| s.color == kw_color));
+        assert!(spans.iter().any(|(_, s)| s.color == str_color));
+        // Switching to a minimal user theme with no highlight section must not reuse
+        // Mocha's highlight colors (snippet passes None and falls back to syntect).
+        let minimal: std::rc::Rc<gpui_kit::component::ThemeConfig> = serde_json::from_str(
+            r##"{"name": "Minimal Dark", "mode": "dark", "colors": {"background": "#101218"}}"##,
+        )
+        .unwrap();
+        let active_has_highlight = cx.update(|cx| {
+            gpui_kit::component::Theme::global_mut(cx).dark_theme = minimal;
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            gpui_kit::component::Theme::global(cx)
+                .dark_theme
+                .highlight
+                .is_some()
+        });
+        assert!(!active_has_highlight);
+    }
+
+    #[test]
+    fn semantic_scope_mapping_handles_storage_types_and_meta_scopes() {
+        assert_eq!(
+            super::semantic_scope_name_str("storage.type.primitive.rust"),
+            Some("type")
+        );
+        assert_eq!(
+            super::semantic_scope_name_str("storage.type.c"),
+            Some("type")
+        );
+        assert_eq!(
+            super::semantic_scope_name_str("storage.type.struct.rust"),
+            Some("keyword")
+        );
+        assert_eq!(
+            super::semantic_scope_name_str("storage.type.type.rust"),
+            Some("keyword")
+        );
+        assert_eq!(
+            super::semantic_scope_name_str("meta.preprocessor.c"),
+            Some("preproc")
+        );
+        assert_eq!(
+            super::semantic_scope_name_str("meta.mapping.key.yaml"),
+            Some("property")
+        );
+        assert_eq!(super::semantic_scope_name_str("meta.block.rust"), None);
     }
 
     #[test]
@@ -790,6 +1093,8 @@ mod tests {
                 code: sample.into(),
                 language: lang.into(),
                 dark: true,
+                theme_name: "Default Dark".into(),
+                highlight_theme: None,
                 matches: Vec::new(),
                 highlight_color: gpui_kit::Hsla::default(),
             };
@@ -813,6 +1118,8 @@ mod tests {
             code: tsx.into(),
             language: "tsx".into(),
             dark: true,
+            theme_name: "Default Dark".into(),
+            highlight_theme: None,
             matches: Vec::new(),
             highlight_color: gpui_kit::Hsla::default(),
         }

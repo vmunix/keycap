@@ -103,6 +103,10 @@ pub struct Settings {
     pub notify_needs_me_only: bool,
     pub mark_read: bool,
     pub appearance: Appearance,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub light_theme: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dark_theme: String,
     pub compact: bool,
     pub font_size: u8,
     pub enter_sends: bool,
@@ -142,6 +146,8 @@ impl Default for Settings {
             notify_needs_me_only: false,
             mark_read: true,
             appearance: Appearance::System,
+            light_theme: String::new(),
+            dark_theme: String::new(),
             compact: false,
             font_size: 14,
             enter_sends: true,
@@ -176,6 +182,10 @@ fn directory() -> Option<PathBuf> {
         .or_else(|| std::env::home_dir().map(|h| h.join(".config")))?
         .join("keycap");
     Some(dir)
+}
+
+pub fn themes_directory() -> Option<PathBuf> {
+    directory().map(|d| d.join("themes"))
 }
 
 fn state_directory() -> Option<PathBuf> {

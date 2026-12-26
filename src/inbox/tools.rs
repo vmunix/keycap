@@ -3,7 +3,7 @@ use crate::chat::Goal;
 use crate::settings::{ChatOrder, Grouping};
 use gpui_kit::component::Disableable;
 mod preferences;
-pub(super) use preferences::FontPicker;
+pub(super) use preferences::SelectPicker;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PanelKind {
@@ -330,7 +330,7 @@ impl Inbox {
                     .read_only
                     .then_some(crate::settings::SAVE_ERROR);
             }
-            self.open_font_picker(window, cx);
+            self.open_preferences_pickers(window, cx);
             self.focus.focus(window, cx)
         } else if panel == PanelKind::Attention {
             self.attention.selected = self
