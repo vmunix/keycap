@@ -820,7 +820,9 @@ fn right_click_opens_search_without_disturbing_a_draft(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-fn reactions_work_without_disturbing_reply_or_draft_sending(cx: &mut TestAppContext) {
+fn reactions_work_without_disturbing_reply_and_preserve_errors_and_quit_guard(
+    cx: &mut TestAppContext,
+) {
     cx.update(init);
     let (window, view) = fixture(cx);
     cx.update_window(window.into(), |_, window, cx| {
@@ -828,7 +830,7 @@ fn reactions_work_without_disturbing_reply_or_draft_sending(cx: &mut TestAppCont
         window.click("message-actions", cx);
         window.click("reply", cx);
         assert!(view.read(cx).drafts["api"].composing_response());
-        // Reaction chips and right-click picker stay enabled while composing a reply.
+        // Reaction chips stay enabled while composing a reply and do not occupy draft.sending.
         window
             .within(("message", 31usize))
             .click(("reaction", 0usize), cx);
@@ -838,6 +840,35 @@ fn reactions_work_without_disturbing_reply_or_draft_sending(cx: &mut TestAppCont
         );
         assert!(view.read(cx).drafts["api"].composing_response());
         assert!(view.read(cx).drafts["api"].sending.is_none());
+        // Quitting while a reaction is in flight still prompts for confirmation.
+        assert!(!view.update(cx, Inbox::can_close));
+        assert!(view.read(cx).confirm_quit);
+        // Clear the empty draft and switch chats before the synthetic reaction RPC fails.
+        view.update(cx, |s, cx| {
+            s.drafts.get_mut("api").unwrap().target = None;
+            s.drafts.get_mut("api").unwrap().replace("", window, cx);
+            s.select("builds".into(), window, cx);
+        });
+        assert!(!view.read(cx).drafts.contains_key("api"));
+    })
+    .unwrap();
+    // Wait for the failed reaction against the synthetic "unused" socket to settle.
+    for _ in 0..50 {
+        cx.run_until_parked();
+        if view.read_with(cx, |s, _| s.reactions.failed("api").is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(view.read(cx).reactions.pending_for("api").is_none());
+        assert!(view.read(cx).reactions.failed("api").is_some());
+        // Returning to the chat shows the dismissible error banner and clears it on Dismiss.
+        view.update(cx, |s, cx| s.select("api".into(), window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("dismiss-action-error").is_some());
+        window.click("dismiss-action-error", cx);
+        assert!(view.read(cx).reactions.failed("api").is_none());
     })
     .unwrap();
 }

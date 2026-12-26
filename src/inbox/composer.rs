@@ -108,10 +108,6 @@ impl Draft {
             .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
     }
 
-    pub(super) fn set_action_failure(&mut self, failure: Option<&'static str>) {
-        self.action_failure = failure;
-    }
-
     fn readonly(&self) -> bool {
         self.sending.is_some()
     }
@@ -394,7 +390,7 @@ impl Inbox {
     }
 
     pub(super) fn has_pending_send(&self) -> bool {
-        self.drafts.values().any(|draft| draft.sending.is_some())
+        self.drafts.values().any(|draft| draft.sending.is_some()) || self.reactions.has_pending()
     }
 
     pub(super) fn has_unsent_drafts(&self, cx: &App) -> bool {
@@ -483,39 +479,45 @@ impl Inbox {
             .when(draft.slash && !draft.editing(), |view| {
                 view.child("Keybase runs slash commands. Add a leading space to send this as text.")
             })
-            .when_some(draft.action_failure, |view, reason| {
-                let id = chat.id.clone();
-                let notice = if reason == UNCONFIRMED {
-                    "Action unconfirmed. Check the chat before trying again.".to_owned()
-                } else {
-                    format!("Message action failed. {reason}")
-                };
-                view.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(theme.danger)
-                                .child(notice),
-                        )
-                        .child(
-                            Button::new("dismiss-action-error")
-                                .small()
-                                .ghost()
-                                .label("Dismiss")
-                                .on_click(cx.listener(move |inbox, _, _, cx| {
-                                    if let Some(draft) = inbox.drafts.get_mut(&id) {
-                                        draft.action_failure = None;
+            .when_some(
+                draft
+                    .action_failure
+                    .or_else(|| self.reactions.failed(&chat.id)),
+                |view, reason| {
+                    let id = chat.id.clone();
+                    let notice = if reason == UNCONFIRMED {
+                        "Action unconfirmed. Check the chat before trying again.".to_owned()
+                    } else {
+                        format!("Message action failed. {reason}")
+                    };
+                    view.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(theme.danger)
+                                    .child(notice),
+                            )
+                            .child(
+                                Button::new("dismiss-action-error")
+                                    .small()
+                                    .ghost()
+                                    .label("Dismiss")
+                                    .on_click(cx.listener(move |inbox, _, _, cx| {
+                                        if let Some(draft) = inbox.drafts.get_mut(&id) {
+                                            draft.action_failure = None;
+                                        }
+                                        inbox.reactions.clear_failure(&id);
                                         cx.notify();
-                                    }
-                                })),
-                        ),
-                )
-            })
+                                    })),
+                            ),
+                    )
+                },
+            )
             .when_some(draft.failure, |view, reason| {
                 view.child(div().text_sm().text_color(theme.danger).child(reason))
             })

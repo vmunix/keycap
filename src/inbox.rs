@@ -46,13 +46,10 @@ pub(super) fn on_visible(
     action: impl FnOnce(&mut Inbox, &mut Context<Inbox>) + 'static,
 ) -> Canvas<()> {
     let this = cx.weak_entity();
-    let mut action = Some(action);
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
-            if bounds.intersects(&window.content_mask().bounds)
-                && let Some(action) = action.take()
-            {
+            if bounds.intersects(&window.content_mask().bounds) {
                 window.defer(cx, move |_, cx| {
                     let _ = this.update(cx, action);
                 });
@@ -287,7 +284,7 @@ impl Inbox {
     }
 
     pub(super) fn expand_if_collapsed(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(chat) = self.chats.iter().find(|c| c.id == id)
+        if let Some(chat) = self.chat(id)
             && self.settings.collapsed(chat)
         {
             if let Some(i) = self.settings.personal(id) {

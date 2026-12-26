@@ -53,9 +53,7 @@ impl Inbox {
             return;
         }
         let Some(message) = self
-            .chats
-            .iter()
-            .find(|c| c.id == id)
+            .chat(id)
             .and_then(|c| c.messages.iter().find(|m| m.id == target))
         else {
             return;
@@ -275,9 +273,7 @@ impl Inbox {
             return false;
         };
         let Some((msg_id, label, body)) = self
-            .chats
-            .iter()
-            .find(|c| c.id == id)
+            .chat(id)
             .and_then(|chat| {
                 chat.messages
                     .iter()
