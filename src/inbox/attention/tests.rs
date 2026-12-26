@@ -2,7 +2,6 @@ use super::{Backend, Hit, Inbox, Progress, Reason, Scan, Step};
 use crate::{init, preview};
 use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 use serde_json::json;
-use std::io::{Read, Write};
 
 #[test]
 fn identity_and_reason_are_explicit() {
@@ -109,9 +108,7 @@ fn scan(last: LastPage) -> Option<Vec<(u32, Hit)>> {
     let server = std::thread::spawn(move || {
         for page in 0..2 {
             let (mut peer, _) = listener.accept().unwrap();
-            let n: usize = rmp_serde::from_read(&mut peer).unwrap();
-            let mut frame = vec![0; n];
-            peer.read_exact(&mut frame).unwrap();
+            let frame = crate::rpc::read_test_frame(&mut peer);
             #[derive(serde::Deserialize)]
             struct Args {
                 query: serde_json::Value,
@@ -151,9 +148,7 @@ fn scan(last: LastPage) -> Option<Vec<(u32, Hit)>> {
             let offline = page == 1 && matches!(last, LastPage::Offline);
             let data = rmp_serde::to_vec(&json!([1,seq,null,{"offline":offline,"thread":thread}]))
                 .unwrap();
-            peer.write_all(&rmp_serde::to_vec(&data.len()).unwrap())
-                .unwrap();
-            peer.write_all(&data).unwrap();
+            crate::rpc::write_test_frame(&mut peer, &data);
         }
     });
     let mut scan = Scan::new("dead".into(), 4, 105, true);
@@ -357,14 +352,14 @@ fn show_hit_under_failed_status_keeps_target_position(cx: &mut TestAppContext) {
 
         // Search inside Quiet feeds panel must not close the panel on Enter or switch threads on Ctrl+Tab.
         view.update(cx, |inbox, cx| {
-            inbox.show_panel(crate::inbox::Panel::Feeds, window, cx);
+            inbox.show_panel(crate::inbox::PanelKind::Feeds, window, cx);
         });
         window.render_frame(cx);
         window.input("builds", cx);
         window.press("enter", cx);
         window.press("ctrl-tab", cx);
         let inbox = view.read(cx);
-        assert!(inbox.panel == Some(crate::inbox::Panel::Feeds));
+        assert!(inbox.panel_is(crate::inbox::PanelKind::Feeds));
         assert_eq!(inbox.selected.as_deref(), Some("api"));
     })
     .unwrap();
@@ -397,7 +392,7 @@ fn keyboard_triage_steps_dismisses_and_views(cx: &mut TestAppContext) {
             },
             cx,
         );
-        assert!(view.read(cx).panel == Some(crate::inbox::Panel::Attention));
+        assert!(view.read(cx).panel_is(crate::inbox::PanelKind::Attention));
         let first = view.read(cx).attention.selected.clone().unwrap();
         window.press("down", cx);
         let second = view.read(cx).attention.selected.clone().unwrap();
@@ -444,7 +439,7 @@ fn keyboard_triage_steps_dismisses_and_views(cx: &mut TestAppContext) {
                 .pending
                 .contains_key(&10)
         );
-        assert!(view.read(cx).panel == Some(crate::inbox::Panel::Attention));
+        assert!(view.read(cx).panel_is(crate::inbox::PanelKind::Attention));
         // Enter opens the next selected item and closes Needs me.
         window.press("enter", cx);
         assert!(view.read(cx).panel.is_none());

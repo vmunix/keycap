@@ -34,6 +34,13 @@ struct Status {
 }
 
 // Keybase frames are prefixed by a MessagePack integer, not a fixed-width length.
+async fn write_frame(stream: &mut Async<UnixStream>, frame: &[u8]) -> Result<(), &'static str> {
+    let prefix = rmp_serde::to_vec(&frame.len()).map_err(|_| INVALID)?;
+    stream.write_all(&prefix).await.map_err(|_| TRANSPORT)?;
+    stream.write_all(frame).await.map_err(|_| TRANSPORT)?;
+    Ok(())
+}
+
 async fn call<A: Serialize>(
     stream: &mut Async<UnixStream>,
     seq: u32,
@@ -41,9 +48,7 @@ async fn call<A: Serialize>(
     args: A,
 ) -> Result<Vec<u8>, &'static str> {
     let frame = rmp_serde::to_vec_named(&(0, seq, method, [args])).map_err(|_| INVALID)?;
-    let prefix = rmp_serde::to_vec(&frame.len()).map_err(|_| INVALID)?;
-    stream.write_all(&prefix).await.map_err(|_| TRANSPORT)?;
-    stream.write_all(&frame).await.map_err(|_| TRANSPORT)?;
+    write_frame(stream, &frame).await?;
     read_frame(stream).await
 }
 
@@ -566,10 +571,26 @@ pub async fn summaries(path: &Path, id: &str, ids: &[u32]) -> Result<Vec<Summary
 }
 
 #[cfg(test)]
+pub(crate) fn read_test_frame(stream: &mut impl std::io::Read) -> Vec<u8> {
+    let len: usize = rmp_serde::from_read(&mut *stream).unwrap();
+    let mut frame = vec![0; len];
+    stream.read_exact(&mut frame).unwrap();
+    frame
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_frame(stream: &mut impl std::io::Write, payload: &[u8]) {
+    stream
+        .write_all(&rmp_serde::to_vec(&payload.len()).unwrap())
+        .unwrap();
+    stream.write_all(payload).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use futures_lite::future::block_on;
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     #[test]
     fn pending_previews_fetch_only_requested_ids_and_hide_restricted_content() {
@@ -578,9 +599,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let server = std::thread::spawn(move || {
             let (mut peer, _) = listener.accept().unwrap();
-            let n: usize = rmp_serde::from_read(&mut peer).unwrap();
-            let mut bytes = vec![0; n];
-            peer.read_exact(&mut bytes).unwrap();
+            let bytes = read_test_frame(&mut peer);
             #[derive(Deserialize)]
             struct Args {
                 #[serde(rename = "conversationID")]
@@ -608,9 +627,7 @@ mod tests {
             ];
             let data =
                 rmp_serde::to_vec(&json!([1,seq,null,{"offline":false,"messages":rows}])).unwrap();
-            peer.write_all(&rmp_serde::to_vec(&data.len()).unwrap())
-                .unwrap();
-            peer.write_all(&data).unwrap();
+            write_test_frame(&mut peer, &data);
         });
         let result = block_on(summaries(&path, "dead", &[5, 101, 102, 103, 105]));
         server.join().unwrap();
@@ -768,9 +785,7 @@ mod tests {
                 query: serde_json::Value,
                 pagination: serde_json::Value,
             }
-            let len: u32 = rmp_serde::from_read(&mut service).unwrap();
-            let mut frame = vec![0; len as usize];
-            service.read_exact(&mut frame).unwrap();
+            let frame = read_test_frame(&mut service);
             let (kind, seq, method, [args]): (u8, u32, String, [Args; 1]) =
                 rmp_serde::from_slice(&frame).unwrap();
             assert_eq!((kind, seq), (0, 1));
@@ -794,10 +809,7 @@ mod tests {
                 ]}
             }]))
             .unwrap();
-            service
-                .write_all(&rmp_serde::to_vec(&response.len()).unwrap())
-                .unwrap();
-            service.write_all(&response).unwrap();
+            write_test_frame(&mut service, &response);
         });
         let mut bytes = block_on(thread(&mut client, "dead", &HistoryQuery::default())).unwrap();
         server.join().unwrap();

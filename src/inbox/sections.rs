@@ -82,9 +82,25 @@ impl Inbox {
             })
     }
 
+    fn section_state(&self) -> (Option<usize>, bool) {
+        match self.panel {
+            Some(Panel::Sections {
+                editing,
+                confirm_dissolve,
+            }) => (editing, confirm_dissolve),
+            _ => (None, false),
+        }
+    }
+
     fn edit_section(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        self.editing_section = index;
-        self.confirm_dissolve = false;
+        if let Some(Panel::Sections {
+            editing,
+            confirm_dissolve,
+        }) = &mut self.panel
+        {
+            *editing = index;
+            *confirm_dissolve = false;
+        }
         let name = index
             .map(|i| self.settings.sections[i].name.clone())
             .unwrap_or_default();
@@ -95,11 +111,12 @@ impl Inbox {
     }
 
     fn section_name(&self, cx: &App) -> Option<String> {
+        let (editing, _) = self.section_state();
         let name = self.tool_input.read(cx).value().trim().to_owned();
         (!name.is_empty()
             && name.chars().count() <= 40
             && !self.settings.sections.iter().enumerate().any(|(i, s)| {
-                if self.editing_section == Some(i) {
+                if editing == Some(i) {
                     s.name == name
                 } else {
                     s.name.to_lowercase() == name.to_lowercase()
@@ -112,9 +129,13 @@ impl Inbox {
         let Some(name) = self.section_name(cx) else {
             return;
         };
-        if let Some(i) = self.editing_section {
-            self.confirm_dissolve = false;
-            self.settings.sections[i].name = name;
+        if let Some(Panel::Sections {
+            editing: Some(i),
+            confirm_dissolve,
+        }) = &mut self.panel
+        {
+            *confirm_dissolve = false;
+            self.settings.sections[*i].name = name;
         } else {
             let index = self.settings.sections.len();
             self.settings.sections.push(Section {
@@ -127,7 +148,7 @@ impl Inbox {
     }
 
     pub(super) fn section_editor(&self, cx: &Context<Self>) -> impl IntoElement {
-        let editing = self.editing_section;
+        let (editing, confirm_dissolve) = self.section_state();
         let mut panel = div()
             .flex_1()
             .min_w_0()
@@ -203,15 +224,19 @@ impl Inbox {
                             Button::new("remove-section")
                                 .small()
                                 .ghost()
-                                .label(if self.confirm_dissolve {
+                                .label(if confirm_dissolve {
                                     "Confirm dissolve"
                                 } else {
                                     "Dissolve"
                                 })
                                 .tooltip("Return these chats to their default groups")
                                 .on_click(cx.listener(move |s, _, w, cx| {
-                                    if !s.confirm_dissolve {
-                                        s.confirm_dissolve = true;
+                                    if let Some(Panel::Sections {
+                                        confirm_dissolve, ..
+                                    }) = &mut s.panel
+                                        && !*confirm_dissolve
+                                    {
+                                        *confirm_dissolve = true;
                                         cx.notify();
                                         return;
                                     }

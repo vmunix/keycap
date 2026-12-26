@@ -11,7 +11,7 @@ mod sections;
 mod sidebar;
 mod tools;
 use crate::settings::{Session, Settings};
-use tools::Panel;
+use tools::{Panel, PanelKind};
 mod composer;
 mod updates;
 
@@ -41,6 +41,23 @@ enum Status {
     Failed(&'static str),
 }
 
+pub(super) fn on_visible(
+    cx: &Context<Inbox>,
+    action: impl FnOnce(&mut Inbox, &mut Context<Inbox>) + 'static,
+) -> Canvas<()> {
+    let this = cx.weak_entity();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            if bounds.intersects(&window.content_mask().bounds) {
+                window.defer(cx, move |_, cx| {
+                    let _ = this.update(cx, action);
+                });
+            }
+        },
+    )
+}
+
 pub struct Inbox {
     window_id: WindowId,
     backend: Option<Backend>,
@@ -50,6 +67,7 @@ pub struct Inbox {
     reads: reads::Reads,
     attention: attention::Attention,
     drafts: HashMap<String, Draft>,
+    reactions: reactions::Reactions,
     picker: Option<reactions::Picker>,
     frequent_reactions: Vec<String>,
     confirm_quit: bool,
@@ -65,15 +83,10 @@ pub struct Inbox {
     settings: Settings,
     font_picker: Option<Entity<tools::FontPicker>>,
     panel: Option<Panel>,
-    editing_section: Option<usize>,
-    confirm_dissolve: bool,
-    command_index: usize,
-    commands_scroll: ScrollHandle,
     preview_scroll: ScrollHandle,
     tool_input: Entity<InputState>,
     _tool_events: Subscription,
     find_hit: Option<u32>,
-    find_hits: Vec<usize>,
     settings_error: Option<&'static str>,
     chats: Vec<Conversation>,
     selected: Option<String>,
@@ -117,7 +130,7 @@ impl Inbox {
         });
         let changes = cx.subscribe_in(&search, window, |inbox, _, event, window, cx| match event {
             InputEvent::Change => {
-                if inbox.panel == Some(Panel::Find) {
+                if inbox.panel_is(PanelKind::Find) {
                     inbox.cancel_seek(cx);
                     inbox.panel = None;
                     inbox.find_hit = None;
@@ -126,7 +139,7 @@ impl Inbox {
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
-                if !matches!(inbox.panel, Some(Panel::Sections | Panel::Feeds))
+                if !matches!(inbox.panel, Some(Panel::Sections { .. } | Panel::Feeds))
                     && let Some(chat) = inbox.active_chat(cx)
                 {
                     inbox.select(chat.id.clone(), window, cx);
@@ -146,6 +159,7 @@ impl Inbox {
             reads: Default::default(),
             attention: Default::default(),
             drafts: HashMap::new(),
+            reactions: Default::default(),
             picker: None,
             frequent_reactions: Vec::new(),
             confirm_quit: false,
@@ -161,15 +175,10 @@ impl Inbox {
             settings,
             font_picker: None,
             panel: None,
-            editing_section: None,
-            confirm_dissolve: false,
-            command_index: 0,
-            commands_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
             tool_input,
             _tool_events: events,
             find_hit: None,
-            find_hits: Vec::new(),
             settings_error: None,
             chats,
             selected: None,
@@ -224,7 +233,7 @@ impl Inbox {
                 previous.messages.clear();
             }
             self.switch_thread(cx);
-        } else if self.panel == Some(Panel::Find) {
+        } else if self.panel_is(PanelKind::Find) {
             self.update_hits(cx);
         }
         self.reveal_active = true;
@@ -266,12 +275,16 @@ impl Inbox {
         matches.get(active).map(|&i| &self.chats[i])
     }
 
+    pub(super) fn chat(&self, id: &str) -> Option<&Conversation> {
+        self.chats.iter().find(|c| c.id == id)
+    }
+
     fn has_composer(&self) -> bool {
         self.backend.is_some()
     }
 
     pub(super) fn expand_if_collapsed(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(chat) = self.chats.iter().find(|c| c.id == id)
+        if let Some(chat) = self.chat(id)
             && self.settings.collapsed(chat)
         {
             if let Some(i) = self.settings.personal(id) {
@@ -340,7 +353,7 @@ impl Inbox {
             return;
         };
         if self.search.read(cx).focus_handle(cx).is_focused(window) {
-            if !matches!(self.panel, Some(Panel::Sections | Panel::Feeds)) {
+            if !matches!(self.panel, Some(Panel::Sections { .. } | Panel::Feeds)) {
                 self.open(id, cx);
             }
         } else {
@@ -427,7 +440,7 @@ impl Inbox {
                             })
                             .tooltip("Find messages in this chat")
                             .on_click(cx.listener(|inbox, _, window, cx| {
-                                inbox.show_panel(Panel::Find, window, cx)
+                                inbox.show_panel(PanelKind::Find, window, cx)
                             })),
                     )
                     .when(
@@ -447,7 +460,7 @@ impl Inbox {
                     ),
             )
             .when(
-                self.panel == Some(Panel::Find) && self.showing_thread(cx),
+                self.panel_is(PanelKind::Find) && self.showing_thread(cx),
                 |v| v.child(self.find_bar(chat, cx)),
             )
             .when_some(self.notice(Some(chat)), |view, text| {
@@ -493,7 +506,7 @@ impl Render for Inbox {
         let building = (!self.samples.is_empty()).then(Instant::now);
         self.finish_prepend(window, cx);
         self.check_dwell(window, cx);
-        if self.panel != Some(Panel::Attention) {
+        if !self.panel_is(PanelKind::Attention) {
             self.attention.close_summaries();
         }
         if self.has_composer()
@@ -520,12 +533,12 @@ impl Render for Inbox {
                     return;
                 }
                 let key = e.keystroke.key.as_str();
-                if s.panel == Some(Panel::Commands) && matches!(key, "up" | "down") {
+                if s.panel_is(PanelKind::Commands) && matches!(key, "up" | "down") {
                     s.move_command(key == "up", cx);
                     cx.stop_propagation();
                     return;
                 }
-                if s.panel == Some(Panel::Attention)
+                if s.panel_is(PanelKind::Attention)
                     && s.focus.is_focused(window)
                     && s.attention_key(key, window, cx)
                 {
@@ -533,7 +546,7 @@ impl Render for Inbox {
                     return;
                 }
                 if s.search.read(cx).focus_handle(cx).is_focused(window)
-                    && !matches!(s.panel, Some(Panel::Sections | Panel::Feeds))
+                    && !matches!(s.panel, Some(Panel::Sections { .. } | Panel::Feeds))
                     && matches!(key, "up" | "down")
                 {
                     s.step(key == "up", window, cx);
@@ -551,33 +564,33 @@ impl Render for Inbox {
             }))
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(|inbox, _: &crate::Commands, window, cx| {
-                inbox.show_panel(Panel::Commands, window, cx)
+                inbox.show_panel(PanelKind::Commands, window, cx)
             }))
             .on_action(cx.listener(|inbox, _: &crate::Preferences, window, cx| {
-                inbox.show_panel(Panel::Settings, window, cx)
+                inbox.show_panel(PanelKind::Settings, window, cx)
             }))
             .on_action(cx.listener(|inbox, _: &crate::FindMessage, window, cx| {
-                inbox.show_panel(Panel::Find, window, cx)
+                inbox.show_panel(PanelKind::Find, window, cx)
             }))
             .on_action(cx.listener(|inbox, _: &FindNext, _, cx| {
-                if inbox.panel == Some(Panel::Find) {
+                if inbox.panel_is(PanelKind::Find) {
                     inbox.find_next(false, cx);
                 }
             }))
             .on_action(cx.listener(|inbox, _: &FindPrevious, _, cx| {
-                if inbox.panel == Some(Panel::Find) {
+                if inbox.panel_is(PanelKind::Find) {
                     inbox.find_next(true, cx);
                 }
             }))
             .on_action(cx.listener(|inbox, _: &NeedsMe, window, cx| {
-                inbox.show_panel(Panel::Attention, window, cx)
+                inbox.show_panel(PanelKind::Attention, window, cx)
             }))
             .on_action(
                 cx.listener(|inbox, _: &NextUnread, window, cx| inbox.step_unread(window, cx)),
             )
             .on_action(cx.listener(|inbox, _: &crate::Latest, _, cx| inbox.jump_latest(cx)))
             .on_action(cx.listener(|inbox, _: &FindChat, window, cx| {
-                if !matches!(inbox.panel, Some(Panel::Sections | Panel::Feeds)) {
+                if !matches!(inbox.panel, Some(Panel::Sections { .. } | Panel::Feeds)) {
                     inbox.close_panel(window, cx);
                 }
                 inbox.search.read(cx).focus_handle(cx).focus(window, cx);
@@ -589,7 +602,7 @@ impl Render for Inbox {
         let content = match self.panel {
             Some(Panel::Attention) => view_panel.child(self.attention_panel(cx)),
             Some(Panel::Feeds) => view_panel.child(self.feed_editor(cx)),
-            Some(Panel::Sections) => view_panel.child(self.section_editor(cx)),
+            Some(Panel::Sections { .. }) => view_panel.child(self.section_editor(cx)),
             Some(Panel::Settings) => view_panel.child(self.preferences(cx)),
             _ => match active {
                 Some(i) => view_panel.child(self.thread(&self.chats[i], cx)),
@@ -610,7 +623,7 @@ impl Render for Inbox {
         };
         let view = view
             .child(split.child(content))
-            .when(self.panel == Some(Panel::Commands), |root| {
+            .when(self.panel_is(PanelKind::Commands), |root| {
                 root.child(self.command_palette(cx))
             });
         if self.confirm_quit && !self.has_pending_send() && !self.has_unsent_drafts(cx) {

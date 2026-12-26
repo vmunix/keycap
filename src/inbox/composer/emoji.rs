@@ -135,7 +135,7 @@ fn channel_trigger(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
 }
 
 fn mention_choices(inbox: &Inbox, chat_id: &str, query: &str) -> Vec<Choice> {
-    let Some(chat) = inbox.chats.iter().find(|c| c.id == chat_id) else {
+    let Some(chat) = inbox.chat(chat_id) else {
         return Vec::new();
     };
     let me = inbox.username.as_deref();
@@ -195,7 +195,7 @@ fn mention_choices(inbox: &Inbox, chat_id: &str, query: &str) -> Vec<Choice> {
 }
 
 fn channel_choices(inbox: &Inbox, chat_id: &str, query: &str) -> Vec<Choice> {
-    let Some(chat) = inbox.chats.iter().find(|c| c.id == chat_id) else {
+    let Some(chat) = inbox.chat(chat_id) else {
         return Vec::new();
     };
     if chat.kind != ChatKind::Channel {

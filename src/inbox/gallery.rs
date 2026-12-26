@@ -201,22 +201,12 @@ impl Inbox {
                     .child("Loading…")
             }
             None if item.auto(&self.settings) => {
-                let this = cx.weak_entity();
                 let id = chat.id.clone();
                 let key = item.clone();
                 frame = frame.child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, cx| {
-                            if bounds.intersects(&window.content_mask().bounds) {
-                                window.defer(cx, move |_, cx| {
-                                    let _ = this.update(cx, |s, cx| {
-                                        s.dispatch_media(&id, key, Intent::Auto, cx)
-                                    });
-                                });
-                            }
-                        },
-                    )
+                    super::on_visible(cx, move |s, cx| {
+                        s.dispatch_media(&id, key, Intent::Auto, cx)
+                    })
                     .size_full(),
                 );
             }

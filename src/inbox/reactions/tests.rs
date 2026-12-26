@@ -1,0 +1,874 @@
+use super::catalog::{CATALOG, CATEGORIES, COMMON, browse, glyph, results};
+use super::picker::{CELL, COLUMNS, MAX_ROWS};
+use crate::{
+    backend::Backend,
+    inbox::{Inbox, Status},
+    init, preview,
+};
+use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+
+#[test]
+fn service_catalog_maps_shortcodes_aliases_and_common_reactions() {
+    assert!(CATALOG.len() > 1500);
+    assert_eq!(glyph(":raised_hands:"), "🙌");
+    assert_eq!(glyph(":man-running:"), glyph(":runner:"));
+    assert_eq!(glyph(":custom:"), ":custom:");
+    assert!(
+        COMMON
+            .iter()
+            .all(|&code| CATALOG.iter().any(|e| e.code == code))
+    );
+    assert_eq!(results("Germany")[0].code, ":de:");
+    assert_eq!(results("running")[0].code, ":runner:");
+    assert_eq!(results("party popper")[0].code, ":tada:");
+    assert_eq!(results(":thumbsup:")[0].code, ":+1:");
+    assert_eq!(results("🚀")[0].code, ":rocket:");
+}
+
+#[test]
+fn every_supported_reaction_is_in_one_category() {
+    let mut expected = CATALOG
+        .iter()
+        .map(|e| e.code)
+        .filter(|code| !code.starts_with(":skin-tone-"))
+        .collect::<Vec<_>>();
+    let mut actual = Vec::new();
+    for &(group, _, _) in &CATEGORIES[1..] {
+        let entries = browse(group, &[]);
+        assert!(!entries.is_empty());
+        actual.extend(entries.iter().map(|e| e.code));
+    }
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn frequent_reactions_preserve_service_order_and_fill_one_grid() {
+    let frequent = [
+        ":man-running:",
+        ":heart:",
+        ":runner:",
+        ":custom:",
+        ":skin-tone-2:",
+        ":wave:",
+    ]
+    .map(String::from);
+    let choices = browse(None, &frequent);
+    let codes = choices.iter().map(|e| e.code).collect::<Vec<_>>();
+    assert_eq!(&codes[..4], &[":runner:", ":heart:", ":wave:", ":+1:"]);
+    assert_eq!(codes.len(), COLUMNS * MAX_ROWS);
+    assert_eq!(codes.iter().filter(|&&c| c == ":heart:").count(), 1);
+}
+
+#[test]
+fn common_phrases_rank_ahead_of_partial_matches_without_changing_shortcodes() {
+    for (query, expected) in [
+        ("LOL", ":joy:"),
+        ("lollipop", ":lollipop:"),
+        ("thanks", ":pray:"),
+        ("  thank   you ", ":pray:"),
+        ("thx", ":pray:"),
+        ("sounds_good", ":+1:"),
+        ("lgtm", ":+1:"),
+        ("ship it", ":rocket:"),
+        ("ship", ":ship:"),
+        ("mind blown", ":exploding_head:"),
+        ("high five", ":raised_hands:"),
+        ("love", ":heart:"),
+        ("jo", ":joy:"),
+        ("hands raised", ":raised_hands:"),
+    ] {
+        assert_eq!(results(query)[0].code, expected, "{query}");
+    }
+    assert_eq!(glyph(":lol:"), ":lol:");
+    assert!(results("not-an-emoji").is_empty());
+}
+
+fn fixture(cx: &mut TestAppContext) -> (gpui_kit::WindowHandle<Root>, gpui_kit::Entity<Inbox>) {
+    let mut entity = None;
+    let window = cx.open_window(size(px(800.), px(520.)), |window, cx| {
+        let view = cx.new(|cx| {
+            let mut inbox = Inbox::new(preview::conversations(), window, cx);
+            inbox.backend = Some(Backend("unused".into()));
+            inbox.settings.mark_read = false;
+            inbox.settings.enter_sends = true;
+            inbox.status = Status::Ready {
+                thread_offline: false,
+            };
+            inbox.selected = Some("api".into());
+            let msg = &mut inbox.chats[0].messages[0];
+            msg.id = 31;
+            msg.body = "React to this message".into();
+            msg.meta.text = true;
+            inbox.username = Some("sam".into());
+            msg.meta.reactions = vec![
+                (":man-running:".into(), vec!["sam".into()]),
+                (":runner:".into(), vec!["eli".into()]),
+            ];
+            inbox.history.reset(1);
+            inbox
+                .draft("api", window, cx)
+                .input
+                .update(cx, |i, cx| i.set_value("draft", window, cx));
+            inbox
+        });
+        entity = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    cx.update_window(window.into(), |_, w, _| w.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    (window, entity.unwrap())
+}
+
+#[gpui_kit::test]
+fn composer_picker_replaces_selection_and_restores_focus(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("composer", cx);
+        view.read(cx).drafts["api"]
+            .input
+            .clone()
+            .update(cx, |input, cx| {
+                input.set_value("👋 hello!", w, cx);
+                input.set_selected_range("👋 ".len().."👋 hello".len(), cx);
+            });
+        w.click("insert-emoji", cx);
+        assert!(w.find("emoji-picker").bounds().bottom() <= w.find("composer").bounds().top());
+        assert!(w.try_find("reaction-highlight").is_none());
+        w.input("thanks", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("emoji-picker").is_none());
+        let draft = &view.read(cx).drafts["api"];
+        assert!(draft.sending.is_none());
+        assert_eq!(draft.input.read(cx).value(), "👋 🙏!");
+        assert_eq!(draft.label(), Some("Draft"));
+        w.input(" again", cx);
+        assert_eq!(
+            view.read(cx).drafts["api"].input.read(cx).value(),
+            "👋 🙏 again!"
+        );
+        w.click("insert-emoji", cx);
+        w.click("insert-emoji", cx);
+        assert!(w.try_find("emoji-picker").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_completes_at_caret_without_sending(cx: &mut TestAppContext) {
+    cx.update(init);
+    for key in ["enter", "tab", "click"] {
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("composer", cx);
+            view.read(cx).drafts["api"]
+                .input
+                .clone()
+                .update(cx, |input, cx| {
+                    input.set_value("🚀  end", w, cx);
+                    let at = "🚀 ".len();
+                    input.set_selected_range(at..at, cx);
+                });
+            w.input(":lol", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(("emoji-suggestion", 0usize)).label(), Some(":joy:"));
+            assert!(
+                w.find("emoji-suggestions").bounds().bottom() <= w.find("composer").bounds().top()
+            );
+            if key == "click" {
+                w.click(("emoji-suggestion", 0usize), cx);
+            } else {
+                w.press(key, cx);
+            }
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let draft = &view.read(cx).drafts["api"];
+            assert!(draft.sending.is_none());
+            assert_eq!(draft.input.read(cx).value(), "🚀 😂 end", "{key}");
+            assert_eq!(draft.input.read(cx).cursor(), "🚀 😂".len());
+            assert!(w.try_find("emoji-suggestions").is_none());
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-z"
+                } else {
+                    "ctrl-z"
+                },
+                cx,
+            );
+            assert_eq!(
+                view.read(cx).drafts["api"].input.read(cx).value(),
+                "🚀 :lol end"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn composer_completion_allows_navigation_and_literal_text(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            cx,
+        );
+        w.input(":hea", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("down", cx);
+        assert_eq!(w.find(("emoji-suggestion", 1usize)).selected(), Some(true));
+        w.press("up", cx);
+        assert_eq!(w.find(("emoji-suggestion", 0usize)).selected(), Some(true));
+        w.press("escape", cx);
+        assert!(w.try_find("emoji-suggestions").is_none());
+        assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), ":hea");
+        w.input("r", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("emoji-suggestions").visible());
+        w.press("left", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("emoji-suggestions").is_none());
+        assert!(view.read(cx).drafts["api"].sending.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_completes_frequent_emoji_closed_shortcodes_mentions_and_channels(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.username = Some("you".into());
+            s.frequent_reactions = vec![":rocket:".into()];
+            s.chats[0].messages.push(crate::chat::Message {
+                id: 90,
+                author: "rachel".into(),
+                body: "hi".into(),
+                ..Default::default()
+            });
+            s.chats[0].messages.push(crate::chat::Message {
+                id: 91,
+                author: "maya (revoked device)".into(),
+                body: "hi".into(),
+                ..Default::default()
+            });
+            s.chats[0].messages.push(crate::chat::Message {
+                id: 92,
+                author: "Keybase".into(),
+                body: "notice".into(),
+                ..Default::default()
+            });
+            s.drafts.get_mut("api").unwrap().replace("", w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.input(":ro", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("emoji-suggestion", 0usize)).label(),
+            Some(":rocket:")
+        );
+        w.press("escape", cx);
+        view.update(cx, |s, cx| {
+            s.drafts.get_mut("api").unwrap().replace("", w, cx);
+        });
+        w.input(":wave", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.input(":", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), "👋");
+        // Prefix match @channel beats substring author match rachel.
+        w.input(" @ch", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("emoji-suggestion", 0usize)).label(),
+            Some("@channel")
+        );
+        view.update(cx, |s, cx| {
+            s.drafts.get_mut("api").unwrap().replace("", w, cx);
+        });
+        // "Keybase" system notices must not appear in @mention suggestions.
+        w.input("@keyb", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("emoji-suggestions").is_none());
+        view.update(cx, |s, cx| {
+            s.drafts.get_mut("api").unwrap().replace("", w, cx);
+        });
+        w.input("@ma", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(("emoji-suggestion", 0usize)).label(), Some("@maya"));
+        assert!(w.try_find(("emoji-suggestion", 1usize)).is_none());
+        w.press("tab", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), "@maya ");
+        w.input("#bu", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("emoji-suggestion", 0usize)).label(),
+            Some("#builds")
+        );
+        w.press("tab", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, _, cx| {
+        assert_eq!(
+            view.read(cx).drafts["api"].input.read(cx).value(),
+            "@maya #builds "
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_suggestions_follow_typing_and_clear_on_blur(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.settings.enter_sends = false;
+            s.drafts.get_mut("api").unwrap().replace("", w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.input(":", cx);
+    })
+    .unwrap();
+    for ch in ["t", "h", "u"] {
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            if ch != "u" {
+                assert!(w.try_find("emoji-suggestions").is_none());
+            }
+            w.input(ch, cx);
+        })
+        .unwrap();
+    }
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("emoji-suggestion", 0usize)).label(),
+            Some(":thumbsup:")
+        );
+        w.press("down", cx);
+        w.press("enter", cx);
+        assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), "👎");
+        w.input(" :wave", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("emoji-suggestions").visible());
+        w.press("shift-enter", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("emoji-suggestions").is_none());
+        assert_eq!(
+            view.read(cx).drafts["api"].input.read(cx).value(),
+            "👎 :wave\n"
+        );
+        w.input(":joy", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("emoji-suggestions").visible());
+        let search = view.read(cx).search.clone();
+        search.update(cx, |state, cx| state.focus(w, cx));
+
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("emoji-suggestions").is_none());
+        assert!(view.read(cx).drafts["api"].sending.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_new_ranking_waits_for_the_next_picker(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.right_click("reaction-target", cx);
+        assert_eq!(w.find(("emoji", 0usize)).label(), Some(":+1:"));
+        view.update(cx, |s, cx| {
+            s.frequent_reactions = vec![":wave:".into()];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find(("emoji", 0usize)).label(), Some(":+1:"));
+        w.press("escape", cx);
+        w.right_click("reaction-target", cx);
+        assert_eq!(w.find(("emoji", 0usize)).label(), Some(":wave:"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn category_navigation_search_and_clear(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.right_click("reaction-target", cx);
+        let initial = w.find("emoji-picker").bounds();
+        w.press("shift-tab", cx);
+        assert_eq!(w.find(("emoji-category", 9usize)).selected(), Some(true));
+        w.press("tab", cx);
+        assert_eq!(w.find(("emoji-category", 0usize)).selected(), Some(true));
+        w.press("right", cx);
+        w.click(("emoji-category", 1usize), cx);
+        assert_eq!(w.find("emoji-picker").bounds(), initial);
+        assert_eq!(w.find(("emoji", 0usize)).selected(), Some(true));
+        assert_eq!(w.find(("emoji", 0usize)).label(), Some(":grinning:"));
+        w.input("thanks", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(("emoji", 0usize)).label(), Some(":pray:"));
+        assert!(w.try_find(("emoji-category", 1usize)).is_none());
+        for _ in 0..6 {
+            w.press("backspace", cx);
+        }
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(("emoji-category", 1usize)).selected(), Some(true));
+        assert_eq!(w.find(("emoji", 0usize)).label(), Some(":grinning:"));
+        w.press("escape", cx);
+        assert!(view.read(cx).drafts["api"].sending.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn keyboard_and_mouse_dispatch_and_restore_the_draft(cx: &mut TestAppContext) {
+    cx.update(init);
+    for keyboard in [true, false] {
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("message-actions", cx);
+            window.click("more-reactions", cx);
+            window.input("running", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(("emoji", 0usize)).label(), Some(":runner:"));
+            if keyboard {
+                window.press("enter", cx);
+            } else {
+                window.click(("emoji", 0usize), cx);
+            }
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(view.read(cx).picker.is_none());
+            assert_eq!(
+                view.read(cx).reactions.pending_for("api"),
+                Some((31, ":man-running:"))
+            );
+            let draft = &view.read(cx).drafts["api"];
+            assert!(draft.sending.is_none());
+            assert!(draft.target.is_none());
+            assert_eq!(draft.input.read(cx).value(), "draft");
+            window.input("!", cx);
+            assert!(
+                view.read(cx).drafts["api"]
+                    .input
+                    .read(cx)
+                    .value()
+                    .contains('!')
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn reactions_stay_closer_to_their_message_than_the_next_line(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        view.update(cx, |s, _| {
+            let messages = &mut s.chats[0].messages;
+            messages[0].meta.quote = Some("Earlier message".into());
+            messages[1].id = 32;
+            messages[1].author = messages[0].author.clone();
+            messages[1].body = "Another thought".into();
+            s.history.reset(2);
+        });
+        for compact in [false, true] {
+            view.update(cx, |s, cx| {
+                s.settings.compact = compact;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let first = ("message", 31usize);
+            let quote = window.within(first).find("message-quote").bounds();
+            let body = window.within(first).find("reaction-target").bounds();
+            let chip = window.within(first).find(("reaction", 0usize)).bounds();
+            let next = window
+                .within(("message", 32usize))
+                .find("reaction-target")
+                .bounds();
+            assert!(quote.bottom() <= body.top());
+            assert_eq!(chip.left(), body.left());
+            assert!(chip.top() >= body.bottom());
+            assert!(chip.top() - body.bottom() < next.top() - chip.bottom());
+        }
+        window
+            .within(("message", 31usize))
+            .click(("reaction", 0usize), cx);
+        assert_eq!(
+            view.read(cx).reactions.pending_for("api"),
+            Some((31, ":man-running:"))
+        );
+        assert!(view.read(cx).drafts["api"].sending.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn scrolling_a_right_clicked_message_away_dismisses_the_picker(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.chats[0].messages[0].body = "Earlier text\n".repeat(50);
+            s.history.reset(5);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.within(("message", 4usize)).click("message-actions", cx);
+        w.within(("message", 5usize))
+            .right_click("reaction-target", cx);
+        assert!(w.find("emoji-picker").visible());
+        view.read(cx).history.scroll_to(Default::default());
+        w.render_frame(cx);
+        assert!(w.try_find("emoji-picker").is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert!(view.read(cx).picker.is_none()));
+}
+
+#[gpui_kit::test]
+fn picker_tracks_the_message_above_and_below_without_covering_it(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        view.update(cx, |s, cx| {
+            let messages = &mut s.chats[0].messages;
+            for (i, msg) in messages.iter_mut().enumerate() {
+                msg.id = i as u32 + 1;
+                msg.body = "Test message".into();
+            }
+            s.history.reset(messages.len());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        for id in [1usize, 3, 5] {
+            let row = ("message", id);
+            let text = w.within(row).find("reaction-target").bounds();
+            w.within(row).right_click("reaction-target", cx);
+            w.click(("emoji-category", 1usize), cx);
+            let target = w.within(row).find("reaction-highlight").bounds();
+            let picker = w.find("emoji-picker").bounds();
+            assert!(target.contains(&text.center()));
+            assert_eq!(picker.left(), text.left());
+            assert!(picker.top() >= px(8.) && picker.bottom() <= w.viewport_size().height - px(8.));
+            if target.center().y < w.viewport_size().height / 2. {
+                assert!(picker.top() > target.bottom(), "{picker:?} {target:?}");
+            } else {
+                assert!(picker.bottom() < target.top(), "{picker:?} {target:?}");
+            }
+            for _ in 0..MAX_ROWS {
+                w.press("down", cx);
+            }
+            let current = w.find(("emoji", COLUMNS * MAX_ROWS));
+            assert!(current.visible() && current.selected() == Some(true));
+            w.press("escape", cx);
+            assert!(w.try_find("reaction-highlight").is_none());
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn more_keeps_a_visible_target_clear_at_minimum_height(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.simulate_window_resize(window.into(), size(px(800.), px(440.)));
+    cx.update_window(window.into(), |_, w, cx| {
+        view.update(cx, |s, cx| {
+            let messages = &mut s.chats[0].messages;
+            messages[1].id = 32;
+            messages[1].author = "eli".into();
+            messages[1].body = "Next".into();
+            s.history.reset(2);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.within(("message", 31usize)).click("message-actions", cx);
+        w.click("more-reactions", cx);
+        let msg = w.find("reaction-highlight").bounds();
+        let picker = w.find("emoji-picker").bounds();
+        assert!(
+            picker.bottom() < msg.top() || picker.top() > msg.bottom(),
+            "{msg:?} {picker:?}"
+        );
+        let first = w.find(("emoji", 0usize)).bounds();
+        assert!(picker.contains(&first.center()));
+        assert!(
+            picker.bottom() <= w.viewport_size().height - px(7.),
+            "{picker:?}"
+        );
+        let search = w.find("emoji-search").bounds();
+        w.input("thanks", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("emoji-search").bounds(), search);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn picker_shrinks_for_one_result_and_expands_on_clear(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, _) = fixture(cx);
+    let (initial, search) = cx
+        .update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.right_click("reaction-target", cx);
+            let bounds = w.find("emoji-picker").bounds();
+            let search = w.find("emoji-search").bounds();
+            w.input("raised hands", cx);
+            (bounds, search)
+        })
+        .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let single = w.find("emoji-picker").bounds();
+        assert_eq!(w.find("emoji-search").bounds(), search);
+        assert!(initial.size.height - single.size.height >= px(CELL * (MAX_ROWS - 1) as f32));
+        assert_eq!(single.size.width, initial.size.width);
+        assert!(w.find(("emoji", 0usize)).visible());
+        assert!(w.try_find(("emoji", 1usize)).is_none());
+        w.input("zzz", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find(("emoji", 0usize)).is_none());
+        assert!(w.find("emoji-picker").bounds().size.height < initial.size.height);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            cx,
+        );
+        w.press("backspace", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("emoji-picker").bounds(), initial);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn right_click_opens_search_without_disturbing_a_draft(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer", cx);
+        window.click("reaction-target", cx);
+        assert!(window.try_find("emoji-picker").is_none());
+        let on_text =
+            gpui_kit::test::ClickOptions::new().with_offset(gpui_kit::point(px(15.), px(8.)));
+        window.click_with_options("reaction-target", on_text.with_count(2), cx);
+        assert!(window.try_find("emoji-picker").is_none());
+        assert_eq!(
+            gpui_kit::base::TextSelection::selected_text(window, cx),
+            "React"
+        );
+        window.click_with_options(
+            "reaction-target",
+            on_text.with_button(gpui_kit::MouseButton::Right),
+            cx,
+        );
+        assert!(window.find("emoji-picker").visible());
+        #[cfg(target_os = "macos")]
+        assert!(window.is_action_available(&crate::CloseWindow, cx));
+        assert_eq!(
+            view.read(cx).picker.as_ref().unwrap().origin.message(),
+            Some(31)
+        );
+        window.press("right", cx);
+        assert_eq!(window.find(("emoji", 1usize)).selected(), Some(true));
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.input("raised hands", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("emoji", 0usize)).label(),
+            Some(":raised_hands:")
+        );
+        window.press("escape", cx);
+        assert!(window.try_find("emoji-picker").is_none());
+        assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), "draft");
+        window.input("!", cx);
+        assert!(
+            view.read(cx).drafts["api"]
+                .input
+                .read(cx)
+                .value()
+                .contains('!')
+        );
+        window.click("message-actions", cx);
+        window.click("more-reactions", cx);
+        assert!(window.find("emoji-picker").visible());
+        window.click("search", cx);
+        window.input("api", cx);
+        assert_eq!(view.read(cx).search.read(cx).value(), "api");
+        assert!(window.try_find("emoji-picker").is_none());
+        window.click("more-reactions", cx);
+        view.update(cx, |s, _| s.chats[0].messages[0].id = 32);
+        window.click(("emoji", 0usize), cx);
+        assert!(view.read(cx).picker.is_none());
+        assert!(view.read(cx).drafts["api"].sending.is_none());
+        assert!(view.read(cx).reactions.pending_for("api").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn reactions_work_without_disturbing_reply_and_preserve_errors_and_quit_guard(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("message-actions", cx);
+        window.click("reply", cx);
+        assert!(view.read(cx).drafts["api"].composing_response());
+        // Reaction chips stay enabled while composing a reply and do not occupy draft.sending.
+        window
+            .within(("message", 31usize))
+            .click(("reaction", 0usize), cx);
+        assert_eq!(
+            view.read(cx).reactions.pending_for("api"),
+            Some((31, ":man-running:"))
+        );
+        assert!(view.read(cx).drafts["api"].composing_response());
+        assert!(view.read(cx).drafts["api"].sending.is_none());
+        // Quitting while a reaction is in flight still prompts for confirmation.
+        assert!(!view.update(cx, Inbox::can_close));
+        assert!(view.read(cx).confirm_quit);
+        // Clear the empty draft and switch chats before the synthetic reaction RPC fails.
+        view.update(cx, |s, cx| {
+            s.drafts.get_mut("api").unwrap().target = None;
+            s.drafts.get_mut("api").unwrap().replace("", window, cx);
+            s.select("builds".into(), window, cx);
+        });
+        assert!(!view.read(cx).drafts.contains_key("api"));
+    })
+    .unwrap();
+    // Wait for the failed reaction against the synthetic "unused" socket to settle.
+    for _ in 0..50 {
+        cx.run_until_parked();
+        if view.read_with(cx, |s, _| s.reactions.failed("api").is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(view.read(cx).reactions.pending_for("api").is_none());
+        assert!(view.read(cx).reactions.failed("api").is_some());
+        // Returning to the chat shows the dismissible error banner and clears it on Dismiss.
+        view.update(cx, |s, cx| s.select("api".into(), window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("dismiss-action-error").is_some());
+        window.click("dismiss-action-error", cx);
+        assert!(view.read(cx).reactions.failed("api").is_none());
+    })
+    .unwrap();
+}

@@ -19,18 +19,13 @@ use gpui_kit::{
     *,
 };
 
-pub(super) struct Sending {
-    _task: Pending,
-    pub(super) reaction: Option<(u32, String)>,
-}
-
 pub(super) struct Draft {
     pub(super) input: Entity<TextareaState>,
     _submit: Subscription,
     _caret: Subscription,
     completion: Option<emoji::Completion>,
     enter_sends: bool,
-    pub(super) sending: Option<Sending>,
+    pub(super) sending: Option<Pending>,
     pub(super) target: Option<Target>,
     failure: Option<&'static str>,
     action_failure: Option<&'static str>,
@@ -114,7 +109,7 @@ impl Draft {
     }
 
     fn readonly(&self) -> bool {
-        self.sending.as_ref().is_some_and(|s| s.reaction.is_none())
+        self.sending.is_some()
     }
 
     pub(super) fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut App) {
@@ -351,13 +346,6 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let reaction = match &request {
-            Request::Action {
-                action: crate::actions::Action::React(message, code),
-                ..
-            } => Some((*message, code.clone())),
-            _ => None,
-        };
         let uploading = matches!(request, Request::Upload { .. });
         let sample = Sample::start(&request);
         let draft = self.drafts.get_mut(id).unwrap();
@@ -397,15 +385,12 @@ impl Inbox {
             },
         );
         draft.completion = None;
-        draft.sending = Some(Sending {
-            _task: task,
-            reaction,
-        });
+        draft.sending = Some(task);
         cx.notify();
     }
 
     pub(super) fn has_pending_send(&self) -> bool {
-        self.drafts.values().any(|draft| draft.sending.is_some())
+        self.drafts.values().any(|draft| draft.sending.is_some()) || self.reactions.has_pending()
     }
 
     pub(super) fn has_unsent_drafts(&self, cx: &App) -> bool {
@@ -494,39 +479,45 @@ impl Inbox {
             .when(draft.slash && !draft.editing(), |view| {
                 view.child("Keybase runs slash commands. Add a leading space to send this as text.")
             })
-            .when_some(draft.action_failure, |view, reason| {
-                let id = chat.id.clone();
-                let notice = if reason == UNCONFIRMED {
-                    "Action unconfirmed. Check the chat before trying again.".to_owned()
-                } else {
-                    format!("Message action failed. {reason}")
-                };
-                view.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(theme.danger)
-                                .child(notice),
-                        )
-                        .child(
-                            Button::new("dismiss-action-error")
-                                .small()
-                                .ghost()
-                                .label("Dismiss")
-                                .on_click(cx.listener(move |inbox, _, _, cx| {
-                                    if let Some(draft) = inbox.drafts.get_mut(&id) {
-                                        draft.action_failure = None;
+            .when_some(
+                draft
+                    .action_failure
+                    .or_else(|| self.reactions.failed(&chat.id)),
+                |view, reason| {
+                    let id = chat.id.clone();
+                    let notice = if reason == UNCONFIRMED {
+                        "Action unconfirmed. Check the chat before trying again.".to_owned()
+                    } else {
+                        format!("Message action failed. {reason}")
+                    };
+                    view.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(theme.danger)
+                                    .child(notice),
+                            )
+                            .child(
+                                Button::new("dismiss-action-error")
+                                    .small()
+                                    .ghost()
+                                    .label("Dismiss")
+                                    .on_click(cx.listener(move |inbox, _, _, cx| {
+                                        if let Some(draft) = inbox.drafts.get_mut(&id) {
+                                            draft.action_failure = None;
+                                        }
+                                        inbox.reactions.clear_failure(&id);
                                         cx.notify();
-                                    }
-                                })),
-                        ),
-                )
-            })
+                                    })),
+                            ),
+                    )
+                },
+            )
             .when_some(draft.failure, |view, reason| {
                 view.child(div().text_sm().text_color(theme.danger).child(reason))
             })
