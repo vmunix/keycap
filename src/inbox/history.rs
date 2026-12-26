@@ -87,7 +87,7 @@ impl Inbox {
         let Some(id) = self.selected.as_ref() else {
             return;
         };
-        let Some(chat) = self.chats.iter().find(|c| &c.id == id) else {
+        let Some(chat) = self.chat(id) else {
             return;
         };
         if chat.messages.is_empty() {
@@ -118,7 +118,9 @@ impl Inbox {
         self.timeline.seek = None;
         self.timeline.older_error = false;
         self.find_hit = None;
-        self.find_hits.clear();
+        if let Some(Panel::Find { hits }) = &mut self.panel {
+            hits.clear();
+        }
         self.sync_media(cx);
         let Some(id) = self.selected.clone() else {
             return;
@@ -300,7 +302,7 @@ impl Inbox {
     }
 
     pub(super) fn jump_to_message(&mut self, id: &str, target: u32, cx: &mut Context<Self>) {
-        let Some(chat) = self.chats.iter().find(|c| c.id == id) else {
+        let Some(chat) = self.chat(id) else {
             return;
         };
         if let Some(i) = chat.messages.iter().position(|m| m.id == target) {
@@ -739,7 +741,7 @@ mod tests {
             assert!(window.find(("message", 2002usize)).visible());
             assert!(entity.read(cx).history_query().goal.is_none());
             entity.update(cx, |inbox, cx| {
-                inbox.panel = Some(super::Panel::Find);
+                inbox.panel = Some(super::Panel::open(super::PanelKind::Find));
                 assert!(inbox.history_query().goal.is_none());
                 inbox.history.scroll_to(ListOffset {
                     item_ix: 5,

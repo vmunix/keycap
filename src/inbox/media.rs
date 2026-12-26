@@ -73,7 +73,7 @@ impl Inbox {
             return None;
         }
         // A deferred paint callback can run after an edit or deletion.
-        let thread = self.chats.iter().find(|c| c.id == chat)?;
+        let thread = self.chat(chat)?;
         let index = thread
             .messages
             .binary_search_by_key(&item.message, |m| m.id)
@@ -361,23 +361,13 @@ impl Inbox {
                 None if item.auto(&self.settings) => {
                     // A virtual list constructs nearby rows for measurement. Fetch
                     // only when the card actually intersects the paint viewport.
-                    let this = cx.weak_entity();
                     let id = chat.id.clone();
                     let key = item.clone();
                     line = line
                         .child(
-                            canvas(
-                                |_, _, _| (),
-                                move |bounds, _, window, cx| {
-                                    if bounds.intersects(&window.content_mask().bounds) {
-                                        window.defer(cx, move |_, cx| {
-                                            let _ = this.update(cx, |inbox, cx| {
-                                                inbox.dispatch_media(&id, key, Intent::Auto, cx)
-                                            });
-                                        });
-                                    }
-                                },
-                            )
+                            super::on_visible(cx, move |inbox, cx| {
+                                inbox.dispatch_media(&id, key, Intent::Auto, cx)
+                            })
                             .size(px(12.)),
                         )
                         .child("Preview");

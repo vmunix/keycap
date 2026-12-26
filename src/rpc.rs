@@ -34,6 +34,13 @@ struct Status {
 }
 
 // Keybase frames are prefixed by a MessagePack integer, not a fixed-width length.
+async fn write_frame(stream: &mut Async<UnixStream>, frame: &[u8]) -> Result<(), &'static str> {
+    let prefix = rmp_serde::to_vec(&frame.len()).map_err(|_| INVALID)?;
+    stream.write_all(&prefix).await.map_err(|_| TRANSPORT)?;
+    stream.write_all(frame).await.map_err(|_| TRANSPORT)?;
+    Ok(())
+}
+
 async fn call<A: Serialize>(
     stream: &mut Async<UnixStream>,
     seq: u32,
@@ -41,9 +48,7 @@ async fn call<A: Serialize>(
     args: A,
 ) -> Result<Vec<u8>, &'static str> {
     let frame = rmp_serde::to_vec_named(&(0, seq, method, [args])).map_err(|_| INVALID)?;
-    let prefix = rmp_serde::to_vec(&frame.len()).map_err(|_| INVALID)?;
-    stream.write_all(&prefix).await.map_err(|_| TRANSPORT)?;
-    stream.write_all(&frame).await.map_err(|_| TRANSPORT)?;
+    write_frame(stream, &frame).await?;
     read_frame(stream).await
 }
 
@@ -563,6 +568,22 @@ pub async fn summaries(path: &Path, id: &str, ids: &[u32]) -> Result<Vec<Summary
         }
     }
     Ok(results)
+}
+
+#[cfg(test)]
+pub(crate) fn read_test_frame(stream: &mut impl std::io::Read) -> Vec<u8> {
+    let len: usize = rmp_serde::from_read(&mut *stream).unwrap();
+    let mut frame = vec![0; len];
+    stream.read_exact(&mut frame).unwrap();
+    frame
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_frame(stream: &mut impl std::io::Write, payload: &[u8]) {
+    stream
+        .write_all(&rmp_serde::to_vec(&payload.len()).unwrap())
+        .unwrap();
+    stream.write_all(payload).unwrap();
 }
 
 #[cfg(test)]

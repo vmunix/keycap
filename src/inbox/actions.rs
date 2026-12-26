@@ -107,10 +107,7 @@ impl Inbox {
         if !msg.meta.edited && msg.meta.reactions.is_empty() {
             return None;
         }
-        let active = self
-            .drafts
-            .get(&chat.id)
-            .is_some_and(|d| self.can_act(&chat.id, d) && d.target.is_none());
+        let active = self.can_react(&chat.id);
         let target = msg.id;
         Some(
             div()
@@ -143,12 +140,7 @@ impl Inbox {
                                 .tooltip(format!("Toggle {name} · {}", users.join(", ")))
                                 .disabled(!active)
                                 .on_click(cx.listener(move |inbox, _, window, cx| {
-                                    inbox.perform(
-                                        &id,
-                                        Action::React(target, name.clone()),
-                                        window,
-                                        cx,
-                                    );
+                                    inbox.send_reaction(&id, target, name.clone(), window, cx);
                                 }))
                         }),
                 )
@@ -403,7 +395,7 @@ impl Inbox {
                             .ghost()
                             .label(glyph(name))
                             .tooltip(format!("Toggle {name}"))
-                            .disabled(disabled)
+                            .disabled(!self.can_react(&chat.id))
                             .on_click(cx.listener(move |inbox, _, window, cx| {
                                 inbox.toggle_emoji(&id, message, name, window, cx)
                             }))
@@ -415,7 +407,7 @@ impl Inbox {
                             .ghost()
                             .label("More…")
                             .tooltip("All reactions · Right-click a message")
-                            .disabled(disabled)
+                            .disabled(!self.can_react(&chat.id))
                             .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
                                 s.pick_emoji(
                                     &id,

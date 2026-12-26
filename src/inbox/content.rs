@@ -18,7 +18,8 @@ type Highlights = Vec<(Range<usize>, HighlightStyle)>;
 impl Inbox {
     pub(super) fn message_content(&self, msg: &Message, cx: &App) -> impl IntoElement + use<> {
         let settings = &self.settings;
-        let query = (self.panel == Some(super::Panel::Find))
+        let query = self
+            .panel_is(super::PanelKind::Find)
             .then(|| self.tool_input.read(cx).value().trim().to_lowercase())
             .filter(|q| !q.is_empty());
         let highlight_color = cx.theme().primary.opacity(0.28);

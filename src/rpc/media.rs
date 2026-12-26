@@ -88,9 +88,7 @@ async fn receive(
             _ => return Err(INVALID),
         };
         let response = rmp_serde::to_vec(&(1, seq, (), result)).map_err(|_| INVALID)?;
-        let prefix = rmp_serde::to_vec(&response.len()).map_err(|_| INVALID)?;
-        socket.write_all(&prefix).await.map_err(|_| TRANSPORT)?;
-        socket.write_all(&response).await.map_err(|_| TRANSPORT)?;
+        write_frame(socket, &response).await?;
         frame = read_frame(socket).await?;
     }
 }
@@ -123,23 +121,11 @@ pub(crate) async fn avatar_url(path: &Path, name: &str) -> Result<Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
 
     #[test]
     fn streams_verified_attachment_and_acknowledges_resets() {
         let (client, mut peer) = UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
-            let recv = |peer: &mut UnixStream| {
-                let size: usize = rmp_serde::from_read(&mut *peer).unwrap();
-                let mut frame = vec![0; size];
-                peer.read_exact(&mut frame).unwrap();
-                frame
-            };
-            let send = |peer: &mut UnixStream, bytes: Vec<u8>| {
-                peer.write_all(&rmp_serde::to_vec(&bytes.len()).unwrap())
-                    .unwrap();
-                peer.write_all(&bytes).unwrap();
-            };
             #[derive(Deserialize)]
             struct RequestArgs {
                 #[serde(rename = "conversationID")]
@@ -150,7 +136,7 @@ mod tests {
                 sink: Stream,
             }
             let (_, _, method, [args]): (u8, u32, String, [RequestArgs; 1]) =
-                rmp_serde::from_slice(&recv(&mut peer)).unwrap();
+                rmp_serde::from_slice(&read_test_frame(&mut peer)).unwrap();
             assert_eq!(method, "chat.1.local.DownloadAttachmentLocal");
             assert_eq!(args.chat.as_ref(), [0xaa]);
             assert!(args.preview);
@@ -163,9 +149,9 @@ mod tests {
                 ("close", ""),
             ] {
                 let chunk = json!({"s":{"fd":1},"buf":buf.as_bytes()});
-                send(
+                write_test_frame(
                     &mut peer,
-                    rmp_serde::to_vec(&json!([
+                    &rmp_serde::to_vec(&json!([
                         0,
                         7,
                         format!("keybase.1.streamUi.{op}"),
@@ -174,15 +160,16 @@ mod tests {
                     ]))
                     .unwrap(),
                 );
-                let reply: serde_json::Value = rmp_serde::from_slice(&recv(&mut peer)).unwrap();
+                let reply: serde_json::Value =
+                    rmp_serde::from_slice(&read_test_frame(&mut peer)).unwrap();
                 assert_eq!(
                     reply,
                     json!([1, 7, null, (op == "write").then_some(buf.len())])
                 );
             }
-            send(
+            write_test_frame(
                 &mut peer,
-                rmp_serde::to_vec(&json!([1, 1, null, {}])).unwrap(),
+                &rmp_serde::to_vec(&json!([1, 1, null, {}])).unwrap(),
             );
         });
         let mut socket = Async::new(client).unwrap();
@@ -198,12 +185,8 @@ mod tests {
         let run = |frame_bytes: Vec<u8>| {
             let (client, mut peer) = UnixStream::pair().unwrap();
             let server = std::thread::spawn(move || {
-                let size: usize = rmp_serde::from_read(&mut peer).unwrap();
-                let mut frame = vec![0; size];
-                peer.read_exact(&mut frame).unwrap();
-                peer.write_all(&rmp_serde::to_vec(&frame_bytes.len()).unwrap())
-                    .unwrap();
-                peer.write_all(&frame_bytes).unwrap();
+                let _request = read_test_frame(&mut peer);
+                write_test_frame(&mut peer, &frame_bytes);
             });
             let mut socket = Async::new(client).unwrap();
             let result = futures_lite::future::block_on(receive(&mut socket, "aa", 5, true));

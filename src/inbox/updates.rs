@@ -269,7 +269,7 @@ impl Inbox {
         let watching = cx
             .active_window()
             .is_some_and(|w| w.window_id() == self.window_id)
-            && matches!(self.panel, None | Some(super::Panel::Find))
+            && matches!(self.panel, None | Some(super::Panel::Find { .. }))
             && self.showing_thread(cx)
             && self.history.is_following_tail();
         if chats.iter().any(|c| {
@@ -332,7 +332,7 @@ impl Inbox {
                 self.chats = chats;
                 self.sort_chats();
                 self.scan_attention(cx);
-                if initial && self.panel == Some(super::Panel::Attention) {
+                if initial && self.panel_is(super::PanelKind::Attention) {
                     self.load_summaries(cx);
                 }
                 // A search started during startup stays local until the user opens a match.

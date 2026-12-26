@@ -67,7 +67,7 @@ impl Inbox {
         if self.reads.suppressed.as_deref() == Some(id.as_str()) {
             return None;
         }
-        let chat = self.chats.iter().find(|c| &c.id == id)?;
+        let chat = self.chat(id)?;
         // A busy channel can advance several times during one dwell. Finish
         // through the painted ID, then let the next dwell cover new arrivals.
         let through = self.reads.dwell.as_ref().map_or(chat.latest, |(id, _)| *id);
@@ -152,16 +152,16 @@ impl Inbox {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let Some(chat) = self.chats.iter().find(|c| c.id == id) else {
+        let Some((read, latest)) = self.chat(&id).map(|c| (c.read, c.latest)) else {
             return;
         };
-        if chat.read >= chat.latest
+        if read >= latest
             || self.reads.pending.contains_key(&id)
             || self
                 .reads
                 .accepted_unread
                 .get(&id)
-                .is_some_and(|&(_, old_latest)| chat.latest <= old_latest)
+                .is_some_and(|&(_, old_latest)| latest <= old_latest)
         {
             return;
         }
@@ -169,7 +169,7 @@ impl Inbox {
             self.reads.suppressed = None;
         }
         self.reads.cancel();
-        self.push_read(id, chat.latest, false, cx);
+        self.push_read(id, latest, false, cx);
     }
 
     pub(super) fn mark_chat_unread(&mut self, cx: &mut Context<Self>) {
@@ -179,19 +179,19 @@ impl Inbox {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let Some(chat) = self.chats.iter().find(|c| c.id == id) else {
+        let Some((read, latest)) = self.chat(&id).map(|c| (c.read, c.latest)) else {
             return;
         };
         // Keybase's own client avoids forcing unread to message ID 0.
-        if chat.latest <= 1 {
+        if latest <= 1 {
             return;
         }
         self.reads.suppressed = Some(id.clone());
         self.reads.cancel();
-        if chat.read < chat.latest || self.reads.pending.contains_key(&id) {
+        if read < latest || self.reads.pending.contains_key(&id) {
             return;
         }
-        let target = chat.latest.saturating_sub(1);
+        let target = latest.saturating_sub(1);
         self.push_read(id, target, true, cx);
     }
 
@@ -308,7 +308,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn painted_tail_waits_a_second_and_cancels_in_find(cx: &mut gpui_kit::TestAppContext) {
-        use super::{Backend, Duration, Inbox, Panel, Status};
+        use super::{Backend, Duration, Inbox, Panel, PanelKind, Status};
         use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
         cx.update(crate::init);
         let mut view = None;
@@ -346,7 +346,7 @@ mod tests {
         view.update(cx, |s, cx| {
             assert!(s.reads.dwell.is_some());
             assert!(s.reads.pending.is_empty() && s.reads.failed.is_empty());
-            s.panel = Some(Panel::Find);
+            s.panel = Some(Panel::open(PanelKind::Find));
             cx.notify();
         });
         paint(cx);

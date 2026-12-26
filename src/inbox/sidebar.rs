@@ -230,8 +230,8 @@ impl Inbox {
                         let _ = view.update(cx, |s, cx| s.show_panel(panel, window, cx));
                     })
                 };
-                menu.item(open("Sections", Panel::Sections))
-                    .item(open("Quiet feeds", Panel::Feeds))
+                menu.item(open("Sections", PanelKind::Sections))
+                    .item(open("Quiet feeds", PanelKind::Feeds))
                     .separator()
                     .submenu(
                         "Group conversations",
@@ -624,7 +624,7 @@ impl Inbox {
                                         "Commands · Ctrl+Shift+P"
                                     })
                                     .on_click(cx.listener(|inbox, _, window, cx| {
-                                        inbox.show_panel(Panel::Commands, window, cx)
+                                        inbox.show_panel(PanelKind::Commands, window, cx)
                                     })),
                             )
                             .child(
@@ -639,7 +639,7 @@ impl Inbox {
                                         "Preferences · Ctrl+,"
                                     })
                                     .on_click(cx.listener(|inbox, _, window, cx| {
-                                        inbox.show_panel(Panel::Settings, window, cx)
+                                        inbox.show_panel(PanelKind::Settings, window, cx)
                                     })),
                             ),
                     )
@@ -665,7 +665,9 @@ impl Inbox {
                             })
                             .tooltip("Mentions, replies and people in quiet feeds")
                             .on_click(
-                                cx.listener(|s, _, w, cx| s.show_panel(Panel::Attention, w, cx)),
+                                cx.listener(|s, _, w, cx| {
+                                    s.show_panel(PanelKind::Attention, w, cx)
+                                }),
                             ),
                     )
                     .child(self.organize(compact, cx)),

@@ -240,18 +240,11 @@ mod tests {
     use std::io::{Read, Write};
 
     fn receive(socket: &mut UnixStream) -> Vec<u8> {
-        let n: usize = rmp_serde::from_read(&mut *socket).unwrap();
-        let mut buf = vec![0; n];
-        socket.read_exact(&mut buf).unwrap();
-        buf
+        read_test_frame(socket)
     }
 
     fn respond(socket: &mut UnixStream, value: serde_json::Value) {
-        let bytes = rmp_serde::to_vec(&value).unwrap();
-        socket
-            .write_all(&rmp_serde::to_vec(&bytes.len()).unwrap())
-            .unwrap();
-        socket.write_all(&bytes).unwrap();
+        write_test_frame(socket, &rmp_serde::to_vec(&value).unwrap());
     }
 
     #[test]

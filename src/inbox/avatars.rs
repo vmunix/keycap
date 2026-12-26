@@ -91,21 +91,11 @@ impl Inbox {
             badge.child(initials)
         };
         if enabled && !busy && cached.is_none_or(|b| b.loaded.elapsed() >= TTL) {
-            let this = cx.weak_entity();
             let user = name.clone();
             badge = badge.child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, cx| {
-                        if bounds.intersects(&window.content_mask().bounds) {
-                            window.defer(cx, move |_, cx| {
-                                let _ = this.update(cx, |s, cx| s.request_avatar(user, cx));
-                            });
-                        }
-                    },
-                )
-                .absolute()
-                .size_full(),
+                super::on_visible(cx, move |s, cx| s.request_avatar(user, cx))
+                    .absolute()
+                    .size_full(),
             );
         }
         badge

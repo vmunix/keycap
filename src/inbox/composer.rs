@@ -19,18 +19,13 @@ use gpui_kit::{
     *,
 };
 
-pub(super) struct Sending {
-    _task: Pending,
-    pub(super) reaction: Option<(u32, String)>,
-}
-
 pub(super) struct Draft {
     pub(super) input: Entity<TextareaState>,
     _submit: Subscription,
     _caret: Subscription,
     completion: Option<emoji::Completion>,
     enter_sends: bool,
-    pub(super) sending: Option<Sending>,
+    pub(super) sending: Option<Pending>,
     pub(super) target: Option<Target>,
     failure: Option<&'static str>,
     action_failure: Option<&'static str>,
@@ -113,8 +108,12 @@ impl Draft {
             .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
     }
 
+    pub(super) fn set_action_failure(&mut self, failure: Option<&'static str>) {
+        self.action_failure = failure;
+    }
+
     fn readonly(&self) -> bool {
-        self.sending.as_ref().is_some_and(|s| s.reaction.is_none())
+        self.sending.is_some()
     }
 
     pub(super) fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut App) {
@@ -351,13 +350,6 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let reaction = match &request {
-            Request::Action {
-                action: crate::actions::Action::React(message, code),
-                ..
-            } => Some((*message, code.clone())),
-            _ => None,
-        };
         let uploading = matches!(request, Request::Upload { .. });
         let sample = Sample::start(&request);
         let draft = self.drafts.get_mut(id).unwrap();
@@ -397,10 +389,7 @@ impl Inbox {
             },
         );
         draft.completion = None;
-        draft.sending = Some(Sending {
-            _task: task,
-            reaction,
-        });
+        draft.sending = Some(task);
         cx.notify();
     }
 
