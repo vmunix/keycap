@@ -1,7 +1,8 @@
+mod syntaxes;
 use super::Inbox;
 use crate::{
     chat::Message,
-    content::{self, Block, Link},
+    content::{self, Block, InlineKind, InlineSpan, Link},
 };
 use gpui_kit::{
     base::{SelectableText, TextView},
@@ -9,10 +10,8 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use std::{ops::Range, sync::LazyLock};
-use syntect::{
-    easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet, util::LinesWithEndings,
-};
+use std::{ops::Range, sync::LazyLock, time::Duration};
+use syntect::{easy::HighlightLines, highlighting::ThemeSet, util::LinesWithEndings};
 
 type Highlights = Vec<(Range<usize>, HighlightStyle)>;
 
@@ -26,7 +25,7 @@ impl Inbox {
         let blocks = if settings.code_blocks {
             content::blocks(&msg.body)
         } else {
-            vec![Block::Prose(&msg.body)]
+            content::prose_and_quotes(&msg.body)
         };
         let mut view = div()
             .flex()
@@ -49,70 +48,110 @@ impl Inbox {
                     highlight_color,
                     cx,
                 )),
-                Block::Prose(text) => {
-                    let links = if settings.links {
-                        content::links(text, &settings.repository)
-                    } else {
-                        Vec::new()
-                    };
-                    let raw_matches = query
-                        .as_deref()
-                        .map(|q| find_ranges(text, q))
-                        .unwrap_or_default();
-                    let matches: Highlights = raw_matches
-                        .iter()
-                        .map(|range| {
-                            (
-                                range.clone(),
-                                HighlightStyle {
-                                    background_color: Some(highlight_color),
-                                    ..Default::default()
-                                },
-                            )
-                        })
-                        .collect();
-                    if links.is_empty() {
-                        if matches.is_empty() {
-                            row.child(Label::new(text.to_owned()).selectable(true))
-                        } else {
-                            row.child(
-                                div().line_height(rems(1.25)).child(
-                                    SelectableText::new("prose", text.to_owned())
-                                        .in_paint_order()
-                                        .highlights(matches),
-                                ),
-                            )
-                        }
-                    } else if aligned(text) {
-                        // TextView collapses whitespace. Keep the original log selectable
-                        // and put its clickable references on a separate line.
-                        let targets = links.iter().enumerate().map(|(i, link)| {
-                            let url = link.url.clone();
-                            Button::new(("log-link", i))
-                                .xsmall()
-                                .label(text[link.range.clone()].to_owned())
-                                .on_click(move |_, _, cx| cx.open_url(url.as_str()))
-                        });
-                        row.child(
-                            SelectableText::new("log", text.to_owned())
-                                .in_paint_order()
-                                .highlights(matches),
-                        )
-                        .child(div().flex().flex_wrap().gap_1().children(targets))
-                    } else {
-                        let mark = (!raw_matches.is_empty()).then(|| hex_color(highlight_color));
-                        row.child(
-                            TextView::html(
-                                "links",
-                                linked_text(text, &links, &raw_matches, mark.as_deref()),
-                            )
-                            .selectable(true),
-                        )
-                    }
+                Block::Prose(text) => row.child(render_prose(
+                    text,
+                    settings,
+                    query.as_deref(),
+                    highlight_color,
+                )),
+                Block::Quote(raw) => {
+                    let text = content::strip_quote_markers(raw);
+                    row.child(
+                        div()
+                            .id("blockquote")
+                            .test_support()
+                            .pl_3()
+                            .py_0p5()
+                            .border_l_2()
+                            .border_color(cx.theme().border)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(render_prose(
+                                &text,
+                                settings,
+                                query.as_deref(),
+                                highlight_color,
+                            )),
+                    )
                 }
             });
         }
         view
+    }
+}
+
+fn render_prose(
+    text: &str,
+    settings: &crate::settings::Settings,
+    query: Option<&str>,
+    highlight_color: Hsla,
+) -> AnyElement {
+    let links = if settings.links {
+        content::links(text, &settings.repository)
+    } else {
+        Vec::new()
+    };
+    let spans = if aligned(text) {
+        Vec::new()
+    } else {
+        content::inline_spans(text, &links)
+    };
+    let raw_matches = query.map(|q| find_ranges(text, q)).unwrap_or_default();
+    let matches: Highlights = raw_matches
+        .iter()
+        .map(|range| {
+            (
+                range.clone(),
+                HighlightStyle {
+                    background_color: Some(highlight_color),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    if links.is_empty() && spans.is_empty() {
+        if matches.is_empty() {
+            Label::new(text.to_owned())
+                .selectable(true)
+                .into_any_element()
+        } else {
+            div()
+                .line_height(rems(1.25))
+                .child(
+                    SelectableText::new("prose", text.to_owned())
+                        .in_paint_order()
+                        .highlights(matches),
+                )
+                .into_any_element()
+        }
+    } else if aligned(text) {
+        // TextView collapses whitespace. Keep the original log selectable
+        // and put its clickable references on a separate line.
+        let targets = links.iter().enumerate().map(|(i, link)| {
+            let url = link.url.clone();
+            Button::new(("log-link", i))
+                .xsmall()
+                .label(text[link.range.clone()].to_owned())
+                .on_click(move |_, _, cx| cx.open_url(url.as_str()))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                SelectableText::new("log", text.to_owned())
+                    .in_paint_order()
+                    .highlights(matches),
+            )
+            .child(div().flex().flex_wrap().gap_1().children(targets))
+            .into_any_element()
+    } else {
+        let mark = (!raw_matches.is_empty()).then(|| hex_color(highlight_color));
+        TextView::html(
+            "links",
+            rich_text(text, &links, &spans, &raw_matches, mark.as_deref()),
+        )
+        .selectable(true)
+        .into_any_element()
     }
 }
 
@@ -168,11 +207,12 @@ fn aligned(text: &str) -> bool {
     text.contains("  ") || text.contains('\t') || text.lines().any(|line| line.starts_with(' '))
 }
 
-/// Build only text, validated web anchors, and internal Find marks. User markup
-/// must stay literal, in particular image tags which TextView would load.
-fn linked_text(
+/// Build only text, validated web anchors, inline formatting, and internal
+/// Find marks. User markup must stay literal, in particular image tags.
+fn rich_text(
     text: &str,
     links: &[Link],
+    spans: &[InlineSpan],
     matches: &[Range<usize>],
     mark_color: Option<&str>,
 ) -> String {
@@ -225,20 +265,58 @@ fn linked_text(
     }
     let mut out = String::from("<p>");
     let mut offset = 0;
-    for link in links {
-        emit_segment(
-            &mut out,
-            text,
-            offset..link.range.start,
-            matches,
-            mark_color,
-        );
-        out.push_str("<a href=\"");
-        escape(&mut out, link.url.as_str());
-        out.push_str("\">");
-        emit_segment(&mut out, text, link.range.clone(), matches, mark_color);
-        out.push_str("</a>");
-        offset = link.range.end;
+    let mut li = 0;
+    let mut si = 0;
+    while li < links.len() || si < spans.len() {
+        let take_link = match (links.get(li), spans.get(si)) {
+            (Some(l), Some(s)) => l.range.start <= s.outer.start,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if take_link {
+            let link = &links[li];
+            li += 1;
+            if link.range.start < offset {
+                continue;
+            }
+            emit_segment(
+                &mut out,
+                text,
+                offset..link.range.start,
+                matches,
+                mark_color,
+            );
+            out.push_str("<a href=\"");
+            escape(&mut out, link.url.as_str());
+            out.push_str("\">");
+            emit_segment(&mut out, text, link.range.clone(), matches, mark_color);
+            out.push_str("</a>");
+            offset = link.range.end;
+        } else {
+            let span = &spans[si];
+            si += 1;
+            if span.outer.start < offset {
+                continue;
+            }
+            emit_segment(
+                &mut out,
+                text,
+                offset..span.outer.start,
+                matches,
+                mark_color,
+            );
+            let (open, close) = match span.kind {
+                InlineKind::Code => ("<code>", "</code>"),
+                InlineKind::Bold => ("<b>", "</b>"),
+                InlineKind::Italic => ("<i>", "</i>"),
+                InlineKind::Strike => ("<s>", "</s>"),
+            };
+            out.push_str(open);
+            emit_segment(&mut out, text, span.inner.clone(), matches, mark_color);
+            out.push_str(close);
+            offset = span.outer.end;
+        }
     }
     emit_segment(&mut out, text, offset..text.len(), matches, mark_color);
     out.push_str("</p>");
@@ -296,6 +374,44 @@ fn merge_highlights(base: &Highlights, matches: &[Range<usize>], bg: Hsla) -> Hi
     out
 }
 
+#[derive(Default)]
+struct CopyState {
+    copied: bool,
+    _reset: Option<Task<()>>,
+}
+
+#[derive(IntoElement)]
+struct CopyButton {
+    text: SharedString,
+}
+
+impl RenderOnce for CopyButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_state(cx, |_, _| CopyState::default());
+        let copied = state.read(cx).copied;
+        let text = self.text;
+        Button::new("copy")
+            .small()
+            .label(if copied { "Copied" } else { "Copy" })
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                state.update(cx, |s, cx| {
+                    s.copied = true;
+                    let delay = cx.background_executor().timer(Duration::from_millis(1500));
+                    s._reset = Some(cx.spawn(async move |this, cx| {
+                        delay.await;
+                        let _ = this.update(cx, |s, cx| {
+                            s.copied = false;
+                            s._reset = None;
+                            cx.notify();
+                        });
+                    }));
+                    cx.notify();
+                });
+            })
+    }
+}
+
 fn snippet(
     language: &str,
     source: &str,
@@ -309,13 +425,7 @@ fn snippet(
     let language = language.to_ascii_lowercase();
     let patch = matches!(language.as_str(), "diff" | "patch");
     let code: SharedString = source.to_owned().into();
-    let clipboard = code.clone();
-    let copy = Button::new("copy")
-        .small()
-        .label("Copy")
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(clipboard.to_string()));
-        });
+    let copy = CopyButton { text: code.clone() };
     let dark = theme.is_dark();
     let matches = query.map(|q| find_ranges(source, q)).unwrap_or_default();
     let content = if syntax && !patch && !language.is_empty() && source.len() <= 32 * 1024 {
@@ -482,14 +592,17 @@ impl RenderOnce for Syntax {
 
 impl Syntax {
     fn highlight(&self) -> Highlights {
-        static SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
         static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+        let set = syntaxes::syntax_set();
         let tag = match self.language.as_str() {
-            "shell" | "bash" => "sh",
-            "ts" | "tsx" | "jsx" | "typescript" => "js",
+            "shell" | "bash" | "zsh" => "sh",
+            "jsx" => "js",
+            "typescript" => "ts",
+            "yml" => "yaml",
+            "docker" => "dockerfile",
             other => other,
         };
-        let Some(syntax) = SET.find_syntax_by_token(tag) else {
+        let Some(syntax) = set.find_syntax_by_token(tag) else {
             return Vec::new();
         };
         let theme = if self.dark {
@@ -501,7 +614,7 @@ impl Syntax {
         let mut spans = Vec::new();
         let mut start = 0;
         for line in LinesWithEndings::from(&self.code) {
-            let Ok(parts) = highlighter.highlight_line(line, &SET) else {
+            let Ok(parts) = highlighter.highlight_line(line, set) else {
                 break;
             };
             for (style, text) in parts {
@@ -523,8 +636,8 @@ impl Syntax {
 
 #[cfg(test)]
 mod tests {
-    use super::{Syntax, diff_styles, linked_text};
-    use crate::content::links;
+    use super::{Syntax, diff_styles, rich_text};
+    use crate::content::{inline_spans, links};
 
     #[gpui_kit::test]
     fn link_click_opens_only_the_resolved_web_target(cx: &mut gpui_kit::TestAppContext) {
@@ -567,11 +680,13 @@ mod tests {
     #[test]
     fn only_generated_anchors_are_markup() {
         let text = "https://example.org/?a=1&b=2\n<img src=\"hidden\">";
-        let html = linked_text(text, &links(text, ""), &[], None);
+        let found = links(text, "");
+        let spans = inline_spans(text, &found);
+        let html = rich_text(text, &found, &spans, &[], None);
         assert!(html.contains("href=\"https://example.org/?a=1&amp;b=2\""));
         assert!(html.contains("<br>&lt;img src=&quot;hidden&quot;&gt;"));
         let matches = super::find_ranges(text, "example");
-        let marked = linked_text(text, &links(text, ""), &matches, Some("#11223344"));
+        let marked = rich_text(text, &found, &spans, &matches, Some("#11223344"));
         assert!(marked.contains("<mark color=\"#11223344\">example</mark>"));
     }
 
@@ -647,5 +762,80 @@ mod tests {
             .collect();
         assert_eq!(highlighted, ["PAGE", "page", "page"]);
         assert!(merged.iter().all(|(_, s)| s.color == base[0].1.color));
+    }
+
+    #[test]
+    fn extra_syntaxes_highlight_all_supported_languages() {
+        for (lang, sample) in [
+            ("ts", "export interface User { id: number; name: string; }"),
+            ("tsx", "const el = <Button label=\"ok\" />;"),
+            ("toml", "[package]\nname = \"keycap\"\nedition = 2024"),
+            ("dockerfile", "FROM rust:1.85 AS builder\nRUN cargo build"),
+            ("nix", "let x = 1; in if x == 1 then \"ok\" else null"),
+            ("swift", "struct Item { let id: Int = 1 // note\n}"),
+            ("kotlin", "data class Item(val id: Int, val name: String)"),
+            ("zig", "pub fn main() void { const x: u32 = @intCast(1); }"),
+        ] {
+            let input = Syntax {
+                code: sample.into(),
+                language: lang.into(),
+                dark: true,
+                matches: Vec::new(),
+                highlight_color: gpui_kit::Hsla::default(),
+            };
+            let spans = input.highlight();
+            let covered: String = spans.iter().map(|(r, _)| &sample[r.clone()]).collect();
+            assert_eq!(covered, sample, "coverage mismatch for {lang}");
+            assert!(
+                spans.windows(2).any(|w| w[0].1.color != w[1].1.color),
+                "expected multiple highlight colors for {lang}"
+            );
+            // Child string/comment contexts should coalesce spans rather than emitting 1-char spans.
+            assert!(
+                spans.len() < sample.len(),
+                "too many spans ({}) for {lang}",
+                spans.len()
+            );
+        }
+    }
+
+    #[test]
+    fn rich_text_formats_inline_spans_without_allowing_raw_html() {
+        let text = "run `ls <dir>` and *bold* _it_ ~old~ <img src=\"x\"> https://example.org";
+        let found = links(text, "");
+        let spans = inline_spans(text, &found);
+        let html = rich_text(text, &found, &spans, &[], None);
+        assert!(html.contains("<code>ls &lt;dir&gt;</code>"));
+        assert!(html.contains("<b>bold</b>"));
+        assert!(html.contains("<i>it</i>"));
+        assert!(html.contains("<s>old</s>"));
+        assert!(html.contains("&lt;img src=&quot;x&quot;&gt;"));
+        assert!(html.contains("href=\"https://example.org/\""));
+    }
+
+    #[gpui_kit::test]
+    fn copy_button_shows_transient_copied_state(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+        use std::time::Duration;
+        cx.update(crate::init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| super::Inbox::new(crate::preview::conversations(), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("copy").label(), Some("Copy"));
+            window.click("copy", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("copy").label(), Some("Copied"));
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(1600));
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("copy").label(), Some("Copy"));
+        })
+        .unwrap();
     }
 }
