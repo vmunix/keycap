@@ -189,11 +189,18 @@ fn diff_styles(source: &str, dark: bool) -> Highlights {
     let mut spans = Vec::new();
     for line in source.split_inclusive('\n') {
         let end = start + line.trim_end_matches(['\r', '\n']).len();
-        let colors = match line.as_bytes()[0] {
-            b'+' => Some((0x116329, 0xacf2bd)),
-            b'-' => Some((0xa40e26, 0xffb3ad)),
-            b'@' if line.starts_with("@@") => Some((0x0550ae, 0x90c5ff)),
-            _ => None,
+        let colors = if line.starts_with("+++ ")
+            || line.starts_with("--- ")
+            || line.starts_with("diff --git ")
+        {
+            Some((0x57606a, 0x8b949e))
+        } else {
+            match line.as_bytes()[0] {
+                b'+' => Some((0x116329, 0xacf2bd)),
+                b'-' => Some((0xa40e26, 0xffb3ad)),
+                b'@' if line.starts_with("@@") => Some((0x0550ae, 0x90c5ff)),
+                _ => None,
+            }
         };
         if let Some((light, night)) = colors {
             let color: Hsla = rgb(if dark { night } else { light }).into();
@@ -355,6 +362,12 @@ mod tests {
         assert_eq!(&text[spans[1].0.clone()], "-🔧 old");
         assert_eq!(&text[spans[2].0.clone()], "+🎉 new");
         assert_ne!(spans[1].1.color, spans[2].1.color);
+
+        let headers = "--- a/file\n+++ b/file\n-old\n+new";
+        let header_spans = diff_styles(headers, true);
+        assert_eq!(header_spans[0].1.color, header_spans[1].1.color);
+        assert_ne!(header_spans[0].1.color, header_spans[2].1.color);
+        assert_ne!(header_spans[1].1.color, header_spans[3].1.color);
     }
 
     #[test]
