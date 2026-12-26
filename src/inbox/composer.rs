@@ -89,7 +89,7 @@ impl Draft {
 
     fn update_flags(&mut self, text: &str) -> bool {
         let has_text = !text.trim().is_empty();
-        let slash = text.starts_with('/');
+        let slash = crate::rpc::is_slash_command(text);
         let changed = self.has_text != has_text || self.slash != slash;
         self.has_text = has_text;
         self.slash = slash;
@@ -299,7 +299,7 @@ impl Inbox {
             && (draft.files.error.is_none() || draft.composing_response())
             && (draft.target.is_none() || (draft.files.empty() && draft.composing_response()))
             && (draft.has_text || !draft.files.empty())
-            && (!draft.slash || draft.editing())
+            && (!draft.slash || draft.editing() || !draft.files.empty())
     }
 
     fn send(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -476,9 +476,14 @@ impl Inbox {
             .when_some(draft.target.as_ref(), |view, target| {
                 view.child(self.action_panel(chat, draft, target, cx))
             })
-            .when(draft.slash && !draft.editing(), |view| {
-                view.child("Keybase runs slash commands. Add a leading space to send this as text.")
-            })
+            .when(
+                draft.slash && !draft.editing() && draft.files.empty(),
+                |view| {
+                    view.child(
+                        "Keybase runs slash commands. Add a leading space to send this as text.",
+                    )
+                },
+            )
             .when_some(
                 draft
                     .action_failure

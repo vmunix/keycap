@@ -308,6 +308,9 @@ impl Inbox {
             .messages
             .last()
             .filter(|_| matches!(self.status, Status::Preview));
+        let compact = self.settings.compact;
+        let attention = self.attention.count_for(&chat.id);
+        let quiet = self.settings.quiet.contains(&chat.id);
         div()
             .id(id.clone())
             .role(Role::Button)
@@ -318,9 +321,9 @@ impl Inbox {
             .cursor_pointer()
             .flex()
             .flex_col()
-            .gap(px(1.))
+            .gap(px(if compact { 0. } else { 1. }))
             .px_3()
-            .py(px(if self.settings.compact { 3. } else { 6. }))
+            .py(px(if compact { 2. } else { 6. }))
             .rounded_lg()
             .when(active, |row| {
                 row.bg(theme.sidebar_accent).child(
@@ -358,6 +361,29 @@ impl Inbox {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name),
                     )
+                    .when(attention > 0, |row| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("attention-badge-{}", chat.id)))
+                                .test_support()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .rounded_full()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .bg(theme.primary)
+                                .text_color(theme.primary_foreground)
+                                .child(attention.to_string()),
+                        )
+                    })
+                    .when(compact && quiet, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Quiet"),
+                        )
+                    })
                     .when_some(
                         self.drafts
                             .get(&chat.id)
@@ -382,20 +408,22 @@ impl Inbox {
                     })
                     .child(pin),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .truncate()
-                    .text_color(theme.muted_foreground)
-                    .child({
-                        let topic = last.map_or(&chat.topic, |msg| &msg.body);
-                        if self.settings.quiet.contains(&chat.id) {
-                            format!("Quiet · {topic}")
-                        } else {
-                            topic.clone()
-                        }
-                    }),
-            )
+            .when(!compact, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child({
+                            let topic = last.map_or(&chat.topic, |msg| &msg.body);
+                            if quiet {
+                                format!("Quiet · {topic}")
+                            } else {
+                                topic.clone()
+                            }
+                        }),
+                )
+            })
     }
 
     fn heading(name: &'static str, cx: &App) -> impl IntoElement + use<> {
@@ -496,23 +524,30 @@ impl Inbox {
             container.child(list)
         };
         let [pins, top, bottom] = panes;
-        if top.is_empty() && bottom.is_empty() {
-            return lists.when(!pins.is_empty(), |v| v.child(pane(0, pins).flex_1()));
+        // Keep collapsed-only headers (e.g. a single collapsed Quiet feeds row)
+        // content-sized instead of claiming a full resizable split pane.
+        let pins_has_chats = pins.iter().any(|r| matches!(r, Row::Chat(_)));
+        let (lists, pins) = if !pins.is_empty() && !pins_has_chats {
+            (lists.child(pane(0, pins).flex_shrink_0()), Vec::new())
+        } else {
+            (lists, pins)
+        };
+        let has_pins = !pins.is_empty();
+        let has_top = !top.is_empty();
+        let has_bottom = !bottom.is_empty();
+        let active_panes = usize::from(has_pins) + usize::from(has_top) + usize::from(has_bottom);
+        if active_panes <= 1 {
+            return lists
+                .when(has_pins, |v| v.child(pane(0, pins).flex_1()))
+                .when(has_top, |v| v.child(pane(1, top).flex_1()))
+                .when(has_bottom, |v| v.child(pane(2, bottom).flex_1()));
         }
-        let lists = lists.when(!pins.is_empty(), |v| {
-            v.child(pane(0, pins).max_h(relative(0.33)).flex_shrink_0())
-        });
-        if top.is_empty() {
-            return lists.child(pane(2, bottom).flex_1());
-        }
-        if bottom.is_empty() {
-            return lists.child(pane(1, top).flex_1());
-        }
-        // Each ordering has its own splitter so a change of order restores
-        // the saved channel height instead of keeping the top panel's height.
+        // Each ordering and pane combination gets its own splitter so a change
+        // restores the saved proportions cleanly without capping pinned chats.
         let channels_first = self.settings.grouping == Grouping::ChannelsFirst;
         let share = self.settings.channel_share.clamp(0., 1.);
         let top_share = if channels_first { share } else { 1. - share };
+        let pins_share = self.settings.pins_share.clamp(0.1, 0.8);
         let panel = |index, rows, fraction| {
             resizable_panel()
                 .size_range(px(60.)..Pixels::MAX)
@@ -520,13 +555,17 @@ impl Inbox {
                 .child(pane(index, rows).size_full())
         };
         let view = cx.weak_entity();
-        let id = if channels_first {
-            "channels-top"
-        } else {
-            "dms-top"
+        let id = match (has_pins, has_top, has_bottom, channels_first) {
+            (true, true, true, true) => "pins-channels-top",
+            (true, true, true, false) => "pins-dms-top",
+            (true, true, false, _) => "pins-top",
+            (true, false, true, _) => "pins-bottom",
+            (false, true, true, true) => "channels-top",
+            (false, true, true, false) => "dms-top",
+            _ => unreachable!(),
         };
-        let split = v_resizable(id)
-            .with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
+        let mut split =
+            v_resizable(id).with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
                 let engaged = handle.state() != gpui_kit::base::ResizeHandleState::Idle;
                 let color = cx.theme().muted_foreground;
                 Some(
@@ -554,11 +593,52 @@ impl Inbox {
                         )
                         .into_any_element(),
                 )
-            }))
-            .child(panel(1, top, top_share))
-            .child(panel(2, bottom, 1. - top_share))
-            .on_resize(move |state, _, cx| {
-                let sizes = state.read(cx).sizes();
+            }));
+        if has_pins && has_top && has_bottom {
+            let rest = 1. - pins_share;
+            split = split
+                .child(panel(0, pins, pins_share))
+                .child(panel(1, top, rest * top_share))
+                .child(panel(2, bottom, rest * (1. - top_share)));
+        } else if has_pins {
+            let (idx, rows) = if has_top { (1, top) } else { (2, bottom) };
+            split =
+                split
+                    .child(panel(0, pins, pins_share))
+                    .child(panel(idx, rows, 1. - pins_share));
+        } else {
+            split = split
+                .child(panel(1, top, top_share))
+                .child(panel(2, bottom, 1. - top_share));
+        }
+        let split = split.on_resize(move |state, _, cx| {
+            let sizes = state.read(cx).sizes();
+            if has_pins && has_top && has_bottom && sizes.len() == 3 {
+                let total = sizes[0] + sizes[1] + sizes[2];
+                let lower = sizes[1] + sizes[2];
+                if total > px(0.) && lower > px(0.) {
+                    let next_pins = sizes[0] / total;
+                    let next_channels = sizes[1 + usize::from(!channels_first)] / lower;
+                    if next_pins.is_finite() && next_channels.is_finite() {
+                        let _ = view.update(cx, |inbox, cx| {
+                            inbox.settings.pins_share = next_pins;
+                            inbox.settings.channel_share = next_channels;
+                            inbox.persist_settings(cx);
+                        });
+                    }
+                }
+            } else if has_pins && sizes.len() == 2 {
+                let total = sizes[0] + sizes[1];
+                if total > px(0.) {
+                    let next_pins = sizes[0] / total;
+                    if next_pins.is_finite() {
+                        let _ = view.update(cx, |inbox, cx| {
+                            inbox.settings.pins_share = next_pins;
+                            inbox.persist_settings(cx);
+                        });
+                    }
+                }
+            } else if sizes.len() == 2 {
                 let total = sizes[0] + sizes[1];
                 if total > px(0.) {
                     let channel_share = sizes[usize::from(!channels_first)] / total;
@@ -569,7 +649,8 @@ impl Inbox {
                         });
                     }
                 }
-            });
+            }
+        });
         lists.child(div().flex_1().min_h_0().child(split))
     }
 
@@ -1090,6 +1171,38 @@ mod tests {
             window.input("BUILDS forge", cx);
             assert!(window.try_find("Direct messages").is_none());
             assert_eq!(window.find("thread").label(), Some("forge #builds"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_shows_needs_me_badge_and_denser_single_line_compact_rows(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let inbox = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.attention_account(vec![1], cx);
+                inbox.chats[0].read = 2;
+                inbox.preview_attention();
+                inbox
+            });
+            entity = Some(inbox.clone());
+            Root::new(inbox, window, cx)
+        });
+        let inbox = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("attention-badge-api").visible());
+            let normal_height = window.find("api").bounds().size.height;
+            inbox.update(cx, |s, cx| {
+                s.settings.compact = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let compact_height = window.find("api").bounds().size.height;
+            assert!(compact_height < normal_height);
+            assert!(window.find("attention-badge-api").visible());
         })
         .unwrap();
     }

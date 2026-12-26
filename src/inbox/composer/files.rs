@@ -485,7 +485,18 @@ mod tests {
             assert_eq!(draft.label(), Some("Draft"));
             assert!(!s.can_act("api", draft));
             assert!(s.can_send("api", draft));
-            assert!(s.drafts["dm-1"].files.empty());
+            // Leading '/' captions (even /me) are allowed when sending file attachments.
+            view.update(cx, |s, cx| {
+                s.drafts
+                    .get_mut("api")
+                    .unwrap()
+                    .replace("/me caption", window, cx);
+            });
+            assert!(view.read(cx).can_send("api", &view.read(cx).drafts["api"]));
+            view.update(cx, |s, cx| {
+                s.drafts.get_mut("api").unwrap().replace("", window, cx);
+            });
+            assert!(view.read(cx).drafts["dm-1"].files.empty());
             view.update(cx, |s, cx| s.stage_files("api", vec![paths[2].clone()], cx));
             window.render_frame(cx);
             assert!(view.read(cx).drafts["api"].files.error.is_some());

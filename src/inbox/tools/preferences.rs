@@ -121,36 +121,42 @@ impl Inbox {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(label)
         };
-        let option =
-            |label: &'static str, checked: bool, enabled: bool, update: fn(&mut Settings, bool)| {
-                div()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .when(!enabled, |el| el.text_color(theme.muted_foreground))
-                            .child(label),
-                    )
-                    .child(
-                        Toggle::new(label)
-                            .outline()
-                            .small()
-                            .checked(checked)
-                            .disabled(!enabled)
-                            // Kit uses the tooltip as the accessible name when no label is set.
-                            .child(if checked { "On" } else { "Off" })
-                            .tooltip(label)
-                            .on_click(cx.listener(move |s, value, _, cx| {
-                                update(&mut s.settings, *value);
-                                s.save_settings(cx);
-                            })),
-                    )
-            };
+        let option = |label: &'static str,
+                      checked: bool,
+                      enabled: bool,
+                      update: fn(&mut Settings, bool)| {
+            div()
+                .py_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(!enabled, |el| el.text_color(theme.muted_foreground))
+                        .child(label),
+                )
+                .child(
+                    Toggle::new(label)
+                        .outline()
+                        .small()
+                        .checked(checked)
+                        .disabled(!enabled)
+                        // Kit uses the tooltip as the accessible name when no label is set.
+                        .child(if checked { "On" } else { "Off" })
+                        .tooltip(label)
+                        .on_click(cx.listener(move |s, value, _, cx| {
+                            update(&mut s.settings, *value);
+                            if matches!(label, "Desktop notifications" | "Notify only for Needs me")
+                            {
+                                s.clear_pending_notifications();
+                            }
+                            s.save_settings(cx);
+                        })),
+                )
+        };
         let line = |label: &'static str, checked: bool, update: fn(&mut Settings, bool)| {
             option(label, checked, true, update)
         };
@@ -299,6 +305,12 @@ impl Inbox {
                 "Desktop notifications",
                 setting.notifications,
                 |s, v| s.notifications = v,
+            ))
+            .child(option(
+                "Notify only for Needs me",
+                setting.notify_needs_me_only,
+                setting.notifications,
+                |s, v| s.notify_needs_me_only = v,
             ));
         let developer = div()
             .child(heading("Developer tools"))

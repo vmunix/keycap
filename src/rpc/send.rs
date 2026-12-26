@@ -120,10 +120,37 @@ pub(super) struct Payload {
     body: serde_json::Value,
 }
 
+// Keybase's AttemptBuiltinCommand matches these prefixes case-sensitively on
+// MessageType_TEXT posts (see chat/commands/base.go:Match).
+const SLASH_COMMANDS: &[&str] = &[
+    "/addemoji",
+    "/collapse",
+    "/dm",
+    "/expand",
+    "/flip",
+    "/giphy",
+    "/headline",
+    "/hide",
+    "/join",
+    "/leave",
+    "/location",
+    "/me",
+    "/msg",
+    "/mute",
+    "/shh",
+    "/shrug",
+    "/topic",
+    "/unhide",
+];
+
+pub(crate) fn is_slash_command(body: &str) -> bool {
+    SLASH_COMMANDS.iter().any(|prefix| body.starts_with(prefix))
+}
+
 impl Payload {
     pub(super) fn text(body: &str, reply_to: Option<u32>) -> Result<Self, &'static str> {
-        // PostLocal can execute a slash command instead of posting the text.
-        if body.starts_with('/') {
+        // PostLocal can execute a builtin slash command instead of posting the text.
+        if is_slash_command(body) {
             return Err("Slash commands are disabled.");
         }
         Ok(Self {
@@ -488,9 +515,31 @@ mod tests {
     fn no_post_for_a_different_conversation_or_slash_command() {
         let (client, mut peer) = UnixStream::pair().unwrap();
         let mut client = Async::new(client).unwrap();
-        assert!(block_on(post(&mut client, "dead", "/command")).is_err());
+        // Exact builtin commands and prefix matches like /metrics (-> /me) are blocked.
+        for blocked in [
+            "/me hi",
+            "/metrics",
+            "/shrug",
+            "/shh",
+            "/dm alice hi",
+            "/topic new",
+            "/topics/events",
+            "/giphy cats",
+        ] {
+            assert!(is_slash_command(blocked), "{blocked}");
+            assert!(block_on(post(&mut client, "dead", blocked)).is_err());
+        }
+        // Ordinary paths and non-builtin leading slashes stay allowed.
+        for allowed in [
+            "/var/log/app.log",
+            "/api/v2/users",
+            "/command",
+            "// comment",
+        ] {
+            assert!(!is_slash_command(allowed), "{allowed}");
+        }
         for action in [
-            crate::actions::Action::Reply(4, "/command".into()),
+            crate::actions::Action::Reply(4, "/me hi".into()),
             crate::actions::Action::Delete(0),
         ] {
             assert!(block_on(crate::rpc::actions::post(&mut client, "dead", &action)).is_err());

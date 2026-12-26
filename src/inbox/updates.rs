@@ -5,7 +5,11 @@ use crate::{
     timing::Sample,
     worker::Pending,
 };
-use gpui_kit::{AppContext, Context};
+use gpui_kit::{AppContext, Context, Task};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Duration,
+};
 
 /// One active load and at most one trailing load, even during a burst.
 #[derive(Default)]
@@ -25,6 +29,11 @@ pub(super) struct Updates {
     list: Load,
     thread: Load,
     list_error: Option<&'static str>,
+    notify_pending: BTreeSet<String>,
+    notify_since: HashMap<String, u32>,
+    notify_timer: Option<Task<()>>,
+    #[cfg(test)]
+    pub(super) last_notification: Option<String>,
 }
 
 impl Inbox {
@@ -263,34 +272,138 @@ impl Inbox {
         ));
     }
 
-    fn notify_unread(&self, chats: &[crate::chat::Conversation], cx: &Context<Self>) {
-        let current: std::collections::HashMap<_, _> =
-            self.chats.iter().map(|c| (&c.id, c.latest)).collect();
-        let watching = cx
-            .active_window()
+    fn watching_tail(&self, chat_id: &str, cx: &Context<Self>) -> bool {
+        cx.active_window()
             .is_some_and(|w| w.window_id() == self.window_id)
             && matches!(self.panel, None | Some(super::Panel::Find { .. }))
             && self.showing_thread(cx)
-            && self.history.is_following_tail();
-        if chats.iter().any(|c| {
-            !c.muted
-                && !(watching && self.selected.as_ref() == Some(&c.id))
-                && self.settings.signals_unread(c)
-                && current
-                    .get(&c.id)
-                    .is_none_or(|previous| c.latest > *previous)
-        }) {
-            cx.background_spawn(async {
-                if notify_rust::Notification::new()
-                    .summary("Keycap")
-                    .body("New unread messages")
-                    .show()
-                    .is_err()
+            && self.history.is_following_tail()
+            && self.selected.as_deref() == Some(chat_id)
+    }
+
+    pub(super) fn clear_pending_notifications(&mut self) {
+        self.updates.notify_pending.clear();
+        self.updates.notify_timer = None;
+    }
+
+    pub(super) fn notify_needs_me_hit(
+        &mut self,
+        chat_id: &str,
+        msg_id: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.updates.received_inbox {
+            return;
+        }
+        let baseline = self.updates.notify_since.get(chat_id).copied().unwrap_or(0);
+        if msg_id <= baseline {
+            return;
+        }
+        self.updates.notify_since.insert(chat_id.to_owned(), msg_id);
+        self.queue_notification(chat_id, cx);
+    }
+
+    pub(super) fn queue_notification(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat(chat_id) else {
+            return;
+        };
+        if chat.muted || self.watching_tail(chat_id, cx) {
+            return;
+        }
+        self.updates.notify_pending.insert(chat_id.to_owned());
+        if self.updates.notify_timer.is_none() {
+            let delay = cx.background_executor().timer(Duration::from_secs(2));
+            self.updates.notify_timer = Some(cx.spawn(async move |this, cx| {
+                delay.await;
+                let _ = this.update(cx, |inbox, cx| {
+                    inbox.updates.notify_timer = None;
+                    inbox.flush_notifications(cx);
+                });
+            }));
+        }
+    }
+
+    fn flush_notifications(&mut self, cx: &mut Context<Self>) {
+        let ids = std::mem::take(&mut self.updates.notify_pending);
+        if ids.is_empty() || !self.settings.notifications {
+            return;
+        }
+        let names: Vec<String> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let chat = self.chat(&id)?;
+                if chat.muted
+                    || self.watching_tail(&id, cx)
+                    || chat.read >= chat.latest
+                    || (self.settings.notify_needs_me_only && self.attention.count_for(&id) == 0)
+                    || (!self.settings.notify_needs_me_only && !self.settings.signals_unread(chat))
                 {
-                    eprintln!("Could not show desktop notification");
+                    return None;
                 }
+                Some(chat.display_name(self.username.as_deref()))
             })
-            .detach();
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let body = if names.len() == 1 {
+            format!("New messages in {}", names[0])
+        } else {
+            format!("{} chats have new unread messages", names.len())
+        };
+        #[cfg(test)]
+        {
+            self.updates.last_notification = Some(body);
+            let _ = cx;
+            return;
+        }
+        #[allow(unreachable_code)]
+        cx.background_spawn(async move {
+            if notify_rust::Notification::new()
+                .summary("Keycap")
+                .body(&body)
+                .show()
+                .is_err()
+            {
+                eprintln!("Could not show desktop notification");
+            }
+        })
+        .detach();
+    }
+
+    fn notify_unread(&mut self, chats: &[crate::chat::Conversation], cx: &mut Context<Self>) {
+        if self.settings.notify_needs_me_only {
+            return;
+        }
+        let current: HashMap<_, _> = self
+            .chats
+            .iter()
+            .map(|c| (c.id.clone(), c.latest))
+            .collect();
+        let ids: Vec<String> = chats
+            .iter()
+            .filter(|c| {
+                !c.muted
+                    && !self.watching_tail(&c.id, cx)
+                    && self.settings.signals_unread(c)
+                    && current
+                        .get(&c.id)
+                        .is_none_or(|previous| c.latest > *previous)
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        for id in ids {
+            self.updates.notify_pending.insert(id);
+        }
+        if !self.updates.notify_pending.is_empty() && self.updates.notify_timer.is_none() {
+            let delay = cx.background_executor().timer(Duration::from_secs(2));
+            self.updates.notify_timer = Some(cx.spawn(async move |this, cx| {
+                delay.await;
+                let _ = this.update(cx, |inbox, cx| {
+                    inbox.updates.notify_timer = None;
+                    inbox.flush_notifications(cx);
+                });
+            }));
         }
     }
 
@@ -308,7 +421,13 @@ impl Inbox {
                 let initial = !self.updates.received_inbox;
                 self.updates.received_inbox = true;
                 self.updates.list_error = None;
-                if !initial && !offline && self.settings.notifications && self.has_composer() {
+                if initial {
+                    for chat in &chats {
+                        self.updates
+                            .notify_since
+                            .insert(chat.id.clone(), chat.latest);
+                    }
+                } else if !offline && self.settings.notifications && self.has_composer() {
                     self.notify_unread(&chats, cx);
                 }
                 if self.inbox_offline && !offline {
@@ -574,6 +693,94 @@ mod tests {
             assert_eq!(inbox.frequent_reactions, [":+1:"]);
             assert!(inbox.updates.account.is_none());
             assert_eq!(inbox.attention.uid(), [1]);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn notifications_coalesce_bursts_and_respect_needs_me_only_mode(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.backend = Some(crate::backend::Backend("unused".into()));
+                inbox.status = Status::Ready {
+                    thread_offline: false,
+                };
+                inbox.selected = Some("api".into());
+                inbox.username = Some("you".into());
+                inbox.settings.notifications = true;
+                inbox.updates.received_inbox = true;
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        cx.update_window(handle.into(), |_, _, cx| {
+            // Burst of two chats within 2s coalesces into a single desktop notification.
+            view.update(cx, |inbox, cx| {
+                for c in &mut inbox.chats {
+                    inbox.updates.notify_since.insert(c.id.clone(), c.latest);
+                }
+                let mut next = preview::conversations();
+                next[1].read = 4;
+                next[1].latest = 6;
+                inbox.apply(Ok(Page::Inbox(next, false)), false, cx);
+                let mut next2 = preview::conversations();
+                next2[1].read = 4;
+                next2[1].latest = 6;
+                next2[2].read = 4;
+                next2[2].latest = 6;
+                inbox.apply(Ok(Page::Inbox(next2, false)), false, cx);
+                assert!(inbox.updates.last_notification.is_none());
+            });
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, _, cx| {
+            assert_eq!(
+                view.read(cx).updates.last_notification.as_deref(),
+                Some("2 chats have new unread messages")
+            );
+            // In "Notify only for Needs me" mode, generic unread refreshes and backfill
+            // hits <= baseline do not notify, while a live Needs me hit > baseline does.
+            view.update(cx, |inbox, cx| {
+                inbox.updates.last_notification = None;
+                inbox.settings.notify_needs_me_only = true;
+                inbox.attention_account(vec![1], cx);
+                let builds = inbox.chats.iter_mut().find(|c| c.id == "builds").unwrap();
+                builds.read = 4;
+                builds.latest = 7;
+                inbox.notify_needs_me_hit("builds", 5, cx);
+                assert!(inbox.updates.notify_pending.is_empty());
+                let builds = inbox.chats.iter_mut().find(|c| c.id == "builds").unwrap();
+                builds.messages.push(crate::chat::Message {
+                    id: 7,
+                    author: "eli".into(),
+                    body: "ping".into(),
+                    meta: crate::actions::Meta {
+                        text: true,
+                        mentions: vec![vec![1]],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                inbox.preview_attention();
+                inbox.notify_needs_me_hit("builds", 7, cx);
+            });
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, _, cx| {
+            assert_eq!(
+                view.read(cx).updates.last_notification.as_deref(),
+                Some("New messages in forge #builds")
+            );
         })
         .unwrap();
     }

@@ -13,6 +13,7 @@ use std::{os::unix::net::UnixStream, path::Path};
 mod actions;
 pub(crate) mod media;
 mod send;
+pub(crate) use send::is_slash_command;
 pub mod service;
 mod updates;
 pub use updates::{SERVICE_STOPPED, listen, mark_read};

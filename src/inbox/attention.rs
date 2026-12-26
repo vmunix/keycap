@@ -87,13 +87,15 @@ impl Progress {
         changed || scanning != (self.through < self.target)
     }
 
-    fn finish(&mut self, through: u32, hits: Vec<(u32, Hit)>) {
+    fn finish(&mut self, through: u32, hits: Vec<(u32, Hit)>) -> Option<u32> {
+        let mut max_new = None;
         for (id, hit) in hits {
-            if !self.dismissed.contains(&id) {
-                self.pending.insert(id, hit);
+            if !self.dismissed.contains(&id) && self.pending.insert(id, hit).is_none() {
+                max_new = Some(max_new.map_or(id, |m: u32| m.max(id)));
             }
         }
         self.through = through;
+        max_new
     }
 
     fn reclassify(&mut self, bots: &BTreeSet<String>) {
@@ -228,11 +230,11 @@ impl Attention {
         }
     }
 
-    fn apply_page(&mut self, id: String, walk: Scan, result: Step) {
+    fn apply_page(&mut self, id: String, walk: Scan, result: Step) -> Option<u32> {
         self.active = None;
         let p = self.index.get_mut(&id).unwrap();
         if p.quiet != walk.quiet || p.through != walk.start {
-            return;
+            return None;
         }
         match result {
             Step::More => {
@@ -240,19 +242,26 @@ impl Attention {
                 if !self.queue.contains(&id) {
                     self.queue.push_back(id);
                 }
+                None
             }
             Step::Complete(through) => {
-                p.finish(through, walk.hits);
+                let max_new = p.finish(through, walk.hits);
                 self.failed.remove(&id);
                 if p.target > walk.end && !self.queue.contains(&id) {
                     self.queue.push_back(id);
                 }
                 self.save();
+                max_new
             }
             Step::Failed => {
                 self.failed.insert(id);
+                None
             }
         }
+    }
+
+    pub(super) fn count_for(&self, id: &str) -> usize {
+        self.index.get(id).map_or(0, |p| p.pending.len())
     }
 
     pub(super) fn close_summaries(&mut self) {
@@ -367,7 +376,14 @@ impl Inbox {
                                 let refresh = inbox.panel_is(PanelKind::Attention)
                                     && !walk.hits.is_empty()
                                     && matches!(result, Step::Complete(_));
-                                inbox.attention.apply_page(id.clone(), walk, result);
+                                let max_new = inbox.attention.apply_page(id.clone(), walk, result);
+                                if let Some(msg_id) = max_new
+                                    && inbox.settings.notifications
+                                    && inbox.settings.notify_needs_me_only
+                                    && inbox.has_composer()
+                                {
+                                    inbox.notify_needs_me_hit(&id, msg_id, cx);
+                                }
                                 if refresh {
                                     inbox.refresh_summaries(&crate::chat::Change::Thread(id), cx);
                                 }

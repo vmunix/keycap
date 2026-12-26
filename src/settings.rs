@@ -41,6 +41,10 @@ fn null_channel_share<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::
     Ok(Option::<f32>::deserialize(d)?.unwrap_or(0.5))
 }
 
+fn null_pins_share<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?.unwrap_or(0.25))
+}
+
 fn null_sidebar_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     Ok(Option::<f32>::deserialize(d)?.unwrap_or(16.5))
 }
@@ -53,6 +57,8 @@ pub struct Settings {
     pub grouping: Grouping,
     #[serde(deserialize_with = "null_channel_share")]
     pub channel_share: f32,
+    #[serde(deserialize_with = "null_pins_share")]
+    pub pins_share: f32,
     #[serde(deserialize_with = "null_sidebar_width")]
     pub sidebar_width_rem: f32,
     pub order: ChatOrder,
@@ -75,6 +81,7 @@ pub struct Settings {
     pub linear: bool,
     pub hosts: Vec<String>,
     pub notifications: bool,
+    pub notify_needs_me_only: bool,
     pub mark_read: bool,
     pub appearance: Appearance,
     pub compact: bool,
@@ -90,6 +97,7 @@ impl Default for Settings {
             read_only: false,
             grouping: Grouping::default(),
             channel_share: 0.5,
+            pins_share: 0.25,
             sidebar_width_rem: 16.5,
             order: ChatOrder::default(),
             sections: Vec::new(),
@@ -111,6 +119,7 @@ impl Default for Settings {
             linear: false,
             hosts: Vec::new(),
             notifications: false,
+            notify_needs_me_only: false,
             mark_read: true,
             appearance: Appearance::System,
             compact: false,
@@ -192,6 +201,9 @@ impl Settings {
         settings.ui_scale = settings.ui_scale.clamp(80, 120);
         if !settings.channel_share.is_finite() {
             settings.channel_share = Self::default().channel_share;
+        }
+        if !settings.pins_share.is_finite() {
+            settings.pins_share = Self::default().pins_share;
         }
         if !settings.sidebar_width_rem.is_finite() {
             settings.sidebar_width_rem = Self::default().sidebar_width_rem;
