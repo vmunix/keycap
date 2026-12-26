@@ -31,6 +31,7 @@ actions!(
         Commands,
         Preferences,
         FindMessage,
+        SearchInbox,
         FindNext,
         FindPrevious,
         Latest
@@ -64,6 +65,11 @@ fn init(cx: &mut App) {
         ),
         KeyBinding::new(if mac { "cmd-," } else { "ctrl-," }, Preferences, None),
         KeyBinding::new(if mac { "cmd-f" } else { "ctrl-f" }, FindMessage, None),
+        KeyBinding::new(
+            if mac { "cmd-shift-f" } else { "ctrl-shift-f" },
+            SearchInbox,
+            None,
+        ),
         KeyBinding::new(if mac { "cmd-g" } else { "ctrl-g" }, FindNext, None),
         KeyBinding::new(
             if mac { "cmd-shift-g" } else { "ctrl-shift-g" },

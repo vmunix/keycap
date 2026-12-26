@@ -527,7 +527,13 @@ impl Inbox {
         ));
     }
 
-    fn show_hit(&mut self, id: String, key: u32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_hit(
+        &mut self,
+        id: String,
+        key: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(chat) = self.chat(&id) else {
             return;
         };

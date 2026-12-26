@@ -541,6 +541,21 @@ impl Render for Inbox {
                     cx.stop_propagation();
                     return;
                 }
+                if s.panel_is(PanelKind::SearchInbox)
+                    && (s.tool_input.read(cx).focus_handle(cx).is_focused(window)
+                        || s.focus.is_focused(window))
+                {
+                    if matches!(key, "up" | "down") {
+                        s.move_search_hit(key == "up", cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if key == "enter" && s.focus.is_focused(window) {
+                        s.open_selected_search_hit(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if s.panel_is(PanelKind::Attention)
                     && s.focus.is_focused(window)
                     && s.attention_key(key, window, cx)
@@ -575,6 +590,9 @@ impl Render for Inbox {
             .on_action(cx.listener(|inbox, _: &crate::FindMessage, window, cx| {
                 inbox.show_panel(PanelKind::Find, window, cx)
             }))
+            .on_action(cx.listener(|inbox, _: &crate::SearchInbox, window, cx| {
+                inbox.show_panel(PanelKind::SearchInbox, window, cx)
+            }))
             .on_action(cx.listener(|inbox, _: &FindNext, _, cx| {
                 if inbox.panel_is(PanelKind::Find) {
                     inbox.find_next(false, cx);
@@ -604,6 +622,7 @@ impl Render for Inbox {
             );
         let content = match self.panel {
             Some(Panel::Attention) => view_panel.child(self.attention_panel(cx)),
+            Some(Panel::SearchInbox { .. }) => view_panel.child(self.search_inbox_panel(cx)),
             Some(Panel::Feeds) => view_panel.child(self.feed_editor(cx)),
             Some(Panel::Sections { .. }) => view_panel.child(self.section_editor(cx)),
             Some(Panel::Settings) => view_panel.child(self.preferences(cx)),

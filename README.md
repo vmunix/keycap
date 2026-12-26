@@ -41,6 +41,7 @@ You can turn this off in Preferences. External link previews are opt-in.
 | Command palette | ⌘Shift+P | Ctrl+Shift+P |
 | Find a chat | ⌘K | Ctrl+K |
 | Find a message | ⌘F | Ctrl+F |
+| Search all chats | ⌘Shift+F | Ctrl+Shift+F |
 | Find next / previous | ⌘G / ⌘Shift+G | Ctrl+G / Ctrl+Shift+G |
 | Needs me | ⌘Shift+I | Ctrl+Shift+I |
 | Next unread chat | Alt+Shift+↓ | Alt+Shift+↓ |

@@ -23,6 +23,14 @@ impl Backend {
         rpc::listen(&self.0, events).await
     }
 
+    pub async fn search_inbox(
+        &self,
+        query: &str,
+        events: &async_channel::Sender<rpc::SearchEvent>,
+    ) -> Result<(), &'static str> {
+        rpc::search_inbox(&self.0, query, events).await
+    }
+
     pub async fn request(
         self,
         request: Request,

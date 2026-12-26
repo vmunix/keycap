@@ -44,6 +44,7 @@ pub(super) fn install_menus(cx: &mut App) {
             MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
             MenuItem::Separator,
             MenuItem::action("Find in Conversation…", FindMessage),
+            MenuItem::action("Search All Conversations…", SearchInbox),
             MenuItem::action("Find Next", FindNext),
             MenuItem::action("Find Previous", FindPrevious),
         ]),

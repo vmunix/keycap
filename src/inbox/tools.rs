@@ -13,6 +13,7 @@ pub(super) enum PanelKind {
     Feeds,
     Attention,
     Find,
+    SearchInbox,
 }
 
 pub(super) enum Panel {
@@ -30,6 +31,18 @@ pub(super) enum Panel {
     Find {
         hits: Vec<usize>,
     },
+    SearchInbox {
+        query: String,
+        hits: Vec<crate::rpc::SearchHit>,
+        selected: usize,
+        loading: bool,
+        percent_indexed: Option<i32>,
+        offline: bool,
+        error: Option<&'static str>,
+        scroll: ScrollHandle,
+        _pending: Option<crate::worker::Pending>,
+        _debounce: Option<Task<()>>,
+    },
 }
 
 impl Panel {
@@ -41,6 +54,7 @@ impl Panel {
             Self::Feeds => PanelKind::Feeds,
             Self::Attention => PanelKind::Attention,
             Self::Find { .. } => PanelKind::Find,
+            Self::SearchInbox { .. } => PanelKind::SearchInbox,
         }
     }
 
@@ -58,6 +72,18 @@ impl Panel {
             PanelKind::Feeds => Self::Feeds,
             PanelKind::Attention => Self::Attention,
             PanelKind::Find => Self::Find { hits: Vec::new() },
+            PanelKind::SearchInbox => Self::SearchInbox {
+                query: String::new(),
+                hits: Vec::new(),
+                selected: 0,
+                loading: false,
+                percent_indexed: None,
+                offline: false,
+                error: None,
+                scroll: ScrollHandle::new(),
+                _pending: None,
+                _debounce: None,
+            },
         }
     }
 }
@@ -66,6 +92,7 @@ impl Panel {
 enum Command {
     Switch,
     Search,
+    SearchInbox,
     Preferences,
     Sections,
     Feeds,
@@ -87,6 +114,7 @@ enum Command {
 const COMMANDS: &[(Command, &str)] = &[
     (Command::Switch, "Switch conversation"),
     (Command::Search, "Find a message"),
+    (Command::SearchInbox, "Search across all conversations"),
     (Command::Latest, "Jump to latest message"),
     (Command::Unread, "Jump to first unread"),
     (Command::MarkRead, "Mark conversation as read"),
@@ -133,6 +161,13 @@ fn command_shortcut(cmd: Command) -> Option<&'static str> {
                 "⌘F"
             } else {
                 "Ctrl+F"
+            }
+        }
+        Command::SearchInbox => {
+            if mac {
+                "⌘Shift+F"
+            } else {
+                "Ctrl+Shift+F"
             }
         }
         Command::Latest => {
@@ -187,11 +222,21 @@ impl Inbox {
                     inbox.find_hit = None;
                     inbox.update_hits(cx);
                     inbox.find_next(false, cx);
+                } else if inbox.panel_is(PanelKind::SearchInbox) {
+                    inbox.schedule_inbox_search(cx);
                 }
                 cx.notify();
             }
             InputEvent::PressEnter { shift, .. } => match &inbox.panel {
                 Some(Panel::Find { .. }) => inbox.find_next(*shift, cx),
+                Some(Panel::SearchInbox { query, .. }) => {
+                    let current = inbox.tool_input.read(cx).value().trim().to_owned();
+                    if !current.is_empty() && current != *query {
+                        inbox.run_inbox_search(cx);
+                    } else {
+                        inbox.open_selected_search_hit(window, cx);
+                    }
+                }
                 Some(Panel::Commands { index, .. }) => {
                     let i = *index;
                     if let Some((cmd, _)) = inbox.commands(cx).nth(i) {
@@ -221,7 +266,7 @@ impl Inbox {
     ) {
         self.picker = None;
         if self.panel_is(panel) {
-            if panel == PanelKind::Find {
+            if matches!(panel, PanelKind::Find | PanelKind::SearchInbox) {
                 self.tool_input.read(cx).focus_handle(cx).focus(window, cx);
                 return;
             }
@@ -258,6 +303,7 @@ impl Inbox {
         };
         let placeholder = match panel {
             PanelKind::Find => "Find in loaded messages",
+            PanelKind::SearchInbox => "Search all chats (from:user, before:/after:)",
             PanelKind::Commands => "Filter commands",
             PanelKind::Settings => "owner/repo",
             PanelKind::Sections => "Section name",
@@ -371,6 +417,7 @@ impl Inbox {
             Command::Sections => self.show_panel(PanelKind::Sections, window, cx),
             Command::Preferences => self.show_panel(PanelKind::Settings, window, cx),
             Command::Search => self.show_panel(PanelKind::Find, window, cx),
+            Command::SearchInbox => self.show_panel(PanelKind::SearchInbox, window, cx),
             Command::Latest => self.jump_latest(cx),
             Command::Unread => {
                 if let Some(chat) = self.active_chat(cx) {
@@ -677,6 +724,508 @@ impl Inbox {
             )
             .child(self.close_button(cx))
     }
+
+    pub(super) fn move_search_hit(&mut self, up: bool, cx: &mut Context<Self>) {
+        if let Some(Panel::SearchInbox {
+            hits,
+            selected,
+            error,
+            scroll,
+            ..
+        }) = &mut self.panel
+            && !hits.is_empty()
+        {
+            let n = hits.len();
+            *selected = (*selected + if up { n - 1 } else { 1 }) % n;
+            *error = None;
+            scroll.scroll_to_item(*selected);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn open_selected_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match &self.panel {
+            Some(Panel::SearchInbox { hits, selected, .. }) => hits
+                .get(*selected)
+                .map(|hit| (hit.conv_id.clone(), hit.msg_id)),
+            _ => None,
+        };
+        if let Some((conv_id, msg_id)) = target {
+            self.open_search_hit(conv_id, msg_id, window, cx);
+        }
+    }
+
+    fn open_search_hit(
+        &mut self,
+        conv_id: String,
+        msg_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat(&conv_id).is_none() {
+            if let Some(Panel::SearchInbox { error, .. }) = &mut self.panel {
+                *error = Some("Conversation is not in the current inbox list.");
+            }
+            cx.notify();
+            return;
+        }
+        self.show_hit(conv_id, msg_id, window, cx);
+    }
+
+    fn schedule_inbox_search(&mut self, cx: &mut Context<Self>) {
+        let trimmed = self.tool_input.read(cx).value().trim().to_owned();
+        if trimmed.is_empty() {
+            if let Some(Panel::SearchInbox {
+                query,
+                hits,
+                selected,
+                loading,
+                percent_indexed,
+                offline,
+                error,
+                _pending,
+                _debounce,
+                ..
+            }) = &mut self.panel
+            {
+                query.clear();
+                hits.clear();
+                *selected = 0;
+                *loading = false;
+                *percent_indexed = None;
+                *offline = false;
+                *error = None;
+                *_pending = None;
+                *_debounce = None;
+            }
+            return;
+        }
+        if self.backend.is_none() {
+            self.run_inbox_search(cx);
+            return;
+        }
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(200));
+        let timer = cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |inbox, cx| {
+                if inbox.panel_is(PanelKind::SearchInbox) {
+                    inbox.run_inbox_search(cx);
+                }
+            });
+        });
+        if let Some(Panel::SearchInbox {
+            loading,
+            percent_indexed,
+            error,
+            _pending,
+            _debounce,
+            ..
+        }) = &mut self.panel
+        {
+            *loading = true;
+            *percent_indexed = None;
+            *error = None;
+            *_pending = None;
+            *_debounce = Some(timer);
+        }
+    }
+
+    fn apply_search_event(&mut self, expected: &str, event: crate::rpc::SearchEvent) -> bool {
+        let Some(Panel::SearchInbox {
+            query,
+            hits,
+            selected,
+            loading,
+            percent_indexed,
+            offline,
+            error,
+            _pending,
+            ..
+        }) = &mut self.panel
+        else {
+            return false;
+        };
+        if query != expected {
+            return false;
+        }
+        match event {
+            crate::rpc::SearchEvent::Hits(batch) => {
+                let pinned = (*selected > 0)
+                    .then(|| hits.get(*selected).map(|h| (h.conv_id.clone(), h.msg_id)))
+                    .flatten();
+                for hit in batch {
+                    if let Some(existing) = hits
+                        .iter_mut()
+                        .find(|h| h.conv_id == hit.conv_id && h.msg_id == hit.msg_id)
+                    {
+                        *existing = hit;
+                    } else {
+                        hits.push(hit);
+                    }
+                }
+                hits.sort_by(|a, b| {
+                    b.timestamp
+                        .cmp(&a.timestamp)
+                        .then_with(|| b.msg_id.cmp(&a.msg_id))
+                        .then_with(|| a.conv_id.cmp(&b.conv_id))
+                });
+                if let Some((cid, mid)) = pinned
+                    && let Some(pos) = hits
+                        .iter()
+                        .position(|h| h.conv_id == cid && h.msg_id == mid)
+                {
+                    *selected = pos;
+                } else if !hits.is_empty() {
+                    *selected = (*selected).min(hits.len() - 1);
+                } else {
+                    *selected = 0;
+                }
+            }
+            crate::rpc::SearchEvent::Progress(pct) => {
+                *percent_indexed = Some(pct);
+            }
+            crate::rpc::SearchEvent::Done {
+                percent_indexed: pct,
+                offline: is_offline,
+            } => {
+                *loading = false;
+                *offline = is_offline;
+                *percent_indexed = pct;
+                *_pending = None;
+            }
+            crate::rpc::SearchEvent::Error(err) => {
+                *loading = false;
+                *error = Some(err);
+                *_pending = None;
+            }
+        }
+        true
+    }
+
+    fn run_inbox_search(&mut self, cx: &mut Context<Self>) {
+        let trimmed = self.tool_input.read(cx).value().trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            // Preview mode: search loaded fictional conversations in memory.
+            let needle = trimmed.to_lowercase();
+            let mut results = Vec::new();
+            for chat in &self.chats {
+                let conv_name = chat.display_name(self.username.as_deref());
+                for msg in &chat.messages {
+                    if msg.body.to_lowercase().contains(&needle)
+                        || msg.author.to_lowercase().contains(&needle)
+                    {
+                        results.push(crate::rpc::SearchHit {
+                            conv_id: chat.id.clone(),
+                            conv_name: conv_name.clone(),
+                            msg_id: msg.id,
+                            author: msg.author.clone(),
+                            timestamp: msg.timestamp,
+                            time: msg.time.clone(),
+                            excerpt: crate::actions::excerpt(&msg.author, &msg.body),
+                        });
+                    }
+                }
+            }
+            results.sort_by(|a, b| {
+                b.timestamp
+                    .cmp(&a.timestamp)
+                    .then_with(|| b.msg_id.cmp(&a.msg_id))
+                    .then_with(|| a.conv_id.cmp(&b.conv_id))
+            });
+            if let Some(Panel::SearchInbox {
+                query,
+                hits,
+                selected,
+                loading,
+                percent_indexed,
+                offline,
+                error,
+                scroll,
+                _pending,
+                _debounce,
+            }) = &mut self.panel
+            {
+                *query = trimmed;
+                *hits = results;
+                *selected = 0;
+                *loading = false;
+                *percent_indexed = Some(100);
+                *offline = false;
+                *error = None;
+                *_pending = None;
+                *_debounce = None;
+                scroll.scroll_to_item(0);
+            }
+            cx.notify();
+            return;
+        };
+
+        let expected = trimmed.clone();
+        let req_query = trimmed.clone();
+        let pending = crate::worker::Pending::start(
+            cx,
+            |tx| async move {
+                if let Err(err) = backend.search_inbox(&req_query, &tx).await {
+                    let _ = tx.send(crate::rpc::SearchEvent::Error(err)).await;
+                }
+            },
+            |rx, cx| {
+                cx.spawn(async move |this, cx| {
+                    while let Ok(event) = rx.recv().await {
+                        let keep_going = this
+                            .update(cx, |inbox, cx| {
+                                let kept = inbox.apply_search_event(&expected, event);
+                                if kept {
+                                    cx.notify();
+                                }
+                                kept
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                    let _ = this.update(cx, |inbox, cx| {
+                        if let Some(Panel::SearchInbox {
+                            query,
+                            loading,
+                            _pending,
+                            ..
+                        }) = &mut inbox.panel
+                            && *query == expected
+                            && *loading
+                        {
+                            *loading = false;
+                            *_pending = None;
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+        );
+        if let Some(Panel::SearchInbox {
+            query,
+            hits,
+            selected,
+            loading,
+            percent_indexed,
+            offline,
+            error,
+            scroll,
+            _pending,
+            _debounce,
+        }) = &mut self.panel
+        {
+            *query = trimmed;
+            hits.clear();
+            *selected = 0;
+            *loading = true;
+            *percent_indexed = None;
+            *offline = false;
+            *error = None;
+            *_debounce = None;
+            *_pending = Some(pending);
+            scroll.scroll_to_item(0);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn search_inbox_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let Some(Panel::SearchInbox {
+            query,
+            hits,
+            selected,
+            loading,
+            percent_indexed,
+            offline,
+            error,
+            scroll,
+            ..
+        }) = &self.panel
+        else {
+            unreachable!("search inbox panel rendered only when Panel::SearchInbox is active");
+        };
+        let selected = *selected;
+        let current_input = self.tool_input.read(cx).value().trim().to_owned();
+        let has_query = !current_input.is_empty();
+        let debouncing = *loading && current_input != *query;
+        let results_word = |n: usize| {
+            if n == 1 {
+                "1 result".to_owned()
+            } else {
+                format!("{n} results")
+            }
+        };
+        let status = if let Some(err) = error {
+            (*err).to_owned()
+        } else if debouncing {
+            "Searching…".to_owned()
+        } else if *loading {
+            match percent_indexed {
+                Some(pct) if *pct < 100 => {
+                    format!("Searching… ({} · {pct}% indexed)", results_word(hits.len()))
+                }
+                _ if !hits.is_empty() => format!("Searching… ({})", results_word(hits.len())),
+                _ => "Searching…".to_owned(),
+            }
+        } else if !query.is_empty() {
+            let count = if hits.is_empty() {
+                "No matching messages".to_owned()
+            } else {
+                results_word(hits.len())
+            };
+            let suffix = if *offline {
+                " · Offline (locally indexed)".to_owned()
+            } else if let Some(pct) = percent_indexed
+                && *pct < 100
+            {
+                format!(" · {pct}% indexed")
+            } else {
+                String::new()
+            };
+            format!("{count}{suffix}")
+        } else {
+            String::new()
+        };
+        self.search_inbox_shell(
+            status,
+            error.is_some(),
+            hits,
+            selected,
+            scroll,
+            has_query,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_inbox_shell(
+        &self,
+        status: String,
+        is_error: bool,
+        hits: &[crate::rpc::SearchHit],
+        selected: usize,
+        scroll: &ScrollHandle,
+        has_query: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        div()
+            .id("search-inbox-panel")
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .p_4()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_weight(FontWeight::BOLD).child("Search all chats"))
+                    .child(self.close_button(cx)),
+            )
+            .child(
+                div().text_xs().text_color(muted).child(
+                    "Search message history across conversations. Filters: from:user, to:user, before:date, after:date. ↑/↓ select, Enter jumps.",
+                ),
+            )
+            .child(
+                Input::new(&self.tool_input)
+                    .id("search-inbox-query")
+                    .aria_label("Search all chats"),
+            )
+            .when(!status.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .id("search-inbox-status")
+                        .role(Role::Status)
+                        .test_support()
+                        .aria_label(status.clone())
+                        .text_xs()
+                        .text_color(if is_error { theme.danger } else { muted })
+                        .child(status),
+                )
+            })
+            .child(
+                div()
+                    .id("search-inbox-results")
+                    .flex_1()
+                    .min_h_0()
+                    .track_scroll(scroll)
+                    .overflow_y_scroll()
+                    .children(hits.iter().enumerate().map(|(i, hit)| {
+                        let conv_label = self
+                            .chat(&hit.conv_id)
+                            .map(|c| c.display_name(self.username.as_deref()))
+                            .unwrap_or_else(|| hit.conv_name.clone());
+                        let conv_id = hit.conv_id.clone();
+                        let msg_id = hit.msg_id;
+                        div()
+                            .id(("search-hit", i))
+                            .role(Role::Button)
+                            .aria_selected(i == selected)
+                            .aria_label(format!("{conv_label}: {}", hit.excerpt))
+                            .test_support()
+                            .mt_1()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(i == selected, |row| row.bg(theme.accent))
+                            .hover(|s| s.bg(theme.muted))
+                            .on_click(cx.listener(move |inbox, _, window, cx| {
+                                inbox.open_search_hit(conv_id.clone(), msg_id, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(conv_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(hit.time.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(hit.excerpt.clone()),
+                            )
+                    }))
+                    .when(!has_query, |list| {
+                        list.child(
+                            div()
+                                .py_4()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Type a word or phrase to search across all conversations."),
+                        )
+                    }),
+            )
+    }
 }
 
 #[cfg(test)]
@@ -854,6 +1403,113 @@ mod tests {
                 cx,
             );
             assert_eq!(entity.read(cx).find_hit, Some(4));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn search_inbox_panel_filters_steps_and_jumps_across_chats(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let mut chats = preview::conversations();
+            // Seed a distinct cross-chat search term in two different chats.
+            chats[0].messages[0].body = "deploy token rotation done".into();
+            chats[1].messages[0].body = "deploy checklist ready".into();
+            let view = cx.new(|cx| Inbox::new(chats, window, cx));
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-shift-f"
+        } else {
+            "ctrl-shift-f"
+        };
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press(shortcut, cx);
+            assert!(entity.read(cx).panel_is(PanelKind::SearchInbox));
+            assert!(window.try_find("search-inbox-query").is_some());
+            // Pressing the shortcut again while open keeps the panel open.
+            window.press(shortcut, cx);
+            assert!(entity.read(cx).panel_is(PanelKind::SearchInbox));
+            window.input("deploy", cx);
+        })
+        .unwrap();
+        let mut target = None;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("search-inbox-status").label(),
+                Some("2 results")
+            );
+            assert_eq!(window.find(("search-hit", 0usize)).selected(), Some(true));
+            window.press("down", cx);
+            assert_eq!(window.find(("search-hit", 1usize)).selected(), Some(true));
+            target = match &entity.read(cx).panel {
+                Some(super::Panel::SearchInbox { hits, selected, .. }) => {
+                    Some((hits[*selected].conv_id.clone(), hits[*selected].msg_id))
+                }
+                _ => panic!("expected SearchInbox panel"),
+            };
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let target = target.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(entity.read(cx).panel.is_none());
+            assert_eq!(entity.read(cx).selected.as_deref(), Some(target.0.as_str()));
+            assert_eq!(entity.read(cx).find_hit, Some(target.1));
+
+            // Test streaming events (dedup, pinned selection across sort, stale query, missing chat).
+            window.press(shortcut, cx);
+            entity.update(cx, |inbox, cx| {
+                let hit = |cid: &str, mid: u32, ts: i64| crate::rpc::SearchHit {
+                    conv_id: cid.into(),
+                    conv_name: cid.into(),
+                    msg_id: mid,
+                    author: "maya".into(),
+                    timestamp: ts,
+                    time: "10:00".into(),
+                    excerpt: format!("maya: hit {mid}"),
+                };
+                if let Some(super::Panel::SearchInbox { query, loading, .. }) = &mut inbox.panel {
+                    *query = "token".into();
+                    *loading = true;
+                }
+                assert!(inbox.apply_search_event(
+                    "token",
+                    crate::rpc::SearchEvent::Hits(vec![hit("api", 2, 200), hit("ghost", 1, 100)])
+                ));
+                inbox.move_search_hit(false, cx); // select index 1 ("ghost", 1)
+                // Stream a newer hit; pinned selection stays on ("ghost", 1) at index 2.
+                assert!(inbox.apply_search_event(
+                    "token",
+                    crate::rpc::SearchEvent::Hits(vec![hit("api", 3, 300), hit("api", 2, 200)])
+                ));
+                assert!(!inbox.apply_search_event("stale", crate::rpc::SearchEvent::Progress(50)));
+                assert!(inbox.apply_search_event(
+                    "token",
+                    crate::rpc::SearchEvent::Done {
+                        percent_indexed: Some(100),
+                        offline: false,
+                    }
+                ));
+                let Some(super::Panel::SearchInbox { hits, selected, .. }) = &inbox.panel else {
+                    panic!()
+                };
+                assert_eq!(hits.len(), 3);
+                assert_eq!(hits[*selected].conv_id, "ghost");
+                inbox.open_selected_search_hit(window, cx);
+                let Some(super::Panel::SearchInbox { error, .. }) = &inbox.panel else {
+                    panic!()
+                };
+                assert!(error.is_some());
+            });
+            window.press("escape", cx);
+            assert!(entity.read(cx).panel.is_none());
         })
         .unwrap();
     }
