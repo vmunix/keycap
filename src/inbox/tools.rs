@@ -5,14 +5,61 @@ use gpui_kit::component::Disableable;
 mod preferences;
 pub(super) use preferences::FontPicker;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Panel {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PanelKind {
     Commands,
     Settings,
     Sections,
     Feeds,
     Attention,
     Find,
+}
+
+pub(super) enum Panel {
+    Commands {
+        index: usize,
+        scroll: ScrollHandle,
+    },
+    Settings,
+    Sections {
+        editing: Option<usize>,
+        confirm_dissolve: bool,
+    },
+    Feeds,
+    Attention,
+    Find {
+        hits: Vec<usize>,
+    },
+}
+
+impl Panel {
+    pub(super) fn kind(&self) -> PanelKind {
+        match self {
+            Self::Commands { .. } => PanelKind::Commands,
+            Self::Settings => PanelKind::Settings,
+            Self::Sections { .. } => PanelKind::Sections,
+            Self::Feeds => PanelKind::Feeds,
+            Self::Attention => PanelKind::Attention,
+            Self::Find { .. } => PanelKind::Find,
+        }
+    }
+
+    pub(super) fn open(kind: PanelKind) -> Self {
+        match kind {
+            PanelKind::Commands => Self::Commands {
+                index: 0,
+                scroll: ScrollHandle::new(),
+            },
+            PanelKind::Settings => Self::Settings,
+            PanelKind::Sections => Self::Sections {
+                editing: None,
+                confirm_dissolve: false,
+            },
+            PanelKind::Feeds => Self::Feeds,
+            PanelKind::Attention => Self::Attention,
+            PanelKind::Find => Self::Find { hits: Vec::new() },
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -131,11 +178,11 @@ impl Inbox {
         let input = cx.new(|cx| InputState::new(window, cx));
         let events = cx.subscribe_in(&input, window, |inbox, _, event, window, cx| match event {
             InputEvent::Change => {
-                if inbox.panel == Some(Panel::Commands) {
-                    inbox.command_index = 0;
-                    inbox.commands_scroll.scroll_to_item(0);
+                if let Some(Panel::Commands { index, scroll }) = &mut inbox.panel {
+                    *index = 0;
+                    scroll.scroll_to_item(0);
                 }
-                if inbox.panel == Some(Panel::Find) {
+                if inbox.panel_is(PanelKind::Find) {
                     inbox.cancel_seek(cx);
                     inbox.find_hit = None;
                     inbox.update_hits(cx);
@@ -143,16 +190,17 @@ impl Inbox {
                 }
                 cx.notify();
             }
-            InputEvent::PressEnter { shift, .. } => match inbox.panel {
-                Some(Panel::Find) => inbox.find_next(*shift, cx),
-                Some(Panel::Commands) => {
-                    if let Some((cmd, _)) = inbox.commands(cx).nth(inbox.command_index) {
+            InputEvent::PressEnter { shift, .. } => match &inbox.panel {
+                Some(Panel::Find { .. }) => inbox.find_next(*shift, cx),
+                Some(Panel::Commands { index, .. }) => {
+                    let i = *index;
+                    if let Some((cmd, _)) = inbox.commands(cx).nth(i) {
                         inbox.execute(cmd, window, cx)
                     }
                 }
                 Some(Panel::Feeds) => inbox.save_bots(cx),
                 Some(Panel::Attention) => {}
-                Some(Panel::Sections) => inbox.save_section(window, cx),
+                Some(Panel::Sections { .. }) => inbox.save_section(window, cx),
                 Some(Panel::Settings) => inbox.apply_repository(cx),
                 None => {}
             },
@@ -161,17 +209,26 @@ impl Inbox {
         (input, events)
     }
 
-    pub(super) fn show_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn panel_is(&self, kind: PanelKind) -> bool {
+        self.panel.as_ref().is_some_and(|p| p.kind() == kind)
+    }
+
+    pub(super) fn show_panel(
+        &mut self,
+        panel: PanelKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.picker = None;
-        if self.panel == Some(panel) {
-            if panel == Panel::Find {
+        if self.panel_is(panel) {
+            if panel == PanelKind::Find {
                 self.tool_input.read(cx).focus_handle(cx).focus(window, cx);
                 return;
             }
             self.close_panel(window, cx);
             return;
         }
-        if panel == Panel::Find {
+        if panel == PanelKind::Find {
             let Some(chat) = self.active_chat(cx) else {
                 return;
             };
@@ -180,20 +237,16 @@ impl Inbox {
             }
         }
         self.cancel_seek(cx);
-        if panel != Panel::Find
+        if panel != PanelKind::Find
             && let Some(video) = &self.video
         {
             video.pause(cx);
         }
-        self.panel = Some(panel);
-        self.editing_section = None;
-        self.find_hits.clear();
-        self.command_index = 0;
-        self.commands_scroll.scroll_to_item(0);
+        self.panel = Some(Panel::open(panel));
         self.find_hit = None;
-        let value = if panel == Panel::Settings {
+        let value = if panel == PanelKind::Settings {
             self.settings.repository.clone()
-        } else if panel == Panel::Feeds {
+        } else if panel == PanelKind::Feeds {
             self.settings
                 .bots
                 .iter()
@@ -204,18 +257,18 @@ impl Inbox {
             String::new()
         };
         let placeholder = match panel {
-            Panel::Find => "Find in loaded messages",
-            Panel::Commands => "Filter commands",
-            Panel::Settings => "owner/repo",
-            Panel::Sections => "Section name",
-            Panel::Feeds => "Automated usernames, separated by commas",
-            Panel::Attention => "",
+            PanelKind::Find => "Find in loaded messages",
+            PanelKind::Commands => "Filter commands",
+            PanelKind::Settings => "owner/repo",
+            PanelKind::Sections => "Section name",
+            PanelKind::Feeds => "Automated usernames, separated by commas",
+            PanelKind::Attention => "",
         };
         self.tool_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
             input.set_value(value, window, cx);
         });
-        if panel == Panel::Settings {
+        if panel == PanelKind::Settings {
             if self.settings_error != Some(crate::settings::SAVE_ERROR) {
                 self.settings_error = self
                     .settings
@@ -224,14 +277,14 @@ impl Inbox {
             }
             self.open_font_picker(window, cx);
             self.focus.focus(window, cx)
-        } else if panel == Panel::Attention {
+        } else if panel == PanelKind::Attention {
             self.attention.selected = self
                 .attention_items()
                 .first()
                 .map(|(_, id, key, _)| (id.clone(), *key));
             self.focus.focus(window, cx);
             self.load_summaries(cx);
-        } else if panel == Panel::Feeds {
+        } else if panel == PanelKind::Feeds {
             self.search.read(cx).focus_handle(cx).focus(window, cx)
         } else {
             self.tool_input.read(cx).focus_handle(cx).focus(window, cx)
@@ -288,9 +341,11 @@ impl Inbox {
 
     pub(super) fn move_command(&mut self, up: bool, cx: &mut Context<Self>) {
         let n = self.commands(cx).count();
-        if n > 0 {
-            self.command_index = (self.command_index + if up { n - 1 } else { 1 }) % n;
-            self.commands_scroll.scroll_to_item(self.command_index);
+        if n > 0
+            && let Some(Panel::Commands { index, scroll }) = &mut self.panel
+        {
+            *index = (*index + if up { n - 1 } else { 1 }) % n;
+            scroll.scroll_to_item(*index);
             cx.notify();
         }
     }
@@ -311,11 +366,11 @@ impl Inbox {
                 self.settings.order = order;
                 self.arrange(cx);
             }
-            Command::Attention => self.show_panel(Panel::Attention, window, cx),
-            Command::Feeds => self.show_panel(Panel::Feeds, window, cx),
-            Command::Sections => self.show_panel(Panel::Sections, window, cx),
-            Command::Preferences => self.show_panel(Panel::Settings, window, cx),
-            Command::Search => self.show_panel(Panel::Find, window, cx),
+            Command::Attention => self.show_panel(PanelKind::Attention, window, cx),
+            Command::Feeds => self.show_panel(PanelKind::Feeds, window, cx),
+            Command::Sections => self.show_panel(PanelKind::Sections, window, cx),
+            Command::Preferences => self.show_panel(PanelKind::Settings, window, cx),
+            Command::Search => self.show_panel(PanelKind::Find, window, cx),
             Command::Latest => self.jump_latest(cx),
             Command::Unread => {
                 if let Some(chat) = self.active_chat(cx) {
@@ -378,6 +433,10 @@ impl Inbox {
     }
 
     pub(super) fn command_palette(&self, cx: &Context<Self>) -> impl IntoElement {
+        let Some(Panel::Commands { index, scroll }) = &self.panel else {
+            unreachable!("command palette rendered only when Panel::Commands is active");
+        };
+        let command_index = *index;
         let theme = cx.theme();
         div()
             .id("palette-backdrop")
@@ -431,13 +490,13 @@ impl Inbox {
                             .flex_1()
                             .min_h_0()
                             .mt_2()
-                            .track_scroll(&self.commands_scroll)
+                            .track_scroll(scroll)
                             .overflow_y_scroll()
                             .children(self.commands(cx).enumerate().map(|(i, (cmd, label))| {
                                 div()
                                     .id(("command", i))
                                     .role(Role::Button)
-                                    .aria_selected(i == self.command_index)
+                                    .aria_selected(i == command_index)
                                     .test_support()
                                     .aria_label(label)
                                     .mt_1()
@@ -447,7 +506,7 @@ impl Inbox {
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .when(i == self.command_index, |row| row.bg(cx.theme().accent))
+                                    .when(i == command_index, |row| row.bg(cx.theme().accent))
                                     .hover(|s| s.bg(cx.theme().muted))
                                     .cursor_pointer()
                                     .child(div().flex_1().truncate().child(label))
@@ -475,18 +534,23 @@ impl Inbox {
             )
     }
 
+    pub(super) fn find_hits(&self) -> &[usize] {
+        match &self.panel {
+            Some(Panel::Find { hits }) => hits,
+            _ => &[],
+        }
+    }
+
     // Rebuild when the query or messages change, never during paint.
     pub(super) fn update_hits(&mut self, cx: &App) {
-        self.find_hits.clear();
         let selected = self.find_hit.take();
-        if self.panel != Some(Panel::Find) {
+        if !self.panel_is(PanelKind::Find) {
             return;
         }
         let text = self.tool_input.read(cx).value().trim().to_lowercase();
-        if text.is_empty() {
-            return;
-        }
-        if let Some(chat) = self.active_chat(cx) {
+        let next_hits = if text.is_empty() {
+            Vec::new()
+        } else if let Some(chat) = self.active_chat(cx) {
             let goal = Goal::Find(text);
             let hits: Vec<_> = chat
                 .messages
@@ -495,14 +559,19 @@ impl Inbox {
                 .filter_map(|(i, m)| goal.reached(m).then_some(i))
                 .collect();
             self.find_hit = selected.filter(|id| hits.iter().any(|&i| chat.messages[i].id == *id));
-            self.find_hits = hits;
+            hits
+        } else {
+            Vec::new()
+        };
+        if let Some(Panel::Find { hits }) = &mut self.panel {
+            *hits = next_hits;
         }
     }
 
     fn hit_index(&self, chat: &Conversation) -> Option<usize> {
         let id = self.find_hit?;
         // Hits follow the thread's ascending message IDs.
-        self.find_hits
+        self.find_hits()
             .binary_search_by_key(&id, |&i| chat.messages[i].id)
             .ok()
     }
@@ -511,7 +580,7 @@ impl Inbox {
         let Some(chat) = self.active_chat(cx) else {
             return;
         };
-        let hits = &self.find_hits;
+        let hits = self.find_hits();
         if hits.is_empty() {
             self.find_hit = None;
             cx.notify();
@@ -536,7 +605,7 @@ impl Inbox {
     }
 
     pub(super) fn find_bar(&self, chat: &Conversation, cx: &Context<Self>) -> impl IntoElement {
-        let count = self.find_hits.len();
+        let count = self.find_hits().len();
         let searching = !self.tool_input.read(cx).value().trim().is_empty();
         div()
             .flex()
@@ -612,7 +681,7 @@ impl Inbox {
 
 #[cfg(test)]
 mod tests {
-    use super::{Inbox, Panel};
+    use super::{Inbox, PanelKind};
     use crate::{init, preview};
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 
@@ -651,7 +720,7 @@ mod tests {
         })
         .unwrap();
         cx.update_window(window.into(), |_, window, cx| {
-            assert_eq!(entity.read(cx).find_hits, [1, 2, 3]);
+            assert_eq!(entity.read(cx).find_hits(), [1, 2, 3]);
             assert_eq!(entity.read(cx).find_hit, Some(4));
             assert_eq!(window.find("find-status").label(), Some("3 of 3"));
             window.press("enter", cx);
@@ -663,7 +732,7 @@ mod tests {
             entity.update(cx, |inbox, cx| {
                 inbox.chats[0].messages[2].body = "edited".into();
                 inbox.update_hits(cx);
-                assert_eq!(inbox.find_hits, [1, 3]);
+                assert_eq!(inbox.find_hits(), [1, 3]);
                 assert_eq!(inbox.find_hit, None);
             });
             window.render_frame(cx);
@@ -690,11 +759,11 @@ mod tests {
                 },
                 cx,
             );
-            assert!(matches!(entity.read(cx).panel, Some(Panel::Find)));
+            assert!(entity.read(cx).panel_is(PanelKind::Find));
             window.press("escape", cx);
             assert!(entity.read(cx).panel.is_none());
             window.click("settings", cx);
-            assert!(matches!(entity.read(cx).panel, Some(Panel::Settings)));
+            assert!(entity.read(cx).panel_is(PanelKind::Settings));
             assert_eq!(
                 window.find("Compact spacing").label(),
                 Some("Compact spacing")

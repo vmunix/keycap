@@ -357,14 +357,14 @@ fn show_hit_under_failed_status_keeps_target_position(cx: &mut TestAppContext) {
 
         // Search inside Quiet feeds panel must not close the panel on Enter or switch threads on Ctrl+Tab.
         view.update(cx, |inbox, cx| {
-            inbox.show_panel(crate::inbox::Panel::Feeds, window, cx);
+            inbox.show_panel(crate::inbox::PanelKind::Feeds, window, cx);
         });
         window.render_frame(cx);
         window.input("builds", cx);
         window.press("enter", cx);
         window.press("ctrl-tab", cx);
         let inbox = view.read(cx);
-        assert!(inbox.panel == Some(crate::inbox::Panel::Feeds));
+        assert!(inbox.panel_is(crate::inbox::PanelKind::Feeds));
         assert_eq!(inbox.selected.as_deref(), Some("api"));
     })
     .unwrap();
@@ -397,7 +397,7 @@ fn keyboard_triage_steps_dismisses_and_views(cx: &mut TestAppContext) {
             },
             cx,
         );
-        assert!(view.read(cx).panel == Some(crate::inbox::Panel::Attention));
+        assert!(view.read(cx).panel_is(crate::inbox::PanelKind::Attention));
         let first = view.read(cx).attention.selected.clone().unwrap();
         window.press("down", cx);
         let second = view.read(cx).attention.selected.clone().unwrap();
@@ -444,7 +444,7 @@ fn keyboard_triage_steps_dismisses_and_views(cx: &mut TestAppContext) {
                 .pending
                 .contains_key(&10)
         );
-        assert!(view.read(cx).panel == Some(crate::inbox::Panel::Attention));
+        assert!(view.read(cx).panel_is(crate::inbox::PanelKind::Attention));
         // Enter opens the next selected item and closes Needs me.
         window.press("enter", cx);
         assert!(view.read(cx).panel.is_none());

@@ -322,7 +322,7 @@ impl Inbox {
             self.attention = state;
         }
         self.scan_attention(cx);
-        if changed && self.panel == Some(Panel::Attention) {
+        if changed && self.panel_is(PanelKind::Attention) {
             self.load_summaries(cx);
         }
     }
@@ -364,7 +364,7 @@ impl Inbox {
                     cx.spawn(async move |this, cx| {
                         if let Ok((walk, result)) = rx.recv().await {
                             let _ = this.update(cx, |inbox, cx| {
-                                let refresh = inbox.panel == Some(Panel::Attention)
+                                let refresh = inbox.panel_is(PanelKind::Attention)
                                     && !walk.hits.is_empty()
                                     && matches!(result, Step::Complete(_));
                                 inbox.attention.apply_page(id.clone(), walk, result);
@@ -420,7 +420,7 @@ impl Inbox {
         change: &crate::chat::Change,
         cx: &mut Context<Self>,
     ) {
-        if self.panel != Some(Panel::Attention) || !self.has_composer() {
+        if !self.panel_is(PanelKind::Attention) || !self.has_composer() {
             return;
         }
         for c in &self.chats {
@@ -512,7 +512,7 @@ impl Inbox {
     }
 
     fn show_hit(&mut self, id: String, key: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat) = self.chats.iter().find(|c| c.id == id) else {
+        let Some(chat) = self.chat(&id) else {
             return;
         };
         let loaded = chat.messages.iter().position(|m| m.id == key);

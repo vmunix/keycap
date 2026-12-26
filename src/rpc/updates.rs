@@ -220,16 +220,13 @@ pub(super) async fn register(socket: &mut Async<UnixStream>) -> Result<(), &'sta
 mod tests {
     use super::*;
     use futures_lite::future::block_on;
-    use std::io::{Read, Write};
 
     #[test]
     fn mark_read_targets_only_the_displayed_conversation_and_message() {
         for (through, force_unread) in [(42, false), (0, true)] {
             let (client, mut peer) = UnixStream::pair().unwrap();
             let server = std::thread::spawn(move || {
-                let len: usize = rmp_serde::from_read(&mut peer).unwrap();
-                let mut frame = vec![0; len];
-                peer.read_exact(&mut frame).unwrap();
+                let frame = read_test_frame(&mut peer);
                 #[derive(Deserialize)]
                 struct Args {
                     #[serde(rename = "conversationID")]
@@ -247,9 +244,7 @@ mod tests {
                 assert_eq!(arg.through, through);
                 assert_eq!(arg.force, force_unread);
                 let data = rmp_serde::to_vec(&json!([1,seq,null,{"offline":false}])).unwrap();
-                peer.write_all(&rmp_serde::to_vec(&data.len()).unwrap())
-                    .unwrap();
-                peer.write_all(&data).unwrap();
+                write_test_frame(&mut peer, &data);
             });
             block_on(write_read_position(
                 &mut Async::new(client).unwrap(),
@@ -295,9 +290,7 @@ mod tests {
     fn registration_covers_early_events_and_routes_later_messages() {
         let (client, mut peer) = UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
-            let len: usize = rmp_serde::from_read(&mut peer).unwrap();
-            let mut frame = vec![0; len];
-            peer.read_exact(&mut frame).unwrap();
+            let frame = read_test_frame(&mut peer);
             let request: serde_json::Value = rmp_serde::from_slice(&frame).unwrap();
             assert_eq!(
                 request,
@@ -311,10 +304,7 @@ mod tests {
                 json!([2,"chat.1.NotifyChat.NewChatActivity",[{"activity":{"incomingMessage":{"convID":[171,205],"message":{"text":"ignored"}}}}],{}]),
                 json!([2, "chat.1.NotifyChat.ChatJoinedConversation", [{}]]),
             ] {
-                let bytes = rmp_serde::to_vec(&event).unwrap();
-                peer.write_all(&rmp_serde::to_vec(&bytes.len()).unwrap())
-                    .unwrap();
-                peer.write_all(&bytes).unwrap();
+                write_test_frame(&mut peer, &rmp_serde::to_vec(&event).unwrap());
             }
         });
         let (tx, rx) = async_channel::unbounded();
