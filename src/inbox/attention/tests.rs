@@ -398,26 +398,54 @@ fn keyboard_triage_steps_dismisses_and_views(cx: &mut TestAppContext) {
             cx,
         );
         assert!(view.read(cx).panel == Some(crate::inbox::Panel::Attention));
-        assert_eq!(view.read(cx).attention.selected, 0);
+        let first = view.read(cx).attention.selected.clone().unwrap();
         window.press("down", cx);
-        assert_eq!(view.read(cx).attention.selected, 1);
+        let second = view.read(cx).attention.selected.clone().unwrap();
+        assert_ne!(first, second);
         window.press("up", cx);
-        assert_eq!(view.read(cx).attention.selected, 0);
+        assert_eq!(view.read(cx).attention.selected, Some(first.clone()));
+        // A newer mention arriving at row 0 must not shift selection before pressing 'd'.
+        view.update(cx, |inbox, cx| {
+            inbox
+                .attention
+                .index
+                .entry("builds".into())
+                .or_default()
+                .finish(
+                    10,
+                    vec![(
+                        10,
+                        Hit {
+                            reason: Reason::Mention,
+                            time: i64::MAX,
+                            summary: "brand new".into(),
+                            author: "eli".into(),
+                        },
+                    )],
+                );
+            cx.notify();
+        });
+        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 3);
         // Focusing sidebar search lets 'd' type into search instead of dismissing Needs me.
         window.click("search", cx);
         window.input("d", cx);
-        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 2);
+        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 3);
         view.update(cx, |inbox, cx| {
             inbox
                 .search
                 .update(cx, |input, cx| input.set_value("", window, cx));
             inbox.focus.focus(window, cx);
         });
-        // 'd' dismisses selected item without closing the panel.
+        // 'd' dismisses the originally selected item, NOT the newly arrived top mention.
         window.press("d", cx);
-        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 1);
+        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 2);
+        assert!(
+            view.read(cx).attention.index["builds"]
+                .pending
+                .contains_key(&10)
+        );
         assert!(view.read(cx).panel == Some(crate::inbox::Panel::Attention));
-        // Enter opens the remaining item and closes Needs me.
+        // Enter opens the next selected item and closes Needs me.
         window.press("enter", cx);
         assert!(view.read(cx).panel.is_none());
         assert!(view.read(cx).find_hit.is_some());

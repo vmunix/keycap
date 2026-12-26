@@ -305,6 +305,10 @@ impl Inbox {
             confirm_discard: false,
         });
         draft.replace(&body, window, cx);
+        let end = body.len();
+        draft
+            .input
+            .update(cx, |input, cx| input.set_selected_range(end..end, cx));
         cx.notify();
         true
     }

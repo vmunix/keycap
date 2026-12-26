@@ -797,6 +797,25 @@ mod tests {
                 spans.len()
             );
         }
+        // Unclosed apostrophe on a JSX line must not bleed string styling onto the next line.
+        let tsx = "<p>Don't</p>\nexport const ok = 1;";
+        let spans = Syntax {
+            code: tsx.into(),
+            language: "tsx".into(),
+            dark: true,
+            matches: Vec::new(),
+            highlight_color: gpui_kit::Hsla::default(),
+        }
+        .highlight();
+        let line2_start = tsx.find("export").unwrap();
+        let line2: Vec<_> = spans
+            .iter()
+            .filter(|(r, _)| r.start >= line2_start)
+            .collect();
+        assert!(
+            line2.windows(2).any(|w| w[0].1.color != w[1].1.color),
+            "expected normal highlighting after unclosed quote"
+        );
     }
 
     #[test]
