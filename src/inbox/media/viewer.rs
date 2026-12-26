@@ -7,14 +7,23 @@ use std::{
     sync::Arc,
 };
 
-type Source = (PathBuf, String, u32);
+pub(super) type Source = (PathBuf, String, u32, bool);
+
+#[derive(Clone)]
+pub(super) struct Slide {
+    pub preview: Arc<RenderImage>,
+    pub source: Option<Source>,
+    pub filename: Option<String>,
+}
+
+type WindowSlot = Option<(AnyWindowHandle, WeakEntity<Viewer>)>;
 
 // Each open window owns the shared picture. Retain a few recently used
 // originals after close, but never keep a download alive just for the cache.
 #[derive(Default)]
 struct Originals {
     active: HashMap<Source, WeakEntity<Picture>>,
-    windows: HashMap<Source, Option<AnyWindowHandle>>,
+    windows: HashMap<Source, WindowSlot>,
     recent: VecDeque<(Entity<Picture>, usize)>,
 }
 impl Global for Originals {}
@@ -32,8 +41,10 @@ impl Originals {
 
     fn remember(&mut self, picture: Entity<Picture>, bytes: usize) {
         self.recent.push_back((picture, bytes));
+        // 128 MiB covers a max-size decoded image (96 MiB) plus raw bytes (24 MiB).
         while self.recent.len() > 4
-            || self.recent.iter().map(|(_, n)| n).sum::<usize>() > 96 * 1024 * 1024
+            || (self.recent.len() > 1
+                && self.recent.iter().map(|(_, n)| n).sum::<usize>() > 128 * 1024 * 1024)
         {
             self.recent.pop_front();
         }
@@ -42,6 +53,7 @@ impl Originals {
 
 struct Picture {
     image: Arc<RenderImage>,
+    raw: Option<Arc<Vec<u8>>>,
     status: Option<&'static str>,
     _load: Option<Task<()>>,
 }
@@ -51,6 +63,7 @@ impl Picture {
         let Some(key) = source else {
             return cx.new(|_| Self {
                 image: preview,
+                raw: None,
                 status: Some("Preview only · over 24 MiB"),
                 _load: None,
             });
@@ -69,69 +82,303 @@ impl Picture {
                 }
             })
             .detach();
-            let job = cx.background_spawn(media::original(key.0.clone(), key.1.clone(), key.2));
-            let task = cx.spawn(async move |picture, cx| {
-                let result = job.await;
-                let _ = picture.update(cx, |picture, cx| {
-                    match result {
-                        Ok(image) => {
-                            let bytes = (0..image.frame_count())
-                                .filter_map(|i| image.as_bytes(i))
-                                .map(<[u8]>::len)
-                                .sum();
-                            picture.image = image;
-                            picture.status = None;
-                            let entity = cx.entity();
-                            cx.default_global::<Originals>().remember(entity, bytes);
+            let preview_only = key.3;
+            let task = if preview_only {
+                let job =
+                    cx.background_spawn(media::preview_image(key.0.clone(), key.1.clone(), key.2));
+                cx.spawn(async move |picture, cx| {
+                    let result = job.await;
+                    let _ = picture.update(cx, |picture, cx| {
+                        match result {
+                            Ok(image) => {
+                                picture.image = image;
+                                picture.status = Some("Preview only · over 24 MiB");
+                            }
+                            Err(error) => {
+                                picture.status = Some(error);
+                                cx.default_global::<Originals>().active.remove(&key);
+                            }
                         }
-                        Err(error) => {
-                            picture.status = Some(error);
-                            cx.default_global::<Originals>().active.remove(&key);
+                        cx.notify();
+                    });
+                })
+            } else {
+                let job = cx.background_spawn(media::original(key.0.clone(), key.1.clone(), key.2));
+                cx.spawn(async move |picture, cx| {
+                    let result = job.await;
+                    let _ = picture.update(cx, |picture, cx| {
+                        match result {
+                            Ok((image, raw)) => {
+                                let decoded_bytes: usize = (0..image.frame_count())
+                                    .filter_map(|i| image.as_bytes(i))
+                                    .map(<[u8]>::len)
+                                    .sum();
+                                let total = decoded_bytes.saturating_add(raw.len());
+                                picture.image = image;
+                                picture.raw = Some(raw);
+                                picture.status = None;
+                                let entity = cx.entity();
+                                cx.default_global::<Originals>().remember(entity, total);
+                            }
+                            Err(error) => {
+                                picture.status = Some(error);
+                                cx.default_global::<Originals>().active.remove(&key);
+                            }
                         }
-                    }
-                    cx.notify();
-                });
-            });
+                        cx.notify();
+                    });
+                })
+            };
             Self {
                 image: preview,
-                status: Some("Loading original…"),
+                raw: None,
+                status: Some(if preview_only {
+                    "Loading preview…"
+                } else {
+                    "Loading original…"
+                }),
                 _load: Some(task),
             }
         })
     }
 }
 
+fn suggested_save_name(raw_name: Option<&str>, bytes: &[u8]) -> String {
+    let ext = match ::image::guess_format(bytes) {
+        Ok(::image::ImageFormat::Jpeg) => "jpg",
+        Ok(::image::ImageFormat::WebP) => "webp",
+        Ok(::image::ImageFormat::Gif) => "gif",
+        _ => "png",
+    };
+    let fallback = format!("image.{ext}");
+    let sanitized = media::sanitize_filename(raw_name.unwrap_or_default(), &fallback);
+    if std::path::Path::new(&sanitized).extension().is_none() {
+        format!("{sanitized}.{ext}")
+    } else {
+        sanitized
+    }
+}
+
 struct Viewer {
     focus: FocusHandle,
-    picture: Entity<Picture>,
+    slides: Vec<Slide>,
+    index: usize,
+    pictures: Vec<Option<Entity<Picture>>>,
+    _observers: Vec<Subscription>,
     zoom: Option<u8>,
     scroll: ScrollHandle,
     drag: Option<Point<Pixels>>,
+    notice: Option<String>,
+    _notice_timer: Option<Task<()>>,
 }
 
-pub(super) fn open(
-    preview: Arc<RenderImage>,
-    source: Option<Source>,
-    window: &Window,
-    cx: &mut App,
-) {
-    if let Some(key) = &source {
-        match cx.default_global::<Originals>().windows.get(key).copied() {
-            Some(None) => return,
-            Some(Some(existing)) => {
-                if existing
-                    .update(cx, |_, window, _| window.activate_window())
-                    .is_ok()
-                {
+impl Viewer {
+    fn new(slides: Vec<Slide>, index: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let len = slides.len();
+        let mut viewer = Self {
+            focus,
+            slides,
+            index: index.min(len.saturating_sub(1)),
+            pictures: vec![None; len],
+            _observers: Vec::new(),
+            zoom: None,
+            scroll: ScrollHandle::new(),
+            drag: None,
+            notice: None,
+            _notice_timer: None,
+        };
+        viewer.ensure_loaded(viewer.index, cx);
+        viewer.update_title(window);
+        viewer
+    }
+
+    fn update_title(&self, window: &mut Window) {
+        let name = self.slides[self.index]
+            .filename
+            .as_deref()
+            .map(|f| media::sanitize_filename(f, ""))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Image".to_owned());
+        let title = if self.slides.len() > 1 {
+            format!(
+                "{name} ({} / {}) — Keycap",
+                self.index + 1,
+                self.slides.len()
+            )
+        } else {
+            format!("{name} — Keycap")
+        };
+        window.set_window_title(&title);
+    }
+
+    fn ensure_loaded(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.pictures[idx].is_none() {
+            let slide = &self.slides[idx];
+            let picture = Picture::get(slide.preview.clone(), slide.source.clone(), cx);
+            let sub = cx.observe(&picture, |_, _, cx| cx.notify());
+            self.pictures[idx] = Some(picture);
+            self._observers.push(sub);
+        }
+    }
+
+    fn current_picture(&self) -> &Entity<Picture> {
+        self.pictures[self.index].as_ref().expect("loaded slide")
+    }
+
+    fn jump_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.slides.len() {
+            return;
+        }
+        self.index = index;
+        self.ensure_loaded(self.index, cx);
+        self.zoom = None;
+        self.scroll.set_offset(Point::default());
+        self.drag = None;
+        self.notice = None;
+        self._notice_timer = None;
+        self.update_title(window);
+        cx.notify();
+    }
+
+    fn step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slides.len() <= 1 {
+            return;
+        }
+        let len = self.slides.len() as isize;
+        let next = (self.index as isize + delta).rem_euclid(len) as usize;
+        self.jump_to(next, window, cx);
+    }
+
+    fn flash_notice(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.notice = Some(message.into());
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(1800));
+        self._notice_timer = Some(cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |v, cx| {
+                v.notice = None;
+                v._notice_timer = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    // gpui_platform_linux 0.3.0 only writes text to X11/Wayland clipboards, so
+    // image copy is macOS-only to avoid wiping the user's clipboard on Linux.
+    #[cfg(target_os = "macos")]
+    fn copy_image(&mut self, cx: &mut Context<Self>) {
+        let Some(raw) = self.current_picture().read(cx).raw.clone() else {
+            return;
+        };
+        match ::image::guess_format(&raw) {
+            Ok(::image::ImageFormat::Png) => {
+                let image = Image::from_bytes(ImageFormat::Png, raw.as_ref().clone());
+                cx.write_to_clipboard(ClipboardItem {
+                    entries: vec![ClipboardEntry::Image(image)],
+                });
+                self.flash_notice("Copied", cx);
+            }
+            Ok(
+                ::image::ImageFormat::Jpeg | ::image::ImageFormat::WebP | ::image::ImageFormat::Gif,
+            ) => {
+                // Transcode to PNG so every macOS paste target receives public.png
+                // with EXIF orientation applied.
+                cx.spawn(async move |this, cx| {
+                    let encoded = cx
+                        .background_spawn(async move { media::encode_clipboard_png(&raw) })
+                        .await;
+                    let _ = this.update(cx, |viewer, cx| match encoded {
+                        Ok(png) => {
+                            let image = Image::from_bytes(ImageFormat::Png, png);
+                            cx.write_to_clipboard(ClipboardItem {
+                                entries: vec![ClipboardEntry::Image(image)],
+                            });
+                            viewer.flash_notice("Copied", cx);
+                        }
+                        Err(_) => viewer.flash_notice("Could not copy image", cx),
+                    });
+                })
+                .detach();
+            }
+            _ => self.flash_notice("Unsupported clipboard image format", cx),
+        }
+    }
+
+    fn save_image(&mut self, cx: &mut Context<Self>) {
+        let Some(raw) = self.current_picture().read(cx).raw.clone() else {
+            return;
+        };
+        let suggested = suggested_save_name(self.slides[self.index].filename.as_deref(), &raw);
+        let dir = std::env::home_dir()
+            .map(|h| h.join("Downloads"))
+            .filter(|d| d.is_dir())
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let receiver = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let dest = match receiver.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return,
+                Ok(Err(_)) | Err(_) => {
+                    let _ = this.update(cx, |viewer, cx| {
+                        viewer.flash_notice("Could not open save dialog", cx);
+                    });
                     return;
                 }
-                cx.default_global::<Originals>().windows.remove(key);
+            };
+            let result = cx
+                .background_spawn(async move { std::fs::write(&dest, raw.as_ref()) })
+                .await;
+            let _ = this.update(cx, |viewer, cx| {
+                if result.is_ok() {
+                    viewer.flash_notice("Saved", cx);
+                } else {
+                    viewer.flash_notice("Could not save image", cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut App) {
+    if slides.get(index).is_none() {
+        return;
+    }
+    let keys: Vec<Source> = slides.iter().filter_map(|s| s.source.clone()).collect();
+    if !keys.is_empty() {
+        let mut stale = Vec::new();
+        for key in &keys {
+            match cx.default_global::<Originals>().windows.get(key).cloned() {
+                Some(None) => return,
+                Some(Some((existing, weak_viewer))) => {
+                    if existing
+                        .update(cx, |_, window, cx| {
+                            window.activate_window();
+                            if let Some(viewer) = weak_viewer.upgrade() {
+                                viewer.update(cx, |v, cx| v.jump_to(index, window, cx));
+                            }
+                        })
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    stale.push(key.clone());
+                }
+                None => {}
             }
-            None => {}
         }
-        cx.default_global::<Originals>()
-            .windows
-            .insert(key.clone(), None);
+        let windows = &mut cx.default_global::<Originals>().windows;
+        for key in stale {
+            windows.remove(&key);
+        }
+        for key in &keys {
+            windows.insert(key.clone(), None);
+        }
     }
     let display = window.display(cx).map(|d| d.id());
     let bounds = Bounds::centered(display, size(px(1080.), px(720.)), cx);
@@ -142,47 +389,42 @@ pub(super) fn open(
         is_resizable: true,
         ..Default::default()
     };
-    let track = source.clone();
-    let cleanup = source.clone();
+    let track = keys.clone();
+    let cleanup = keys;
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-        window.set_window_title("Keycap Image");
         let handle = window.window_handle();
-        if let Some(key) = &track {
-            cx.default_global::<Originals>()
-                .windows
-                .insert(key.clone(), Some(handle));
-        }
-        cx.new(|cx: &mut Context<Viewer>| {
-            if let Some(key) = track {
+        let view = cx.new(|cx: &mut Context<Viewer>| {
+            if !track.is_empty() {
+                let release_keys = track.clone();
                 cx.on_release(move |_, cx| {
                     let windows = &mut cx.default_global::<Originals>().windows;
-                    if windows.get(&key) == Some(&Some(handle)) {
-                        windows.remove(&key);
+                    for key in &release_keys {
+                        if matches!(windows.get(key), Some(Some((h, _))) if *h == handle) {
+                            windows.remove(key);
+                        }
                     }
                 })
                 .detach();
             }
-            let focus = cx.focus_handle();
-            focus.focus(window, cx);
-            let picture = Picture::get(preview, source, cx);
-            cx.observe(&picture, |_, _, cx| cx.notify()).detach();
-            Viewer {
-                focus,
-                picture,
-                zoom: None,
-                scroll: ScrollHandle::new(),
-                drag: None,
+            Viewer::new(slides, index, window, cx)
+        });
+        if !track.is_empty() {
+            let weak = view.downgrade();
+            let windows = &mut cx.default_global::<Originals>().windows;
+            for key in track {
+                windows.insert(key, Some((handle, weak.clone())));
             }
-        })
+        }
+        view
     });
     cx.spawn(async move |cx| {
-        if opening.await.is_err()
-            && let Some(key) = cleanup
-        {
+        if opening.await.is_err() && !cleanup.is_empty() {
             cx.update(|cx| {
                 let windows = &mut cx.default_global::<Originals>().windows;
-                if windows.get(&key) == Some(&None) {
-                    windows.remove(&key);
+                for key in &cleanup {
+                    if matches!(windows.get(key), Some(None)) {
+                        windows.remove(key);
+                    }
                 }
             });
         }
@@ -196,12 +438,19 @@ fn zoomed_size(pixels: Size<DevicePixels>, zoom: u8, scale_factor: f32) -> Size<
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let picture = self.picture.read(cx);
+        let picture = self.current_picture().read(cx);
+        let has_raw = picture.raw.is_some();
         let pixels = picture.image.size(0);
-        let info = picture
+        let dims = picture
             .status
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{} × {}", pixels.width.0, pixels.height.0));
+        let info = match &self.notice {
+            Some(note) => format!("{dims} · {note}"),
+            None => dims,
+        };
+        let total = self.slides.len();
+        let current = self.index + 1;
         let image = img(picture.image.clone())
             .id("viewer-image")
             .object_fit(ObjectFit::Contain)
@@ -214,6 +463,31 @@ impl Render for Viewer {
             .py_2()
             .border_b_1()
             .border_color(cx.theme().border)
+            .when(total > 1, |bar| {
+                bar.child(
+                    Button::new("prev-slide")
+                        .small()
+                        .label("←")
+                        .accessibility_label("Previous image")
+                        .on_click(cx.listener(|v, _, window, cx| v.step(-1, window, cx))),
+                )
+                .child(
+                    div()
+                        .id("slide-counter")
+                        .test_support()
+                        .aria_label(format!("{current} / {total}"))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{current} / {total}")),
+                )
+                .child(
+                    Button::new("next-slide")
+                        .small()
+                        .label("→")
+                        .accessibility_label("Next image")
+                        .on_click(cx.listener(|v, _, window, cx| v.step(1, window, cx))),
+                )
+            })
             .child(div().flex_1().min_w_0().truncate().text_xs().child(info))
             .children(
                 [("Fit", None), ("100%", Some(1)), ("200%", Some(2))]
@@ -230,6 +504,22 @@ impl Render for Viewer {
                                 cx.notify();
                             }))
                     }),
+            );
+        #[cfg(target_os = "macos")]
+        let toolbar = toolbar.child(
+            Button::new("copy-image")
+                .small()
+                .label("Copy")
+                .disabled(!has_raw)
+                .on_click(cx.listener(|v, _, _, cx| v.copy_image(cx))),
+        );
+        let toolbar = toolbar
+            .child(
+                Button::new("save-image")
+                    .small()
+                    .label("Save…")
+                    .disabled(!has_raw)
+                    .on_click(cx.listener(|v, _, _, cx| v.save_image(cx))),
             )
             .child(
                 Button::new("Close")
@@ -283,6 +573,26 @@ impl Render for Viewer {
         let view = crate::macos::window_actions(view);
         view.track_focus(&self.focus)
             .key_context("ImageViewer")
+            .capture_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.modifiers != Modifiers::default() {
+                    return;
+                }
+                match e.keystroke.key.as_str() {
+                    "left" => {
+                        v.step(-1, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "right" => {
+                        v.step(1, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        window.remove_window();
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .size_full()
             .flex()
@@ -295,8 +605,11 @@ impl Render for Viewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Originals, Picture, zoomed_size};
-    use gpui_kit::{AppContext, DevicePixels, RenderImage, TestAppContext, px, size};
+    use super::{Originals, Picture, Slide, Viewer, zoomed_size};
+    use gpui_kit::{
+        AppContext, DevicePixels, RenderImage, TestAppContext, base::Root, px, size,
+        test::TestWindowExt,
+    };
     use std::sync::Arc;
 
     fn thumbnail() -> Arc<RenderImage> {
@@ -307,15 +620,19 @@ mod tests {
 
     #[gpui_kit::test]
     fn viewers_share_only_the_same_original_and_forget_failed_loads(cx: &mut TestAppContext) {
-        let key = ("".into(), "aa".into(), 2);
+        let key = ("".into(), "aa".into(), 2, false);
         let picture = cx.update(|cx| {
             let first = Picture::get(thumbnail(), Some(key.clone()), cx);
             let second = Picture::get(thumbnail(), Some(key.clone()), cx);
             assert_eq!(first, second);
             let cache = cx.default_global::<Originals>();
-            assert!(cache.lookup(&("other".into(), "aa".into(), 2)).is_none());
-            assert!(cache.lookup(&("".into(), "bb".into(), 2)).is_none());
-            assert!(cache.lookup(&("".into(), "aa".into(), 1)).is_none());
+            assert!(
+                cache
+                    .lookup(&("other".into(), "aa".into(), 2, false))
+                    .is_none()
+            );
+            assert!(cache.lookup(&("".into(), "bb".into(), 2, false)).is_none());
+            assert!(cache.lookup(&("".into(), "aa".into(), 1, false)).is_none());
             first
         });
         // Empty socket path fails locally. The old viewer retains its preview.
@@ -329,7 +646,7 @@ mod tests {
     #[gpui_kit::test]
     fn cached_originals_expire_by_recency_and_decoded_size(cx: &mut TestAppContext) {
         let mut cache = Originals::default();
-        let key = |i| ("path".into(), "aa".into(), i);
+        let key = |i| ("path".into(), "aa".into(), i, false);
         for i in 0..5 {
             let picture = cx.update(|cx| Picture::get(thumbnail(), None, cx));
             cache.active.insert(key(i), picture.downgrade());
@@ -338,9 +655,11 @@ mod tests {
         }
         assert_eq!(cache.recent.len(), 4);
         assert!(cache.lookup(&key(1)).is_none());
+        // A max-size image (120 MiB) fits under the 128 MiB cap alongside small entries,
+        // while an entry over the cap evicts older entries without evicting itself.
         cache.remember(
             cx.update(|cx| Picture::get(thumbnail(), None, cx)),
-            96 * 1024 * 1024,
+            128 * 1024 * 1024,
         );
         assert_eq!(cache.recent.len(), 1);
         assert!(cache.lookup(&key(0)).is_none());
@@ -353,45 +672,159 @@ mod tests {
         assert_eq!(zoomed_size(original, 2, 2.), size(px(1440.), px(900.)));
     }
 
+    #[test]
+    fn suggested_save_name_uses_format_fallback_when_empty_or_extensionless() {
+        let mut jpg = Vec::new();
+        ::image::DynamicImage::ImageRgb8(::image::RgbImage::new(2, 2))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpg),
+                ::image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        assert_eq!(super::suggested_save_name(None, &jpg), "image.jpg");
+        assert_eq!(super::suggested_save_name(Some(".."), &jpg), "image.jpg");
+        assert_eq!(super::suggested_save_name(Some("photo"), &jpg), "photo.jpg");
+        assert_eq!(
+            super::suggested_save_name(Some("diagram.png"), &jpg),
+            "diagram.png"
+        );
+    }
+
     #[gpui_kit::test]
-    fn viewer_deduplicates_open_window_per_source_and_cleans_up_on_close(cx: &mut TestAppContext) {
+    fn viewer_deduplicates_open_window_across_gallery_slides_and_cleans_up(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(crate::init);
         let main = cx.open_window(size(px(600.), px(400.)), |window, cx| {
-            gpui_kit::base::Root::new(cx.new(|_| gpui_kit::Empty), window, cx)
+            Root::new(cx.new(|_| gpui_kit::Empty), window, cx)
         });
-        let source = ("".into(), "aa".into(), 9);
+        let s0 = ("".into(), "aa".into(), 9, false);
+        let s1 = ("".into(), "aa".into(), 10, false);
+        let slides = || {
+            vec![
+                Slide {
+                    preview: thumbnail(),
+                    source: Some(s0.clone()),
+                    filename: Some("first.png".into()),
+                },
+                Slide {
+                    preview: thumbnail(),
+                    source: Some(s1.clone()),
+                    filename: Some("second.png".into()),
+                },
+            ]
+        };
         cx.update_window(main.into(), |_, window, cx| {
-            super::open(thumbnail(), Some(source.clone()), window, cx);
-            super::open(thumbnail(), Some(source.clone()), window, cx);
+            super::open(slides(), 0, window, cx);
+            super::open(slides(), 0, window, cx);
         })
         .unwrap();
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 2);
 
-        // Opening again while open activates instead of spawning a duplicate.
+        // Opening slide 1 of the same gallery reuses the existing window and jumps to slide 1.
         cx.update_window(main.into(), |_, window, cx| {
-            super::open(thumbnail(), Some(source.clone()), window, cx);
+            super::open(slides(), 1, window, cx);
         })
         .unwrap();
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 2);
 
-        // Closing removes the entry so the image can be opened again.
         let viewer = cx
             .windows()
             .into_iter()
             .find(|w| w.window_id() != main.window_id())
             .unwrap();
-        cx.update_window(viewer, |_, window, _| window.remove_window())
-            .unwrap();
+        cx.update_window(viewer, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("slide-counter").label(), Some("2 / 2"));
+            window.remove_window();
+        })
+        .unwrap();
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
         cx.update(|cx| {
-            assert!(
-                !cx.default_global::<Originals>()
-                    .windows
-                    .contains_key(&source)
-            )
+            let windows = &cx.default_global::<Originals>().windows;
+            assert!(!windows.contains_key(&s0));
+            assert!(!windows.contains_key(&s1));
         });
+    }
+
+    #[gpui_kit::test]
+    fn viewer_steps_gallery_with_arrows_and_handles_copy_and_oversized_state(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(800.), px(500.)), |window, cx| {
+            let slides = vec![
+                Slide {
+                    preview: thumbnail(),
+                    source: None,
+                    filename: Some("first.png".into()),
+                },
+                Slide {
+                    preview: thumbnail(),
+                    source: None,
+                    filename: Some("second.jpg".into()),
+                },
+            ];
+            let view = cx.new(|cx| Viewer::new(slides, 0, window, cx));
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        let mut png = Vec::new();
+        ::image::DynamicImage::ImageRgba8(::image::RgbaImage::new(2, 2))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                ::image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut jpg = Vec::new();
+        ::image::DynamicImage::ImageRgb8(::image::RgbImage::new(2, 2))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpg),
+                ::image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("prev-slide").visible());
+            assert!(window.find("next-slide").visible());
+            // Oversized / preview-only slide disables Save (and Copy on macOS).
+            assert_eq!(window.find("save-image").disabled(), Some(true));
+            #[cfg(target_os = "macos")]
+            assert_eq!(window.find("copy-image").disabled(), Some(true));
+            assert_eq!(view.read(cx).index, 0);
+            window.press("right", cx);
+            assert_eq!(view.read(cx).index, 1);
+            window.press("left", cx);
+            assert_eq!(view.read(cx).index, 0);
+
+            let pic = view.read(cx).current_picture().clone();
+            pic.update(cx, |p, _| p.raw = Some(Arc::new(png.clone())));
+            window.render_frame(cx);
+            assert_ne!(window.find("save-image").disabled(), Some(true));
+            #[cfg(target_os = "macos")]
+            {
+                window.click("copy-image", cx);
+                assert_eq!(view.read(cx).notice.as_deref(), Some("Copied"));
+                assert!(cx.read_from_clipboard().is_some());
+            }
+            // Non-PNG still on slide 1 transcodes to PNG on macOS.
+            window.press("right", cx);
+            let pic1 = view.read(cx).current_picture().clone();
+            pic1.update(cx, |p, _| p.raw = Some(Arc::new(jpg.clone())));
+            window.render_frame(cx);
+            #[cfg(target_os = "macos")]
+            window.click("copy-image", cx);
+        })
+        .unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            cx.run_until_parked();
+            cx.read(|cx| assert_eq!(view.read(cx).notice.as_deref(), Some("Copied")));
+        }
     }
 }

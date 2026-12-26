@@ -19,21 +19,56 @@ pub(super) const VIDEO_ERROR: &str = "Cannot play this video";
 
 /// Decode in the background. RenderImage takes BGRA frames, not encoded files.
 pub(super) fn decode(input: Vec<u8>, motion: bool) -> Result<Arc<RenderImage>, &'static str> {
-    decode_image(input, motion, (960, 540))
+    decode_image(&input, motion, (960, 540))
 }
 
-pub(super) fn original(data: Vec<u8>) -> Result<Arc<RenderImage>, &'static str> {
+pub(super) fn original(data: &[u8]) -> Result<Arc<RenderImage>, &'static str> {
     // Animate GIFs in the viewer only when all frames fit at native resolution
     // without shrinking or truncation; otherwise keep a truthful full-size still.
-    let is_gif = ImageReader::new(Cursor::new(&data))
+    let is_gif = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()
         .and_then(|r| r.format())
         == Some(ImageFormat::Gif);
-    if is_gif && let Some(animated) = decode_native_gif(&data) {
+    if is_gif && let Some(animated) = decode_native_gif(data) {
         return Ok(animated);
     }
     decode_image(data, false, (MAX_EDGE, MAX_EDGE))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn encode_png(data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    limits.max_image_width = Some(MAX_EDGE);
+    limits.max_image_height = Some(MAX_EDGE);
+    let mut reader = ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|_| INVALID)?;
+    if !matches!(
+        reader.format(),
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP)
+    ) {
+        return Err(INVALID);
+    }
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|_| INVALID)?;
+    let (w, h) = decoder.dimensions();
+    if u64::from(w) * u64::from(h) * 4 > MAX_DECODED_BYTES {
+        return Err(TOO_BIG);
+    }
+    limits.reserve(decoder.total_bytes()).map_err(|_| TOO_BIG)?;
+    decoder.set_limits(limits).map_err(|_| TOO_BIG)?;
+    let orientation = decoder.orientation();
+    let mut decoded = DynamicImage::from_decoder(decoder).map_err(|_| INVALID)?;
+    if let Ok(orientation) = orientation {
+        decoded.apply_orientation(orientation);
+    }
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .map_err(|_| INVALID)?;
+    Ok(png)
 }
 
 fn decode_native_gif(data: &[u8]) -> Option<Arc<RenderImage>> {
@@ -63,7 +98,7 @@ fn decode_native_gif(data: &[u8]) -> Option<Arc<RenderImage>> {
 }
 
 pub(super) fn decode_image(
-    data: Vec<u8>,
+    data: &[u8],
     motion: bool,
     bounds: (u32, u32),
 ) -> Result<Arc<RenderImage>, &'static str> {
@@ -71,7 +106,7 @@ pub(super) fn decode_image(
     limits.max_alloc = Some(MAX_DECODED_BYTES);
     limits.max_image_width = Some(MAX_EDGE);
     limits.max_image_height = Some(MAX_EDGE);
-    let mut reader = ImageReader::new(Cursor::new(&data))
+    let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .map_err(|_| INVALID)?;
     if reader.format() == Some(ImageFormat::Gif) && motion {
@@ -302,7 +337,7 @@ mod tests {
         encoder
             .encode_image(&DynamicImage::new_rgb8(12, 6))
             .unwrap();
-        for view in [decode(jpeg.clone(), false), original(jpeg)] {
+        for view in [decode(jpeg.clone(), false), original(&jpeg)] {
             let size = view.unwrap().size(0);
             assert_eq!((size.width.0, size.height.0), (6, 12));
         }
@@ -317,7 +352,7 @@ mod tests {
         let bytes = bytes.into_inner();
         let thumb = decode(bytes.clone(), false).unwrap();
         assert_eq!(thumb.size(0).width.0, 960);
-        let full = original(bytes).unwrap();
+        let full = original(&bytes).unwrap();
         assert_eq!(full.size(0).width.0, 1440);
         assert_eq!(full.size(0).height.0, 12);
     }
@@ -336,7 +371,7 @@ mod tests {
         assert_eq!(still.frame_count(), 1);
         assert_eq!(still.as_bytes(0).unwrap(), [0, 0, 255, 255]);
         assert_eq!(decode(bytes.clone(), true).unwrap().frame_count(), 2);
-        assert_eq!(original(bytes).unwrap().frame_count(), 2);
+        assert_eq!(original(&bytes).unwrap().frame_count(), 2);
         assert!(decode(b"not an image".to_vec(), false).is_err());
     }
 

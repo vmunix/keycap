@@ -88,12 +88,12 @@ async fn prepare(source: Source) -> Result<Vec<Attachment>, &'static str> {
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let thumbnail = if matches!(ext.as_str(), "mp4" | "mov" | "webm") {
-            None
-        } else {
+        let thumbnail = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
             // Large phone images may exceed the preview decoder's pixel budget.
             // A failed thumbnail should not drop the other selected files.
             media::draft_thumbnail(path.clone()).await.ok()
+        } else {
+            None
         };
         attachments.push(Attachment {
             path,
@@ -186,7 +186,7 @@ impl Inbox {
             draft.files.error = Some(if draft.target.is_some() {
                 "Finish the message action before attaching files"
             } else {
-                "Attach up to five images or videos at a time"
+                "Attach up to five files at a time"
             });
             cx.notify();
             return;
@@ -253,7 +253,7 @@ impl Inbox {
         Button::new("attach")
             .outline()
             .label("+")
-            .tooltip("Attach up to five images or videos · 24 MiB each")
+            .tooltip("Attach up to five files · 24 MiB each")
             .disabled(disabled)
             .on_click(cx.listener(move |s, _, _, cx| s.pick_files(id.clone(), cx)))
     }
@@ -593,5 +593,16 @@ mod tests {
             });
             Root::new(entity, window, cx)
         });
+    }
+
+    #[test]
+    fn staging_non_image_document_skips_thumbnail_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("trace.log");
+        std::fs::write(&log, b"panic at src/main.rs:42\n").unwrap();
+        let items = block_on(prepare(Source::Paths(vec![log]))).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path.file_name().unwrap(), "trace.log");
+        assert!(items[0].thumbnail.is_none());
     }
 }

@@ -4,16 +4,69 @@ pub(super) use video::Video;
 
 use super::{Backend, Conversation, Inbox};
 use crate::chat::Message;
-use crate::media::{CacheKey, Card, Item, State, Target};
+use crate::media::{Attachment, CacheKey, Card, Item, State, Target};
 use gpui_kit::{
     component::{
-        ActiveTheme, IconName, Sizable,
+        ActiveTheme, Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
         tooltip::Tooltip,
     },
     prelude::*,
     *,
 };
+use std::{
+    collections::HashMap,
+    fs,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::PathBuf,
+    sync::Arc,
+};
+
+pub(super) enum FileOp {
+    Active { downloading: bool, _task: Task<()> },
+    Status(&'static str),
+}
+
+impl FileOp {
+    fn busy(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FileOps {
+    ops: HashMap<(String, u32), FileOp>,
+    open_dir: Option<tempfile::TempDir>,
+    open_seq: u64,
+}
+
+impl FileOps {
+    pub(super) fn cleanup(&mut self) {
+        self.ops.clear();
+        self.open_dir = None;
+    }
+
+    fn next_open_path(&mut self, filename: &str) -> Result<PathBuf, &'static str> {
+        let root = if let Some(dir) = &self.open_dir {
+            dir.path().to_path_buf()
+        } else {
+            let dir = tempfile::Builder::new()
+                .prefix("keycap-open-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .map_err(|_| "Cannot create temporary folder")?;
+            let path = dir.path().to_path_buf();
+            self.open_dir = Some(dir);
+            path
+        };
+        self.open_seq = self.open_seq.wrapping_add(1);
+        let sub = root.join(self.open_seq.to_string());
+        fs::create_dir(&sub).map_err(|_| "Cannot create temporary folder")?;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700))
+            .map_err(|_| "Cannot create temporary folder")?;
+        Ok(sub.join(filename))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Intent {
@@ -94,17 +147,322 @@ impl Inbox {
         let Some(Backend(path)) = &self.backend else {
             return;
         };
-        let Some(file) = self
-            .current_media(chat, item)
-            .and_then(|m| m.attachment.as_ref())
+        let Some(thread) = self.chat(chat) else {
+            return;
+        };
+        let Ok(index) = thread
+            .messages
+            .binary_search_by_key(&item.message, |m| m.id)
         else {
             return;
         };
+        if self.current_media(chat, item).is_none() {
+            return;
+        }
         let Some(State::Ready(Card::Picture(image))) = self.media.state(item) else {
             return;
         };
-        let source = (!file.oversized()).then(|| (path.clone(), chat.to_owned(), item.message));
-        viewer::open(image.clone(), source, window, cx);
+        let range = self.timeline.galleries.range(index);
+        let placeholder = || {
+            Arc::new(RenderImage::new(vec![::image::Frame::new(
+                ::image::RgbaImage::new(1, 1),
+            )]))
+        };
+        let mut slides = Vec::new();
+        let mut current = 0;
+        for msg in &thread.messages[range] {
+            let Some(att) = msg.attachment.as_ref() else {
+                continue;
+            };
+            let (preview, has_preview) = if msg.id == item.message {
+                current = slides.len();
+                (image.clone(), true)
+            } else if let Some(msg_item) = Item::for_message(msg, "").into_iter().next()
+                && let Some(State::Ready(Card::Picture(pic))) = self.media.state(&msg_item)
+            {
+                (pic.clone(), true)
+            } else {
+                (placeholder(), false)
+            };
+            let source = if !att.oversized() {
+                Some((path.clone(), chat.to_owned(), msg.id, false))
+            } else if !has_preview && att.gallery_image() {
+                Some((path.clone(), chat.to_owned(), msg.id, true))
+            } else {
+                None
+            };
+            slides.push(viewer::Slide {
+                preview,
+                source,
+                filename: att.raw_filename().map(str::to_owned),
+            });
+        }
+        if !slides.is_empty() {
+            viewer::open(slides, current, window, cx);
+        }
+    }
+
+    fn save_attachment(
+        &mut self,
+        chat_id: String,
+        msg_id: u32,
+        filename: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Backend(socket)) = self.backend.clone() else {
+            return;
+        };
+        let key = (chat_id.clone(), msg_id);
+        if self.file_ops.ops.get(&key).is_some_and(FileOp::busy) {
+            return;
+        }
+        let dir = std::env::home_dir()
+            .map(|h| h.join("Downloads"))
+            .filter(|d| d.is_dir())
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let receiver = cx.prompt_for_new_path(&dir, Some(&filename));
+        let insert_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let dest = match receiver.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => {
+                    let _ = this.update(cx, |s, cx| {
+                        s.file_ops.ops.remove(&key);
+                        cx.notify();
+                    });
+                    return;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    let _ = this.update(cx, |s, cx| {
+                        s.file_ops
+                            .ops
+                            .insert(key, FileOp::Status("Could not open save dialog"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |s, cx| {
+                if let Some(FileOp::Active { downloading, .. }) = s.file_ops.ops.get_mut(&key) {
+                    *downloading = true;
+                }
+                cx.notify();
+            });
+            let downloaded = cx
+                .background_spawn(crate::media::download_file(socket, chat_id, msg_id))
+                .await;
+            let status = match downloaded {
+                Ok(bytes) => match cx
+                    .background_spawn(async move { fs::write(&dest, bytes) })
+                    .await
+                {
+                    Ok(()) => "Saved",
+                    Err(_) => "Could not save file",
+                },
+                Err(err) => err,
+            };
+            let _ = this.update(cx, |s, cx| {
+                s.file_ops.ops.insert(key, FileOp::Status(status));
+                cx.notify();
+            });
+        });
+        self.file_ops.ops.insert(
+            insert_key,
+            FileOp::Active {
+                downloading: false,
+                _task: task,
+            },
+        );
+        cx.notify();
+    }
+
+    fn open_attachment(
+        &mut self,
+        chat_id: String,
+        msg_id: u32,
+        filename: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Backend(socket)) = self.backend.clone() else {
+            return;
+        };
+        let key = (chat_id.clone(), msg_id);
+        if self.file_ops.ops.get(&key).is_some_and(FileOp::busy) {
+            return;
+        }
+        let dest = match self.file_ops.next_open_path(&filename) {
+            Ok(path) => path,
+            Err(err) => {
+                self.file_ops.ops.insert(key, FileOp::Status(err));
+                cx.notify();
+                return;
+            }
+        };
+        let insert_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let downloaded = cx
+                .background_spawn(crate::media::download_file(socket, chat_id, msg_id))
+                .await;
+            let status = match downloaded {
+                Ok(bytes) => {
+                    let target = dest.clone();
+                    let written = cx
+                        .background_spawn(async move {
+                            let mut file = fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .mode(0o600)
+                                .open(&target)?;
+                            std::io::Write::write_all(&mut file, &bytes)
+                        })
+                        .await;
+                    match written {
+                        Ok(()) => {
+                            let launched = cx
+                                .background_spawn(async move {
+                                    if !dest.is_absolute() {
+                                        return false;
+                                    }
+                                    let mut cmd = if cfg!(target_os = "macos") {
+                                        let mut c = std::process::Command::new("open");
+                                        c.arg("--").arg(&dest);
+                                        c
+                                    } else {
+                                        // xdg-open rejects "--"; absolute paths start with "/".
+                                        let mut c = std::process::Command::new("xdg-open");
+                                        c.arg(&dest);
+                                        c
+                                    };
+                                    cmd.env_remove("KEYCAP_GITHUB_TOKEN")
+                                        .env_remove("KEYCAP_LINEAR_API_KEY")
+                                        .stdin(std::process::Stdio::null())
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        .status()
+                                        .is_ok_and(|s| s.success())
+                                })
+                                .await;
+                            if launched {
+                                "Opened"
+                            } else {
+                                "Could not open file"
+                            }
+                        }
+                        Err(_) => "Could not write file",
+                    }
+                }
+                Err(err) => err,
+            };
+            let _ = this.update(cx, |s, cx| {
+                s.file_ops.ops.insert(key, FileOp::Status(status));
+                cx.notify();
+            });
+        });
+        self.file_ops.ops.insert(
+            insert_key,
+            FileOp::Active {
+                downloading: true,
+                _task: task,
+            },
+        );
+        cx.notify();
+    }
+
+    fn file_card(
+        &self,
+        chat: &Conversation,
+        msg: &Message,
+        att: &Attachment,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let filename = att.safe_filename();
+        let size_label = crate::media::format_bytes(att.size());
+        let subtitle = if att.oversized() {
+            format!("{size_label} · Over 24 MiB")
+        } else {
+            size_label
+        };
+        let key = (chat.id.clone(), msg.id);
+        let op = self.file_ops.ops.get(&key);
+        let loading = op.is_some_and(FileOp::busy);
+        let status = match op {
+            Some(FileOp::Active {
+                downloading: false, ..
+            }) => Some("Saving…"),
+            Some(FileOp::Active {
+                downloading: true, ..
+            }) => Some("Downloading…"),
+            Some(FileOp::Status(s)) => Some(*s),
+            None => None,
+        };
+        let chat_save = chat.id.clone();
+        let file_save = filename.clone();
+        let chat_open = chat.id.clone();
+        let file_open = filename.clone();
+        let msg_id = msg.id;
+        div()
+            .id("file-card")
+            .test_support()
+            .mt_1()
+            .px_3()
+            .py_2()
+            .max_w(px(460.))
+            .rounded_md()
+            .bg(theme.muted)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(filename),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(match status {
+                                Some(s) if !subtitle.is_empty() => format!("{subtitle} · {s}"),
+                                Some(s) => s.to_owned(),
+                                None => subtitle,
+                            }),
+                    ),
+            )
+            .when(!att.oversized(), |card| {
+                card.child(
+                    Button::new("save-attachment")
+                        .xsmall()
+                        .label("Save…")
+                        .disabled(loading)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.save_attachment(chat_save.clone(), msg_id, file_save.clone(), cx);
+                        })),
+                )
+                .when(att.can_open_externally(), |card| {
+                    card.child(
+                        Button::new("open-attachment")
+                            .xsmall()
+                            .ghost()
+                            .label("Open")
+                            .disabled(loading)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.open_attachment(chat_open.clone(), msg_id, file_open.clone(), cx);
+                            })),
+                    )
+                })
+            })
     }
 
     pub(super) fn dispatch_media(
@@ -247,6 +605,9 @@ impl Inbox {
         let mut view = div().min_w_0();
         if self.backend.is_none() || msg.id == 0 {
             return view;
+        }
+        if let Some(att) = msg.attachment.as_ref().filter(|a| a.is_document()) {
+            view = view.child(self.file_card(chat, msg, att, cx));
         }
         for (index, item) in Item::for_message(msg, &self.settings.repository)
             .into_iter()
@@ -735,5 +1096,130 @@ mod tests {
             assert_eq!(cx.windows().len(), 1);
             assert_eq!(cx.windows()[0].window_id(), main.window_id());
         }
+    }
+
+    #[gpui_kit::test]
+    fn document_attachment_renders_file_card_and_gates_open_button(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        cx.update(crate::init);
+        let make = |id: u32, filename: &str, mime: &str, size_bytes: i64| {
+            let att: crate::media::Attachment = serde_json::from_value(serde_json::json!({
+                "object":{"filename":filename,"mimeType":mime,"size":size_bytes}
+            }))
+            .unwrap();
+            crate::chat::Message {
+                id,
+                author: "maya".into(),
+                time: "10:00".into(),
+                body: att.label(),
+                meta: crate::actions::Meta {
+                    attachment: true,
+                    ..Default::default()
+                },
+                attachment: Some(att),
+                ..Default::default()
+            }
+        };
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = crate::preview::conversations();
+                chats.truncate(1);
+                chats[0].messages = vec![
+                    make(10, "crash.log", "text/plain", 2048),
+                    make(11, "deploy.sh", "application/x-sh", 2048),
+                    make(
+                        12,
+                        "huge.log",
+                        "text/plain",
+                        crate::media::MAX_BYTES as i64 + 1,
+                    ),
+                ];
+                let mut inbox = super::Inbox::new(chats, window, cx);
+                inbox.backend = Some(super::Backend("unused".into()));
+                inbox.status = crate::inbox::Status::Ready {
+                    thread_offline: false,
+                };
+                inbox.selected = Some("api".into());
+                inbox.history.reset(3);
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .within(("message", 10usize))
+                    .try_find("file-card")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within(("message", 10usize))
+                    .try_find("save-attachment")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within(("message", 10usize))
+                    .try_find("open-attachment")
+                    .is_some()
+            );
+            // Executable scripts offer Save only, never 1-click Open.
+            assert!(
+                window
+                    .within(("message", 11usize))
+                    .try_find("save-attachment")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within(("message", 11usize))
+                    .try_find("open-attachment")
+                    .is_none()
+            );
+            // Oversized documents hide both Save and Open buttons.
+            assert!(
+                window
+                    .within(("message", 12usize))
+                    .try_find("file-card")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within(("message", 12usize))
+                    .try_find("save-attachment")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .within(("message", 12usize))
+                    .try_find("open-attachment")
+                    .is_none()
+            );
+        })
+        .unwrap();
+
+        // Verify FileOps allocates isolated 0700 temp subdirs without collision and cleans up.
+        let mut ops = super::FileOps::default();
+        let p1 = ops.next_open_path("report.pdf").unwrap();
+        let p2 = ops.next_open_path("report.pdf").unwrap();
+        assert_ne!(p1, p2);
+        assert!(p1.is_absolute());
+        let root = p1.parent().unwrap().parent().unwrap().to_path_buf();
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(p1.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        ops.cleanup();
+        assert!(!root.exists());
     }
 }

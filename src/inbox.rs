@@ -78,6 +78,7 @@ pub struct Inbox {
     timeline: history::Timeline,
     username: Option<String>,
     media: crate::media::Media,
+    file_ops: media::FileOps,
     video: Option<media::Video>,
     avatars: avatars::Avatars,
     settings: Settings,
@@ -113,6 +114,7 @@ impl Inbox {
             for draft in s.drafts.values_mut() {
                 draft.discard_files();
             }
+            s.file_ops.cleanup();
             async {}
         })
         .detach();
@@ -170,6 +172,7 @@ impl Inbox {
             timeline: history::Timeline::preview(&chats),
             username: None,
             media: Default::default(),
+            file_ops: Default::default(),
             video: None,
             avatars: Default::default(),
             settings,

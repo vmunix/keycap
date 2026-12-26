@@ -40,7 +40,7 @@ pub(crate) async fn load(path: PathBuf, name: String) -> Result<Arc<RenderImage>
         if data.len() as u64 > LIMIT {
             return Err(UNAVAILABLE);
         }
-        image::decode_image(data, false, (64, 64))
+        image::decode_image(&data, false, (64, 64))
     };
     // Keep remote HTTPS avatar fetches on the background media pool so they
     // cannot block the interactive viewer and composer thumbnail pool.
