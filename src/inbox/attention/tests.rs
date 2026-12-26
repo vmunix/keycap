@@ -318,3 +318,54 @@ fn changing_bot_accounts_rescans_unread_feed_hits_after_restart() {
     assert_eq!(p.pending.keys().copied().collect::<Vec<_>>(), [10]);
     assert_eq!((p.through, p.target), (4, 12));
 }
+
+#[gpui_kit::test]
+fn show_hit_under_failed_status_keeps_target_position(cx: &mut TestAppContext) {
+    cx.update(init);
+    let mut entity = None;
+    let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+        let view = cx.new(|cx| {
+            let mut inbox = Inbox::new(preview::conversations(), window, cx);
+            inbox.backend = Some(Backend("unused".into()));
+            inbox.selected = Some("api".into());
+            inbox.status = crate::inbox::Status::Failed("Offline");
+            inbox
+        });
+        entity = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = entity.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |inbox, cx| {
+            inbox.show_hit("api".into(), 99, window, cx);
+        });
+        let inbox = view.read(cx);
+        assert_eq!(inbox.timeline.positions["api"].message, 99);
+        assert_eq!(inbox.timeline.highlight, Some(99));
+        assert!(matches!(inbox.status, crate::inbox::Status::Loading));
+
+        // Even when the hit is already in chat.messages, Status::Failed must reload and keep highlight.
+        view.update(cx, |inbox, cx| {
+            inbox.chats[0].messages = preview::conversations().remove(0).messages;
+            inbox.status = crate::inbox::Status::Failed("Offline");
+            inbox.show_hit("api".into(), 5, window, cx);
+        });
+        let inbox = view.read(cx);
+        assert_eq!(inbox.timeline.positions["api"].message, 5);
+        assert_eq!(inbox.timeline.highlight, Some(5));
+        assert!(matches!(inbox.status, crate::inbox::Status::Loading));
+
+        // Search inside Quiet feeds panel must not close the panel on Enter or switch threads on Ctrl+Tab.
+        view.update(cx, |inbox, cx| {
+            inbox.show_panel(crate::inbox::Panel::Feeds, window, cx);
+        });
+        window.render_frame(cx);
+        window.input("builds", cx);
+        window.press("enter", cx);
+        window.press("ctrl-tab", cx);
+        let inbox = view.read(cx);
+        assert!(inbox.panel == Some(crate::inbox::Panel::Feeds));
+        assert_eq!(inbox.selected.as_deref(), Some("api"));
+    })
+    .unwrap();
+}

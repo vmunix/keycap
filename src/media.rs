@@ -94,7 +94,7 @@ pub(crate) fn validate_upload(path: &std::path::Path) -> Result<(), &'static str
 }
 
 pub(crate) async fn draft_thumbnail(path: PathBuf) -> Result<Arc<RenderImage>, &'static str> {
-    on_media_thread(move || {
+    on_interactive_thread(move || {
         use std::io::Read;
         let mut bytes = Vec::new();
         std::fs::File::open(path)
@@ -301,29 +301,30 @@ pub async fn original(
     message: u32,
 ) -> Result<Arc<RenderImage>, &'static str> {
     let data = rpc::media::download(&path, &chat, message, false).await?;
-    on_media_thread(move || image::original(data)).await
+    on_interactive_thread(move || image::original(data)).await
 }
 
-// DNS, HTTP and video decoding can block even after the user has switched chats.
-// Keep those jobs off the executor shared with the chat socket.
-async fn on_media_thread<T: Send + 'static>(
+type Job = Box<dyn FnOnce() + Send>;
+
+fn spawn_pool(threads: usize) -> async_channel::Sender<Job> {
+    let (tx, rx) = async_channel::bounded::<Job>(threads);
+    for _ in 0..threads {
+        let rx = rx.clone();
+        std::thread::spawn(move || {
+            while let Ok(job) = rx.recv_blocking() {
+                job();
+            }
+        });
+    }
+    tx
+}
+
+async fn run_on_pool<T: Send + 'static>(
+    pool: &async_channel::Sender<Job>,
     work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
 ) -> Result<T, &'static str> {
-    type Job = Box<dyn FnOnce() + Send>;
-    static JOBS: std::sync::LazyLock<async_channel::Sender<Job>> = std::sync::LazyLock::new(|| {
-        let (tx, rx) = async_channel::bounded::<Job>(3);
-        for _ in 0..3 {
-            let rx = rx.clone();
-            std::thread::spawn(move || {
-                while let Ok(job) = rx.recv_blocking() {
-                    job();
-                }
-            });
-        }
-        tx
-    });
     let (reply, result) = async_channel::bounded(1);
-    JOBS.send(Box::new(move || {
+    pool.send(Box::new(move || {
         if !reply.is_closed() {
             let _ = reply.try_send(work());
         }
@@ -331,6 +332,26 @@ async fn on_media_thread<T: Send + 'static>(
     .await
     .map_err(|_| "Preview unavailable")?;
     result.recv().await.map_err(|_| "Preview unavailable")?
+}
+
+// DNS, HTTP and video decoding can block even after the user has switched chats.
+// Keep those jobs off the executor shared with the chat socket.
+async fn on_media_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
+) -> Result<T, &'static str> {
+    static JOBS: std::sync::LazyLock<async_channel::Sender<Job>> =
+        std::sync::LazyLock::new(|| spawn_pool(3));
+    run_on_pool(&JOBS, work).await
+}
+
+// Keep user-initiated viewer, avatar, and composer staging work separate from
+// slow background link previews and ffmpeg transcodes.
+pub(crate) async fn on_interactive_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
+) -> Result<T, &'static str> {
+    static INTERACTIVE: std::sync::LazyLock<async_channel::Sender<Job>> =
+        std::sync::LazyLock::new(|| spawn_pool(2));
+    run_on_pool(&INTERACTIVE, work).await
 }
 
 pub enum Card {

@@ -15,7 +15,7 @@ pub(crate) mod media;
 mod send;
 pub mod service;
 mod updates;
-pub use updates::{listen, mark_read};
+pub use updates::{SERVICE_STOPPED, listen, mark_read};
 
 // Go slices can be null. A missing field is a different response shape.
 fn nullable_list<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -26,7 +26,7 @@ fn nullable_list<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 
 const TRANSPORT: &str = "Keybase RPC connection failed.";
 const INVALID: &str = "Unexpected Keybase RPC response.";
-const SIGNED_OUT: &str = "Keybase login required.";
+pub(crate) const SIGNED_OUT: &str = "Keybase login required.";
 
 #[derive(Deserialize)]
 struct Status {
@@ -187,7 +187,7 @@ async fn thread(
         Args {
             id: hex::decode(id).map_err(|_| INVALID)?,
             identify: 1,
-            query: json!({"markAsRead": false}),
+            query: json!({"markAsRead": false, "enableDeletePlaceholders": true}),
             pagination: Pagination {
                 num: query.count,
                 next: query.next.clone().map(Into::into),
@@ -267,10 +267,17 @@ struct Thread {
 }
 
 #[derive(Deserialize)]
+struct Placeholder {
+    #[serde(rename = "messageID")]
+    id: u32,
+}
+
+#[derive(Deserialize)]
 struct Entry {
     state: u8,
     valid: Option<Valid>,
     error: Option<Server>,
+    placeholder: Option<Placeholder>,
 }
 
 #[derive(Deserialize)]
@@ -447,6 +454,11 @@ pub fn decode(request: &Request, bytes: &[u8]) -> Result<Page, &'static str> {
                             ..Default::default()
                         })
                     }
+                    4 => {
+                        if let Some(placeholder) = entry.placeholder {
+                            newest = newest.max(placeholder.id);
+                        }
+                    }
                     _ => continue,
                 }
             }
@@ -464,12 +476,18 @@ pub fn decode(request: &Request, bytes: &[u8]) -> Result<Page, &'static str> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Summary {
+    Text {
+        id: u32,
+        author: String,
+        excerpt: String,
+    },
+    Deleted(u32),
+}
+
 /// Rebuild local attention previews without reading intervening history.
-pub async fn summaries(
-    path: &Path,
-    id: &str,
-    ids: &[u32],
-) -> Result<Vec<(u32, String, String)>, &'static str> {
+pub async fn summaries(path: &Path, id: &str, ids: &[u32]) -> Result<Vec<Summary>, &'static str> {
     #[derive(Serialize)]
     struct Args<'a> {
         #[serde(rename = "conversationID", with = "serde_bytes")]
@@ -503,29 +521,48 @@ pub async fn summaries(
     if batch.offline {
         return Err(TRANSPORT);
     }
-    Ok(batch
-        .messages
-        .into_iter()
-        .filter_map(|entry| {
-            let msg = entry.valid?;
-            if entry.state != 1
-                || msg.client_header.ephemeral.is_some()
-                || msg.sender_device_revoked_at.is_some()
-            {
-                return None;
+    let mut present = std::collections::HashSet::new();
+    let mut complete = !batch.messages.is_empty();
+    let mut results = Vec::new();
+    for entry in batch.messages {
+        match entry.state {
+            1 => {
+                let msg = entry.valid.ok_or(INVALID)?;
+                let id = msg.server_header.id;
+                present.insert(id);
+                if msg.client_header.ephemeral.is_some() || msg.sender_device_revoked_at.is_some() {
+                    continue;
+                }
+                let body = match msg.message_body.kind {
+                    1 => String::from_utf8_lossy(
+                        &msg.message_body.text.as_ref().ok_or(INVALID)?.body,
+                    ),
+                    2 => "[Attachment]".into(),
+                    _ => continue,
+                };
+                results.push(Summary::Text {
+                    id,
+                    author: msg.sender_username.clone(),
+                    excerpt: crate::actions::excerpt(&msg.sender_username, &body),
+                });
             }
-            let body = match msg.message_body.kind {
-                1 => String::from_utf8_lossy(&msg.message_body.text.as_ref()?.body),
-                2 => "[Attachment]".into(),
-                _ => return None,
-            };
-            Some((
-                msg.server_header.id,
-                msg.sender_username.clone(),
-                crate::actions::excerpt(&msg.sender_username, &body),
-            ))
-        })
-        .collect())
+            2 => {
+                let error = entry.error.ok_or(INVALID)?;
+                present.insert(error.id);
+            }
+            _ => complete = false,
+        }
+    }
+    // GetMessagesLocal omits deleted/expunged messages, but aborted calls also return
+    // an empty batch with offline: false. Only prune missing IDs on a complete non-empty batch.
+    if complete {
+        for &id in ids {
+            if !present.contains(&id) {
+                results.push(Summary::Deleted(id));
+            }
+        }
+    }
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -555,16 +592,18 @@ mod tests {
                 rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(method, "chat.1.local.GetMessagesLocal");
             assert_eq!(args.id.as_ref(), [0xde, 0xad]);
-            assert_eq!(args.ids, [5, 101, 103]);
+            assert_eq!(args.ids, [5, 101, 102, 103, 105]);
             let msg = |id: u32, header: serde_json::Value, revoked: serde_json::Value| {
                 json!({"state":1,"valid":{
                 "senderUsername":"sam","clientHeader":header,"senderDeviceRevokedAt":revoked,
                 "serverHeader":{"messageID":id,"ctime":500},
                 "messageBody":{"messageType":1,"text":{"body":"hello"}}}})
             };
+            // 105 is omitted by Keybase when deleted/expunged; 101/102/103 remain present but hidden.
             let rows = [
                 msg(5, json!({}), json!(null)),
                 msg(101, json!({"em":{}}), json!(null)),
+                json!({"state":2,"error":{"messageID":102,"ctime":500}}),
                 msg(103, json!({}), json!(1)),
             ];
             let data =
@@ -573,9 +612,19 @@ mod tests {
                 .unwrap();
             peer.write_all(&data).unwrap();
         });
-        let result = block_on(summaries(&path, "dead", &[5, 101, 103]));
+        let result = block_on(summaries(&path, "dead", &[5, 101, 102, 103, 105]));
         server.join().unwrap();
-        assert_eq!(result.unwrap(), [(5, "sam".into(), "sam  hello".into())]);
+        assert_eq!(
+            result.unwrap(),
+            [
+                Summary::Text {
+                    id: 5,
+                    author: "sam".into(),
+                    excerpt: "sam  hello".into()
+                },
+                Summary::Deleted(105),
+            ]
+        );
     }
 
     #[test]
@@ -728,6 +777,7 @@ mod tests {
             assert_eq!(method, "chat.1.local.getThreadLocal");
             assert_eq!(args.id, [0xde, 0xad]);
             assert_eq!(args.query["markAsRead"], false);
+            assert_eq!(args.query["enableDeletePlaceholders"], true);
             assert_eq!(args.pagination["num"], 40);
             let msg = |header, body| {
                 json!({"state":1,"valid":{
@@ -736,8 +786,14 @@ mod tests {
                 }})
             };
             let response = rmp_serde::to_vec(&json!([1,1,null,{
-                "offline":false,"thread":{"messages":[msg(json!({"em":{}}),"private"),{"state":2,"error":{"messageID":2,"ctime":1000}},msg(json!({}),"earlier")]}
-            }])).unwrap();
+                "offline":false,"thread":{"messages":[
+                    {"state":4,"placeholder":{"messageID":4,"hidden":true}},
+                    msg(json!({"em":{}}),"private"),
+                    {"state":2,"error":{"messageID":2,"ctime":1000}},
+                    msg(json!({}),"earlier")
+                ]}
+            }]))
+            .unwrap();
             service
                 .write_all(&rmp_serde::to_vec(&response.len()).unwrap())
                 .unwrap();
@@ -746,6 +802,7 @@ mod tests {
         let mut bytes = block_on(thread(&mut client, "dead", &HistoryQuery::default())).unwrap();
         server.join().unwrap();
         let Page::Thread(ThreadPage {
+            newest,
             messages,
             offline: false,
             ..
@@ -757,6 +814,7 @@ mod tests {
         else {
             panic!()
         };
+        assert_eq!(newest, 4);
         assert_eq!(messages[0].body, "earlier");
         assert_eq!(messages[1].body, "Message unavailable");
         assert_eq!(messages[1].day, messages[0].day);

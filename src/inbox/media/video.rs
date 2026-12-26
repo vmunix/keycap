@@ -44,34 +44,11 @@ impl Video {
                     }
                 }
             });
-            let job = cx.background_spawn(async move {
-                match cached {
-                    Some(data) => Ok(data),
-                    None => crate::rpc::media::download(&path, &data_id, id, false)
-                        .await
-                        .map(Arc::new),
-                }
-            });
-            let load = cx.spawn(async move |view, cx| {
-                let result = job.await;
-                let _ = view.update(cx, |player, cx| {
-                    player.load = None;
-                    match result {
-                        Ok(data) => {
-                            player.data = Some(data);
-                            if !player.paused {
-                                player.play(cx);
-                            }
-                        }
-                        Err(message) => player.error = Some(message),
-                    }
-                    cx.notify();
-                });
-            });
-            Player {
+            let mut player = Player {
                 owner,
+                source: (path, data_id, id),
                 _quit: quit,
-                load: Some(load),
+                load: None,
                 data: None,
                 frame: None,
                 frames: 0,
@@ -82,7 +59,9 @@ impl Video {
                 sound: false,
                 audio: None,
                 audio_error: None,
-            }
+            };
+            player.start_load(cached, cx);
+            player
         });
         Self { chat, item, view }
     }
@@ -128,6 +107,7 @@ struct Decoder {
 
 pub(super) struct Player {
     owner: WeakEntity<Inbox>,
+    source: (PathBuf, String, u32),
     _quit: Subscription,
     load: Option<Task<()>>,
     data: Option<Arc<Vec<u8>>>,
@@ -143,13 +123,46 @@ pub(super) struct Player {
 }
 
 impl Player {
+    fn start_load(&mut self, cached: Option<Arc<Vec<u8>>>, cx: &mut Context<Self>) {
+        self.error = None;
+        self.paused = false;
+        let (path, chat, id) = self.source.clone();
+        let job = cx.background_spawn(async move {
+            match cached {
+                Some(data) => Ok(data),
+                None => crate::rpc::media::download(&path, &chat, id, false)
+                    .await
+                    .map(Arc::new),
+            }
+        });
+        self.load = Some(cx.spawn(async move |view, cx| {
+            let result = job.await;
+            let _ = view.update(cx, |player, cx| {
+                player.load = None;
+                match result {
+                    Ok(data) => {
+                        player.data = Some(data);
+                        if !player.paused {
+                            player.play(cx);
+                        }
+                    }
+                    Err(message) => player.error = Some(message),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn play(&mut self, cx: &mut Context<Self>) {
         let Some(data) = self.data.clone() else {
             return;
         };
         self.paused = false;
+        self.error = None;
         if self.decoder.is_none() {
             self.audio = None;
+            self.audio_error = None;
             self.frames = 0;
             let (tx, frames) = async_channel::bounded(2);
             let worker = cx.background_spawn(async move {
@@ -164,7 +177,8 @@ impl Player {
         }
         let rx = self.decoder.as_ref().unwrap().frames.clone();
         self.tick = Some(cx.spawn(async move |view, cx| {
-            let mut start = None;
+            let mut base_time = None;
+            let mut base_frame = 0;
             let mut count = 0;
             let mut error = None;
             while let Ok(result) = rx.recv().await {
@@ -175,25 +189,31 @@ impl Player {
                         break;
                     }
                 };
-                let start = *start.get_or_insert_with(Instant::now);
-                if view
-                    .update(cx, |s, cx| {
-                        if let Some(old) = s.frame.replace(frame) {
-                            cx.drop_image(old, None);
-                        }
-                        if count == 0 && s.sound {
-                            s.start_audio(cx);
-                        }
-                        s.frames += 1;
-                        cx.notify();
-                    })
-                    .is_err()
-                {
+                let start = *base_time.get_or_insert_with(Instant::now);
+                let Ok(muted) = view.update(cx, |s, cx| {
+                    if let Some(old) = s.frame.replace(frame) {
+                        cx.drop_image(old, None);
+                    }
+                    if count == 0 && s.sound {
+                        s.start_audio(cx);
+                    }
+                    s.frames += 1;
+                    cx.notify();
+                    !s.sound
+                }) else {
                     return;
-                }
+                };
                 count += 1;
-                let delay = video::position(count).saturating_sub(start.elapsed());
-                cx.background_executor().timer(delay).await;
+                let target = video::position(count - base_frame);
+                let elapsed = start.elapsed();
+                if muted && elapsed > target + std::time::Duration::from_millis(250) {
+                    // Rebase after a muted stall or sleep instead of fast-forwarding.
+                    // When sound is on, catch up so video stays synced with ffplay.
+                    base_time = Some(Instant::now());
+                    base_frame = count;
+                } else if let Some(delay) = target.checked_sub(elapsed) {
+                    cx.background_executor().timer(delay).await;
+                }
             }
             let _ = view.update(cx, |s, cx| {
                 // Let the audio sink drain its last buffered samples on normal EOF.
@@ -261,7 +281,19 @@ impl Render for Player {
         let seconds = video::position(self.frames).as_secs();
         let mut controls = div().flex().flex_wrap().items_center().gap_1();
         if let Some(reason) = self.error {
-            controls = controls.child(reason);
+            controls = controls.child(reason).child(
+                Button::new("retry-video")
+                    .ghost()
+                    .xsmall()
+                    .label("Retry")
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if s.data.is_some() {
+                            s.play(cx);
+                        } else {
+                            s.start_load(None, cx);
+                        }
+                    })),
+            );
         } else if self.data.is_none() || (self.frame.is_none() && !self.paused) {
             controls = controls.child("Loading video…");
         } else {
@@ -326,17 +358,19 @@ impl Render for Player {
             .min_w_0()
             .w(px(480.))
             .max_w_full()
-            .child(
-                div()
-                    .w_full()
-                    .h(px(270.))
-                    .bg(rgb(0x000000))
-                    .rounded_md()
-                    .overflow_hidden()
-                    .when_some(self.frame.clone(), |v, frame| {
-                        v.child(img(frame).size_full().object_fit(ObjectFit::Contain))
-                    }),
-            )
+            .when(self.error.is_none() || self.frame.is_some(), |view| {
+                view.child(
+                    div()
+                        .w_full()
+                        .h(px(270.))
+                        .bg(rgb(0x000000))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .when_some(self.frame.clone(), |v, frame| {
+                            v.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                        }),
+                )
+            })
             .child(controls)
     }
 }

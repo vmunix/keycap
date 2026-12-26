@@ -130,6 +130,87 @@ impl Media {
         Some(&entry.state)
     }
 
+    /// Reuse cached video bytes even when an auto-played preview was stopped.
+    pub fn video_bytes(&self, item: &Item) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.entries.iter().rev().find_map(|entry| {
+            if !entry.key.matches(self.chat.as_deref(), item) {
+                return None;
+            }
+            match &entry.state {
+                State::Ready(Card::Video(_, data)) => Some(data.clone()),
+                _ => None,
+            }
+        })
+    }
+
+    /// Resume a cached multi-frame GIF without re-downloading when a per-visit
+    /// still override was inserted by `stop_motion`.
+    pub fn resume_motion(&mut self, item: &Item, cx: &mut App) -> bool {
+        let has_animation = self.entries.iter().any(|entry| {
+            matches!(&entry.key, CacheKey::File(id, key) if Some(id.as_str()) == self.chat.as_deref() && key == item)
+                && matches!(&entry.state, State::Ready(Card::Picture(image)) if image.frame_count() > 1)
+        });
+        if !has_animation {
+            return false;
+        }
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == CacheKey::Once(item.clone()))
+        {
+            release(&mut self.entries.remove(i), cx);
+            return true;
+        }
+        false
+    }
+
+    /// Stop motion for an item. Restore an underlying still poster if one is
+    /// cached; for an auto-played GIF, show frame 0 without re-downloading;
+    /// otherwise record a per-visit Stopped override to pause autoplay.
+    /// Returns true if another cached entry was evicted.
+    pub fn stop_motion(&mut self, item: &Item, cx: &mut App) -> bool {
+        let underlying = self.entries.iter().find_map(|entry| {
+            if !matches!(&entry.key, CacheKey::File(id, key) if Some(id.as_str()) == self.chat.as_deref() && key == item) {
+                return None;
+            }
+            match &entry.state {
+                State::Ready(Card::Picture(image)) => Some(image.clone()),
+                _ => None,
+            }
+        });
+        if let Some(image) = underlying {
+            if image.frame_count() == 1 {
+                if let Some(i) = self
+                    .entries
+                    .iter()
+                    .position(|entry| entry.key == CacheKey::Once(item.clone()))
+                {
+                    release(&mut self.entries.remove(i), cx);
+                }
+                return false;
+            }
+            if let Some(bytes) = image.as_bytes(0) {
+                let size = image.size(0);
+                if let Some(buf) = image::RgbaImage::from_raw(
+                    size.width.0 as u32,
+                    size.height.0 as u32,
+                    bytes.to_vec(),
+                ) {
+                    let still =
+                        std::sync::Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
+                            buf,
+                        )]));
+                    return self.set(
+                        CacheKey::Once(item.clone()),
+                        State::Ready(Card::Picture(still)),
+                        cx,
+                    );
+                }
+            }
+        }
+        self.set(CacheKey::Once(item.clone()), State::Stopped, cx)
+    }
+
     pub fn loading(&self) -> usize {
         self.entries
             .iter()
@@ -379,6 +460,82 @@ mod tests {
                 cache.set(CacheKey::Once(item), title(), cx);
             }
             assert_eq!(cache.entries.len(), MAX_CARDS);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stop_motion_restores_still_poster_and_keeps_cached_video_bytes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut cache = Media::default();
+            let settings = Settings::default();
+            let gif = poster(1);
+            cache.sync(&Some("a".into()), &settings, cx);
+            cache.set(CacheKey::new("a", &gif, &settings, false), picture(), cx);
+            let animated = State::Ready(Card::Picture(Arc::new(RenderImage::new(vec![
+                image::Frame::new(image::RgbaImage::new(8, 8)),
+                image::Frame::new(image::RgbaImage::new(8, 8)),
+            ]))));
+            cache.set(CacheKey::Once(gif.clone()), animated, cx);
+            assert!(!cache.stop_motion(&gif, cx));
+            assert!(matches!(
+                cache.state(&gif),
+                Some(State::Ready(Card::Picture(img))) if img.frame_count() == 1
+            ));
+
+            let video_item = Item::for_message(
+                &Message {
+                    id: 2,
+                    attachment: Some(
+                        serde_json::from_value(serde_json::json!({
+                            "object": {"mimeType": "video/mp4", "size": 2048},
+                            "preview": {"mimeType": "image/png", "size": 512}
+                        }))
+                        .unwrap(),
+                    ),
+                    ..Default::default()
+                },
+                "",
+            )
+            .remove(0);
+            let autoplay = Settings {
+                autoplay: true,
+                ..Default::default()
+            };
+            let raw = Arc::new(vec![1, 2, 3, 4]);
+            let preview = Arc::new(RenderImage::new(vec![
+                image::Frame::new(image::RgbaImage::new(8, 8)),
+                image::Frame::new(image::RgbaImage::new(8, 8)),
+            ]));
+            cache.set(
+                CacheKey::new("a", &video_item, &autoplay, false),
+                State::Ready(Card::Video(preview, raw.clone())),
+                cx,
+            );
+            assert!(!cache.stop_motion(&video_item, cx));
+            assert!(matches!(cache.state(&video_item), Some(State::Stopped)));
+            assert_eq!(cache.video_bytes(&video_item), Some(raw));
+
+            // Stopping an auto-played GIF shows frame 0 and Play resumes it without re-downloading.
+            let auto_gif = poster(3);
+            let animated = State::Ready(Card::Picture(Arc::new(RenderImage::new(vec![
+                image::Frame::new(image::RgbaImage::new(8, 8)),
+                image::Frame::new(image::RgbaImage::new(8, 8)),
+            ]))));
+            cache.set(
+                CacheKey::new("a", &auto_gif, &autoplay, false),
+                animated,
+                cx,
+            );
+            assert!(!cache.stop_motion(&auto_gif, cx));
+            assert!(matches!(
+                cache.state(&auto_gif),
+                Some(State::Ready(Card::Picture(img))) if img.frame_count() == 1
+            ));
+            assert!(cache.resume_motion(&auto_gif, cx));
+            assert!(matches!(
+                cache.state(&auto_gif),
+                Some(State::Ready(Card::Picture(img))) if img.frame_count() == 2
+            ));
         });
     }
 }

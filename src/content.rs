@@ -8,21 +8,38 @@ pub enum Block<'a> {
     Code { language: &'a str, source: &'a str },
 }
 
+fn fence_len(line: &str) -> Option<usize> {
+    let n = line.bytes().take_while(|&b| b == b'`').count();
+    (n >= 3).then_some(n)
+}
+
 fn code_block(body: &str) -> Option<(&str, &str)> {
-    let inner = body.strip_prefix("```")?.strip_suffix("\n```")?;
-    let (language, code) = inner.split_once('\n')?;
-    let language = language.trim_end();
-    let code = code.strip_suffix('\r').unwrap_or(code);
-    let inner = inner.strip_suffix('\r').unwrap_or(inner);
-    // Keybase messages may start the code on the same line as the fence.
-    // Only interpret a single tag-like token as a language.
-    let tag = language
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"_+-.#".contains(&c));
-    if inner.contains("```") {
+    let n = fence_len(body)?;
+    let (body, closing) = body.rsplit_once('\n')?;
+    let closing = closing.trim_end();
+    if closing.len() < n || !closing.bytes().all(|b| b == b'`') {
         return None;
     }
-    Some(if tag { (language, code) } else { ("", inner) })
+    let inner = body[n..].strip_suffix('\r').unwrap_or(&body[n..]);
+    if n == 3 && inner.contains("```") {
+        return None;
+    }
+    if let Some((language, code)) = inner.split_once('\n') {
+        let language = language.trim_end();
+        let code = code.strip_suffix('\r').unwrap_or(code);
+        // Keybase messages may start the code on the same line as the fence.
+        // Only interpret a single tag-like token as a language.
+        let tag = language
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_+-.#".contains(&c));
+        Some(if tag { (language, code) } else { ("", inner) })
+    } else {
+        let language = inner.trim_end();
+        let tag = language
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_+-.#".contains(&c));
+        Some(if tag { (language, "") } else { ("", inner) })
+    }
 }
 
 fn is_patch(text: &str) -> bool {
@@ -39,13 +56,13 @@ pub fn blocks(body: &str) -> Vec<Block<'_>> {
     }
     let mut parts = Vec::new();
     let mut prose_start = 0;
-    let mut opening = None;
+    let mut opening: Option<(usize, usize)> = None;
     let mut offset = 0;
     for line in body.split_inclusive('\n') {
         let end = offset + line.len();
         let trimmed = line.trim_end();
-        if let Some(start) = opening {
-            if trimmed == "```" {
+        if let Some((start, n)) = opening {
+            if trimmed.len() >= n && trimmed.bytes().all(|b| b == b'`') {
                 let fenced = &body[start..offset + trimmed.len()];
                 if let Some((language, source)) = code_block(fenced) {
                     let text = body[prose_start..start]
@@ -65,8 +82,10 @@ pub fn blocks(body: &str) -> Vec<Block<'_>> {
                 }
                 opening = None;
             }
-        } else if trimmed.starts_with("```") && !trimmed[3..].contains("```") {
-            opening = Some(offset);
+        } else if let Some(n) = fence_len(trimmed)
+            && !trimmed[n..].contains("```")
+        {
+            opening = Some((offset, n));
         }
         offset = end;
     }
@@ -145,6 +164,29 @@ fn destination(token: &str, repository: &str) -> Option<Url> {
     Url::parse(&format!("https://github.com/{repo}/{kind}/{value}")).ok()
 }
 
+fn push_link(found: &mut Vec<Link>, base_offset: usize, mut token: &str, repository: &str) {
+    loop {
+        let before = token;
+        token = token.trim_end_matches(['.', ',', ':', ';', '!', '?', '\'']);
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+            while token.ends_with(close)
+                && token.matches(close).count() > token.matches(open).count()
+            {
+                token = &token[..token.len() - 1];
+            }
+        }
+        if token == before {
+            break;
+        }
+    }
+    if let Some(url) = destination(token, repository) {
+        found.push(Link {
+            range: base_offset..base_offset + token.len(),
+            url,
+        });
+    }
+}
+
 pub fn links(text: &str, repository: &str) -> Vec<Link> {
     let mut found = Vec::new();
     let mut start = 0;
@@ -155,25 +197,41 @@ pub fn links(text: &str, repository: &str) -> Vec<Link> {
         }
         if !code && end > start {
             let raw = &text[start..end];
-            let token = raw.trim_start_matches(['(', '[', '{', '\'']);
-            let left = end - token.len();
-            let mut token = token.trim_end_matches(['.', ',', ':', ';', '!', '?', '\'']);
-            for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
-                if token.ends_with(close)
-                    && token.matches(close).count() > token.matches(open).count()
-                {
-                    token = &token[..token.len() - 1];
+            if raw.contains("](") {
+                // Support one or more Markdown links like [a](https://x.org/1),[b](https://x.org/2).
+                let mut rest = raw;
+                let mut rest_offset = start;
+                while let Some(split) = rest.find("](") {
+                    let url_start = rest_offset + split + 2;
+                    let after = &rest[split + 2..];
+                    let mut depth = 0usize;
+                    let mut end_idx = after.len();
+                    for (i, ch) in after.char_indices() {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' if depth == 0 => {
+                                end_idx = i;
+                                break;
+                            }
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    push_link(&mut found, url_start, &after[..end_idx], repository);
+                    let advance = split + 2 + end_idx + usize::from(end_idx < after.len());
+                    rest = &rest[advance..];
+                    rest_offset += advance;
                 }
-            }
-            if let Some(url) = destination(token, repository) {
-                found.push(Link {
-                    range: left..left + token.len(),
-                    url,
-                });
+            } else {
+                let trimmed = raw.trim_start_matches(['(', '[', '{', '\'']);
+                push_link(&mut found, end - trimmed.len(), trimmed, repository);
             }
         }
         if ch == '`' {
             code = !code;
+        } else if ch == '\n' {
+            // Don't let an unmatched typo backtick suppress links on later lines.
+            code = false;
         }
         start = end + ch.len_utf8();
     }
@@ -270,6 +328,41 @@ mod tests {
         assert_eq!(
             code_block("```rs\r\n  fn x() {}\r\n```"),
             Some(("rs", "  fn x() {}"))
+        );
+        assert_eq!(code_block("```\n```"), Some(("", "")));
+        assert_eq!(code_block("```rs\n```"), Some(("rs", "")));
+    }
+
+    #[test]
+    fn four_backtick_fences_and_markdown_or_nested_links_parse_cleanly() {
+        let nested = "````md\n```rs\nfn hi() {}\n```\n````\nafter";
+        assert_eq!(
+            blocks(nested),
+            vec![
+                Block::Code {
+                    language: "md",
+                    source: "```rs\nfn hi() {}\n```"
+                },
+                Block::Prose("after"),
+            ]
+        );
+        let text = "see [docs](https://example.org/a),[two](https://example.org/a_(b)) ((https://example.org/b)) (https://example.org/c.) don`t\nhttps://example.org/d";
+        let found: Vec<_> = links(text, "")
+            .into_iter()
+            .map(|l| (&text[l.range], l.url.as_str().to_owned()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("https://example.org/a", "https://example.org/a".into()),
+                (
+                    "https://example.org/a_(b)",
+                    "https://example.org/a_(b)".into()
+                ),
+                ("https://example.org/b", "https://example.org/b".into()),
+                ("https://example.org/c", "https://example.org/c".into()),
+                ("https://example.org/d", "https://example.org/d".into()),
+            ]
         );
     }
 }

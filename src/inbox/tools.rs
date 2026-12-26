@@ -106,6 +106,10 @@ impl Inbox {
     pub(super) fn show_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
         if self.panel == Some(panel) {
+            if panel == Panel::Find {
+                self.tool_input.read(cx).focus_handle(cx).focus(window, cx);
+                return;
+            }
             self.close_panel(window, cx);
             return;
         }
@@ -154,6 +158,12 @@ impl Inbox {
             input.set_value(value, window, cx);
         });
         if panel == Panel::Settings {
+            if self.settings_error != Some(crate::settings::SAVE_ERROR) {
+                self.settings_error = self
+                    .settings
+                    .read_only
+                    .then_some(crate::settings::SAVE_ERROR);
+            }
             self.open_font_picker(window, cx);
             self.focus.focus(window, cx)
         } else if panel == Panel::Attention {
@@ -170,6 +180,12 @@ impl Inbox {
     pub(super) fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_seek(cx);
         self.panel = None;
+        if self.settings_error != Some(crate::settings::SAVE_ERROR) {
+            self.settings_error = self
+                .settings
+                .read_only
+                .then_some(crate::settings::SAVE_ERROR);
+        }
         self.find_hit = None;
         self.focus.focus(window, cx);
         cx.notify();
@@ -190,7 +206,11 @@ impl Inbox {
             (active
                 || !matches!(
                     cmd,
-                    Command::Latest | Command::Unread | Command::Older | Command::Pin
+                    Command::Latest
+                        | Command::Unread
+                        | Command::Older
+                        | Command::Pin
+                        | Command::Search
                 ))
                 && name.to_lowercase().contains(&q)
         })
@@ -228,11 +248,10 @@ impl Inbox {
             Command::Search => self.show_panel(Panel::Find, window, cx),
             Command::Latest => self.jump_latest(cx),
             Command::Unread => {
-                if let Some(chat) = self
-                    .chats
-                    .iter()
-                    .find(|c| Some(&c.id) == self.selected.as_ref())
-                {
+                if let Some(chat) = self.active_chat(cx) {
+                    if chat.messages.is_empty() {
+                        return;
+                    }
                     let read = self.timeline.read_boundary(chat);
                     let index = chat.messages.partition_point(|m| m.id <= read);
                     if index == 0
@@ -245,6 +264,11 @@ impl Inbox {
                         self.load_older(Some(Goal::Through(read)), cx);
                         return;
                     }
+                    if index >= chat.messages.len() {
+                        self.jump_latest(cx);
+                        return;
+                    }
+                    self.preview_scroll.scroll_to_item(index);
                     self.history.scroll_to(ListOffset {
                         item_ix: self.timeline.galleries.row(index),
                         offset_in_item: px(0.),
@@ -534,6 +558,16 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(window.find("find-status").label(), Some("No matches"));
             assert_eq!(window.find("next-hit").disabled(), Some(true));
+            // Pressing Find again while Find is open keeps it open instead of closing.
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-f"
+                } else {
+                    "ctrl-f"
+                },
+                cx,
+            );
+            assert!(matches!(entity.read(cx).panel, Some(Panel::Find)));
             window.press("escape", cx);
             assert!(entity.read(cx).panel.is_none());
             window.click("settings", cx);
@@ -544,7 +578,16 @@ mod tests {
             );
             window.click("Compact spacing", cx);
             assert!(entity.read(cx).settings.compact);
+            // Invalid repository error clears when Preferences closes.
+            entity.update(cx, |inbox, cx| {
+                inbox
+                    .tool_input
+                    .update(cx, |input, cx| input.set_value("bad repo", window, cx));
+                inbox.apply_repository(cx);
+                assert!(inbox.settings_error.is_some());
+            });
             window.click("close-panel", cx);
+            assert!(entity.read(cx).settings_error.is_none());
             assert!(window.try_find("thread").is_some());
         })
         .unwrap();

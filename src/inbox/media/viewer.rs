@@ -14,6 +14,7 @@ type Source = (PathBuf, String, u32);
 #[derive(Default)]
 struct Originals {
     active: HashMap<Source, WeakEntity<Picture>>,
+    windows: HashMap<Source, Option<AnyWindowHandle>>,
     recent: VecDeque<(Entity<Picture>, usize)>,
 }
 impl Global for Originals {}
@@ -74,8 +75,10 @@ impl Picture {
                 let _ = picture.update(cx, |picture, cx| {
                     match result {
                         Ok(image) => {
-                            // Originals always decode to a single still frame.
-                            let bytes = image.as_bytes(0).unwrap().len();
+                            let bytes = (0..image.frame_count())
+                                .filter_map(|i| image.as_bytes(i))
+                                .map(<[u8]>::len)
+                                .sum();
                             picture.image = image;
                             picture.status = None;
                             let entity = cx.entity();
@@ -112,6 +115,24 @@ pub(super) fn open(
     window: &Window,
     cx: &mut App,
 ) {
+    if let Some(key) = &source {
+        match cx.default_global::<Originals>().windows.get(key).copied() {
+            Some(None) => return,
+            Some(Some(existing)) => {
+                if existing
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok()
+                {
+                    return;
+                }
+                cx.default_global::<Originals>().windows.remove(key);
+            }
+            None => {}
+        }
+        cx.default_global::<Originals>()
+            .windows
+            .insert(key.clone(), None);
+    }
     let display = window.display(cx).map(|d| d.id());
     let bounds = Bounds::centered(display, size(px(1080.), px(720.)), cx);
     let options = WindowOptions {
@@ -121,9 +142,26 @@ pub(super) fn open(
         is_resizable: true,
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    let track = source.clone();
+    let cleanup = source.clone();
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title("Keycap Image");
+        let handle = window.window_handle();
+        if let Some(key) = &track {
+            cx.default_global::<Originals>()
+                .windows
+                .insert(key.clone(), Some(handle));
+        }
         cx.new(|cx: &mut Context<Viewer>| {
+            if let Some(key) = track {
+                cx.on_release(move |_, cx| {
+                    let windows = &mut cx.default_global::<Originals>().windows;
+                    if windows.get(&key) == Some(&Some(handle)) {
+                        windows.remove(&key);
+                    }
+                })
+                .detach();
+            }
             let focus = cx.focus_handle();
             focus.focus(window, cx);
             let picture = Picture::get(preview, source, cx);
@@ -136,8 +174,20 @@ pub(super) fn open(
                 drag: None,
             }
         })
+    });
+    cx.spawn(async move |cx| {
+        if opening.await.is_err()
+            && let Some(key) = cleanup
+        {
+            cx.update(|cx| {
+                let windows = &mut cx.default_global::<Originals>().windows;
+                if windows.get(&key) == Some(&None) {
+                    windows.remove(&key);
+                }
+            });
+        }
     })
-    .detach_and_log_err(cx);
+    .detach();
 }
 
 fn zoomed_size(pixels: Size<DevicePixels>, zoom: u8, scale_factor: f32) -> Size<Pixels> {
@@ -206,6 +256,14 @@ impl Render for Viewer {
                         viewer.drag = Some(event.position - viewer.scroll.offset());
                     }),
                 )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|viewer, _, _, _| viewer.drag = None),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|viewer, _, _, _| viewer.drag = None),
+                )
                 .on_mouse_move(cx.listener(|viewer, event: &MouseMoveEvent, _, cx| {
                     if event.dragging()
                         && let Some(start) = viewer.drag
@@ -238,7 +296,7 @@ impl Render for Viewer {
 #[cfg(test)]
 mod tests {
     use super::{Originals, Picture, zoomed_size};
-    use gpui_kit::{DevicePixels, RenderImage, TestAppContext, px, size};
+    use gpui_kit::{AppContext, DevicePixels, RenderImage, TestAppContext, px, size};
     use std::sync::Arc;
 
     fn thumbnail() -> Arc<RenderImage> {
@@ -293,5 +351,47 @@ mod tests {
         let original = size(DevicePixels(1440), DevicePixels(900));
         assert_eq!(zoomed_size(original, 1, 2.), size(px(720.), px(450.)));
         assert_eq!(zoomed_size(original, 2, 2.), size(px(1440.), px(900.)));
+    }
+
+    #[gpui_kit::test]
+    fn viewer_deduplicates_open_window_per_source_and_cleans_up_on_close(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let main = cx.open_window(size(px(600.), px(400.)), |window, cx| {
+            gpui_kit::base::Root::new(cx.new(|_| gpui_kit::Empty), window, cx)
+        });
+        let source = ("".into(), "aa".into(), 9);
+        cx.update_window(main.into(), |_, window, cx| {
+            super::open(thumbnail(), Some(source.clone()), window, cx);
+            super::open(thumbnail(), Some(source.clone()), window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+
+        // Opening again while open activates instead of spawning a duplicate.
+        cx.update_window(main.into(), |_, window, cx| {
+            super::open(thumbnail(), Some(source.clone()), window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+
+        // Closing removes the entry so the image can be opened again.
+        let viewer = cx
+            .windows()
+            .into_iter()
+            .find(|w| w.window_id() != main.window_id())
+            .unwrap();
+        cx.update_window(viewer, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        cx.update(|cx| {
+            assert!(
+                !cx.default_global::<Originals>()
+                    .windows
+                    .contains_key(&source)
+            )
+        });
     }
 }

@@ -23,7 +23,43 @@ pub(super) fn decode(input: Vec<u8>, motion: bool) -> Result<Arc<RenderImage>, &
 }
 
 pub(super) fn original(data: Vec<u8>) -> Result<Arc<RenderImage>, &'static str> {
+    // Animate GIFs in the viewer only when all frames fit at native resolution
+    // without shrinking or truncation; otherwise keep a truthful full-size still.
+    let is_gif = ImageReader::new(Cursor::new(&data))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.format())
+        == Some(ImageFormat::Gif);
+    if is_gif && let Some(animated) = decode_native_gif(&data) {
+        return Ok(animated);
+    }
     decode_image(data, false, (MAX_EDGE, MAX_EDGE))
+}
+
+fn decode_native_gif(data: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    limits.max_image_width = Some(MAX_EDGE);
+    limits.max_image_height = Some(MAX_EDGE);
+    let mut decoder = GifDecoder::new(Cursor::new(data)).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let mut frames = Vec::new();
+    let mut remaining = 32 * 1024 * 1024usize;
+    let mut source_pixels = 0usize;
+    for frame in decoder.into_frames() {
+        if frames.len() >= 240 {
+            return None;
+        }
+        let frame = frame.ok()?;
+        let bytes = frame.buffer().len();
+        source_pixels += bytes / 4;
+        if source_pixels > 64_000_000 || bytes > remaining {
+            return None;
+        }
+        remaining -= bytes;
+        frames.push(bgra(frame, MAX_EDGE, MAX_EDGE));
+    }
+    (frames.len() > 1).then(|| Arc::new(RenderImage::new(frames)))
 }
 
 pub(super) fn decode_image(
@@ -299,7 +335,8 @@ mod tests {
         let still = decode(bytes.clone(), false).unwrap();
         assert_eq!(still.frame_count(), 1);
         assert_eq!(still.as_bytes(0).unwrap(), [0, 0, 255, 255]);
-        assert_eq!(decode(bytes, true).unwrap().frame_count(), 2);
+        assert_eq!(decode(bytes.clone(), true).unwrap().frame_count(), 2);
+        assert_eq!(original(bytes).unwrap().frame_count(), 2);
         assert!(decode(b"not an image".to_vec(), false).is_err());
     }
 

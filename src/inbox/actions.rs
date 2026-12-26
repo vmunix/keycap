@@ -125,7 +125,10 @@ impl Inbox {
                         .enumerate()
                         .map(|(i, (name, users))| {
                             let label = format!("{} {}", glyph(name), users.len());
-                            let mine = self.username.as_ref().is_some_and(|me| users.contains(me));
+                            let mine = self
+                                .username
+                                .as_deref()
+                                .is_some_and(|me| users.iter().any(|u| u.eq_ignore_ascii_case(me)));
                             let id = chat.id.clone();
                             let name = name.clone();
                             Button::new(("reaction", i))
@@ -268,10 +271,13 @@ impl Inbox {
                 .child(button("cancel-action", "Cancel", None).ghost()),
         );
         if target.mode == Mode::Choose {
-            let own = chat
-                .messages
-                .iter()
-                .find(|m| m.id == message && Some(&m.author) == self.username.as_ref());
+            let own = chat.messages.iter().find(|m| {
+                m.id == message
+                    && self
+                        .username
+                        .as_deref()
+                        .is_some_and(|me| m.author.eq_ignore_ascii_case(me))
+            });
             panel = panel.child(
                 div()
                     .flex()

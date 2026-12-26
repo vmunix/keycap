@@ -14,8 +14,8 @@ impl Backend {
         rpc::mark_read(&self.0, id, through).await
     }
 
-    pub async fn listen(self, events: async_channel::Sender<Change>) {
-        let _ = rpc::listen(&self.0, events).await;
+    pub async fn listen(self, events: async_channel::Sender<Change>) -> Result<(), &'static str> {
+        rpc::listen(&self.0, events).await
     }
 
     pub async fn request(

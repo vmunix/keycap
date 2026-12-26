@@ -1,4 +1,4 @@
-use super::{image, on_media_thread, preview, rpc};
+use super::{image, on_interactive_thread, on_media_thread, preview, rpc};
 use gpui_kit::RenderImage;
 use std::{fs::File, io::Read, path::PathBuf, sync::Arc};
 use url::Url;
@@ -11,8 +11,8 @@ pub(crate) async fn load(path: PathBuf, name: String) -> Result<Arc<RenderImage>
     let source = rpc::media::avatar_url(&path, &name)
         .await?
         .ok_or(NO_PICTURE)?;
-    on_media_thread(move || {
-        let url = Url::parse(&source).map_err(|_| UNAVAILABLE)?;
+    let url = Url::parse(&source).map_err(|_| UNAVAILABLE)?;
+    let work = move || {
         let mut data = Vec::new();
         let input: Box<dyn Read> = match url.scheme() {
             "file" => Box::new(File::open(cache_path(&url)?).map_err(|_| UNAVAILABLE)?),
@@ -41,8 +41,14 @@ pub(crate) async fn load(path: PathBuf, name: String) -> Result<Arc<RenderImage>
             return Err(UNAVAILABLE);
         }
         image::decode_image(data, false, (64, 64))
-    })
-    .await
+    };
+    // Keep remote HTTPS avatar fetches on the background media pool so they
+    // cannot block the interactive viewer and composer thumbnail pool.
+    if source.starts_with("file:") {
+        on_interactive_thread(work).await
+    } else {
+        on_media_thread(work).await
+    }
 }
 
 fn cache_path(url: &Url) -> Result<PathBuf, &'static str> {

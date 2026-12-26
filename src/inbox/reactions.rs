@@ -410,7 +410,11 @@ impl Inbox {
             .reactions
             .iter()
             .filter(|(key, _)| glyph(key) == glyph(code))
-            .max_by_key(|(_, users)| self.username.as_ref().is_some_and(|me| users.contains(me)))
+            .max_by_key(|(_, users)| {
+                self.username
+                    .as_deref()
+                    .is_some_and(|me| users.iter().any(|u| u.eq_ignore_ascii_case(me)))
+            })
             .map_or(code, |(key, _)| key.as_str());
         self.perform(id, Action::React(target, key.to_owned()), window, cx);
     }

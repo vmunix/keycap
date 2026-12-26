@@ -125,7 +125,9 @@ impl Inbox {
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
-                if let Some(chat) = inbox.active_chat(cx) {
+                if !matches!(inbox.panel, Some(Panel::Sections | Panel::Feeds))
+                    && let Some(chat) = inbox.active_chat(cx)
+                {
                     inbox.select(chat.id.clone(), window, cx);
                 }
             }
@@ -198,6 +200,7 @@ impl Inbox {
             return;
         }
         self.picker = None;
+        self.reads.failed.remove(&id);
         self.remember_position();
         let old = self.selected.replace(id.clone());
         if let Some(previous) = old.as_ref()
@@ -263,6 +266,19 @@ impl Inbox {
         self.backend.is_some()
     }
 
+    pub(super) fn expand_if_collapsed(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(chat) = self.chats.iter().find(|c| c.id == id)
+            && self.settings.collapsed(chat)
+        {
+            if let Some(i) = self.settings.personal(id) {
+                self.settings.sections[i].collapsed = false;
+            } else {
+                self.settings.feeds_collapsed = false;
+            }
+            self.persist_settings(cx);
+        }
+    }
+
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_seek(cx);
         self.panel = None;
@@ -270,16 +286,7 @@ impl Inbox {
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.focus.focus(window, cx);
-        if let Some(chat) = self.chats.iter().find(|c| c.id == id)
-            && self.settings.collapsed(chat)
-        {
-            if let Some(i) = self.settings.personal(&id) {
-                self.settings.sections[i].collapsed = false;
-            } else {
-                self.settings.feeds_collapsed = false;
-            }
-            self.persist_settings(cx);
-        }
+        self.expand_if_collapsed(&id, cx);
         self.open(id.clone(), cx);
         if self.selected.as_ref() == Some(&id) && self.has_composer() {
             self.draft(&id, window, cx)
@@ -311,7 +318,9 @@ impl Inbox {
             return;
         };
         if self.search.read(cx).focus_handle(cx).is_focused(window) {
-            self.open(id, cx);
+            if !matches!(self.panel, Some(Panel::Sections | Panel::Feeds)) {
+                self.open(id, cx);
+            }
         } else {
             self.select(id, window, cx);
         }
