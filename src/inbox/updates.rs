@@ -17,6 +17,7 @@ struct Load {
 #[derive(Default)]
 pub(super) struct Updates {
     listener: Option<Pending>,
+    listener_error: Option<&'static str>,
     account: Option<Pending>,
     registered: bool,
     received_inbox: bool,
@@ -41,16 +42,17 @@ impl Inbox {
                 cx.spawn(async move |this, cx| {
                     if let Ok(account) = rx.recv().await {
                         let _ = this.update(cx, |inbox, cx| {
-                            let (name, uid, frequent) = account
-                                .map_or_else(Default::default, |a| {
-                                    (Some(a.username), a.uid, a.frequent)
-                                });
+                            inbox.updates.account = None;
+                            // Keep existing identity on a transient refresh failure.
+                            let Some(account) = account else {
+                                return;
+                            };
                             // A live reaction update can overtake the bootstrap reply.
                             if !inbox.updates.received_ranking {
-                                inbox.frequent_reactions = frequent;
+                                inbox.frequent_reactions = account.frequent;
                             }
-                            inbox.set_username(name);
-                            inbox.attention_account(uid, cx);
+                            inbox.set_username(Some(account.username));
+                            inbox.attention_account(account.uid, cx);
                             cx.notify();
                         });
                     }
@@ -78,10 +80,13 @@ impl Inbox {
         if let Some(backend) = self.backend.clone()
             && self.updates.listener.is_none()
         {
+            self.updates.listener_error = None;
+            let (done_tx, done_rx) = async_channel::bounded(1);
             self.updates.listener = Some(Pending::start(
                 cx,
                 |events| async move {
-                    backend.listen(events).await;
+                    let result = backend.listen(events).await;
+                    let _ = done_tx.try_send(result);
                 },
                 |events, cx| {
                     cx.spawn(async move |this, cx| {
@@ -101,8 +106,10 @@ impl Inbox {
                                 inbox.reload(selected, cx);
                             });
                         }
+                        let error = done_rx.recv().await.ok().and_then(Result::err);
                         let _ = this.update(cx, |inbox, cx| {
                             inbox.updates.listener = None;
+                            inbox.updates.listener_error = error;
                             if !inbox.updates.registered {
                                 // Reads also work when the service rejects notifications.
                                 inbox.reload(true, cx);
@@ -123,6 +130,9 @@ impl Inbox {
             return "Offline preview · Sample chats";
         }
         if self.updates.listener.is_none() {
+            if self.updates.listener_error == Some(crate::rpc::SERVICE_STOPPED) {
+                return crate::rpc::SERVICE_STOPPED;
+            }
             return "Updates stopped";
         }
         if !self.updates.registered {
@@ -284,6 +294,9 @@ impl Inbox {
                 if !initial && !offline && self.settings.notifications && self.has_composer() {
                     self.notify_unread(&chats, cx);
                 }
+                if self.inbox_offline && !offline {
+                    self.reads.failed.clear();
+                }
                 self.inbox_offline = offline;
                 if let Some(id) = &self.selected {
                     if let Some(new) = chats.iter_mut().find(|chat| chat.id == *id) {
@@ -322,6 +335,7 @@ impl Inbox {
                         .take()
                         .filter(|id| self.chats.iter().any(|c| &c.id == id))
                         .unwrap_or_else(|| first.id.clone());
+                    self.expand_if_collapsed(&id, cx);
                     self.open(id, cx);
                 } else if self.selected.is_none() {
                     self.status = Status::Ready {
@@ -490,5 +504,59 @@ mod tests {
             });
             Root::new(view, window, cx)
         });
+    }
+
+    #[gpui_kit::test]
+    fn transient_identify_failure_preserves_identity_and_reconnect_clears_read_errors(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(Vec::new(), window, cx);
+                inbox.backend = Some(crate::backend::Backend("unused".into()));
+                inbox.status = Status::Loading;
+                inbox.username = Some("sam".into());
+                inbox.frequent_reactions = vec![":+1:".into()];
+                inbox.attention_account(vec![1], cx);
+                inbox.settings.sections.push(crate::settings::Section {
+                    name: "Team".into(),
+                    chats: ["builds".into()].into(),
+                    collapsed: true,
+                });
+                inbox.timeline.last = Some("builds".into());
+                // Restoring a session inside a collapsed section expands it.
+                inbox.apply(Ok(Page::Inbox(preview::conversations(), true)), false, cx);
+                assert_eq!(inbox.selected.as_deref(), Some("builds"));
+                assert!(!inbox.settings.sections[0].collapsed);
+                assert!(inbox.inbox_offline);
+
+                // Offline -> online clears failed read sync markers.
+                inbox.reads.failed.insert("builds".into(), 5);
+                inbox.apply(Ok(Page::Inbox(preview::conversations(), false)), false, cx);
+                assert!(inbox.reads.failed.is_empty());
+
+                // Revisiting a chat clears its failed read marker.
+                inbox.reads.failed.insert("api".into(), 4);
+                inbox.open("api".into(), cx);
+                assert!(!inbox.reads.failed.contains_key("api"));
+
+                // Calling identify against a missing socket must not wipe existing identity.
+                inbox.identify(cx);
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, _, cx| {
+            let inbox = entity.unwrap().read(cx);
+            assert_eq!(inbox.username.as_deref(), Some("sam"));
+            assert_eq!(inbox.frequent_reactions, [":+1:"]);
+            assert!(inbox.updates.account.is_none());
+            assert_eq!(inbox.attention.uid(), [1]);
+        })
+        .unwrap();
     }
 }

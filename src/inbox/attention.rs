@@ -275,6 +275,11 @@ impl Attention {
             .map(|p| p.pending.len())
             .sum()
     }
+
+    #[cfg(test)]
+    pub(super) fn uid(&self) -> &[u8] {
+        &self.uid
+    }
 }
 
 impl Inbox {
@@ -470,13 +475,25 @@ impl Inbox {
                             if !inbox.attention.dirty_summaries.contains(&id)
                                 && let Some(p) = inbox.attention.index.get_mut(&id)
                             {
-                                for (key, author, text) in rows {
-                                    if let Some(hit) = p.pending.get_mut(&key) {
-                                        hit.summary = text;
-                                        hit.author = author;
+                                let mut changed = false;
+                                for row in rows {
+                                    match row {
+                                        crate::rpc::Summary::Text {
+                                            id: key,
+                                            author,
+                                            excerpt,
+                                        } => {
+                                            if let Some(hit) = p.pending.get_mut(&key) {
+                                                hit.summary = excerpt;
+                                                hit.author = author;
+                                            }
+                                        }
+                                        crate::rpc::Summary::Deleted(key) => {
+                                            changed |= p.pending.remove(&key).is_some();
+                                        }
                                     }
                                 }
-                                if p.exclude_bots(&inbox.settings.bots) {
+                                if p.exclude_bots(&inbox.settings.bots) || changed {
                                     inbox.attention.save();
                                 }
                                 cx.notify();
@@ -498,6 +515,17 @@ impl Inbox {
         };
         let loaded = chat.messages.iter().position(|m| m.id == key);
         let same = self.selected.as_ref() == Some(&id);
+        let needs_reload = matches!(self.status, Status::Failed(_))
+            || (!matches!(self.status, Status::Preview) && !(same && loaded.is_some()));
+        let already_switched = same && matches!(self.status, Status::Failed(_));
+        if same && needs_reload {
+            self.chats
+                .iter_mut()
+                .find(|c| c.id == id)
+                .unwrap()
+                .messages
+                .clear();
+        }
         self.timeline.positions.insert(
             id.clone(),
             crate::settings::Position {
@@ -506,7 +534,7 @@ impl Inbox {
             },
         );
         self.select(id.clone(), window, cx);
-        if matches!(self.status, Status::Preview) || same && loaded.is_some() {
+        if !needs_reload {
             if let Some(i) = loaded {
                 self.find_hit = Some(key);
                 self.preview_scroll.scroll_to_item(i);
@@ -516,13 +544,7 @@ impl Inbox {
                 });
             }
         } else {
-            if same {
-                self.chats
-                    .iter_mut()
-                    .find(|c| c.id == id)
-                    .unwrap()
-                    .messages
-                    .clear();
+            if same && !already_switched {
                 self.switch_thread(cx);
             }
             self.timeline.highlight = Some(key);

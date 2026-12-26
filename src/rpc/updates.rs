@@ -43,18 +43,26 @@ struct EventBody {
     kind: Option<u32>,
 }
 
-// Notifications can include a fourth field with tracing tags.
+pub const SERVICE_STOPPED: &str = "Service stopped · Restart Keycap";
+
+// Notifications can include a fourth field with tracing tags. Keep the args
+// payload opaque until we match a method we actually handle.
 #[derive(Deserialize)]
-struct Notification(u8, String, [Event; 1], #[serde(default)] Option<IgnoredAny>);
+struct RawNotification(u8, String, IgnoredAny, #[serde(default)] Option<IgnoredAny>);
+
+#[derive(Deserialize)]
+struct ActivityNotification(u8, String, [Event; 1], #[serde(default)] Option<IgnoredAny>);
 
 fn notification(frame: &[u8]) -> Result<Option<Change>, &'static str> {
-    let Notification(2, method, [event], _tags) =
+    let RawNotification(2, method, _args, _tags) =
         rmp_serde::from_slice(frame).map_err(|_| INVALID)?
     else {
         return Err(INVALID);
     };
     Ok(match method.as_str() {
         "chat.1.NotifyChat.NewChatActivity" => {
+            let ActivityNotification(_kind, _method, [event], _tags) =
+                rmp_serde::from_slice(frame).map_err(|_| INVALID)?;
             Some(match event.activity {
                 Some(Activity {
                     reactions: Some(update),
@@ -82,9 +90,10 @@ fn notification(frame: &[u8]) -> Result<Option<Change>, &'static str> {
         "chat.1.NotifyChat.ChatInboxStale"
         | "chat.1.NotifyChat.ChatThreadsStale"
         | "chat.1.NotifyChat.ChatInboxSynced" => Some(Change::Resync),
-        "chat.1.NotifyChat.ChatJoinedConversation" | "chat.1.NotifyChat.ChatLeftConversation" => {
-            Some(Change::Inbox)
-        }
+        "chat.1.NotifyChat.ChatJoinedConversation"
+        | "chat.1.NotifyChat.ChatLeftConversation"
+        | "chat.1.NotifyChat.ChatConvUpdate"
+        | "chat.1.NotifyChat.ChatSubteamRename" => Some(Change::Inbox),
         _ => None,
     })
 }
@@ -126,14 +135,40 @@ async fn write_read_position(
     Ok(())
 }
 
+async fn connect(path: &Path) -> Result<Async<UnixStream>, &'static str> {
+    Async::<UnixStream>::connect(path).await.map_err(|err| {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+        ) {
+            SERVICE_STOPPED
+        } else {
+            TRANSPORT
+        }
+    })
+}
+
 pub async fn listen(
     path: &Path,
     events: async_channel::Sender<Change>,
 ) -> Result<(), &'static str> {
-    let mut socket = Async::<UnixStream>::connect(path)
-        .await
-        .map_err(|_| TRANSPORT)?;
-    subscribe(&mut socket, events).await
+    let mut socket = match connect(path).await {
+        Ok(socket) => socket,
+        Err(err) => {
+            eprintln!("Keycap updates stopped: {err}");
+            return Err(err);
+        }
+    };
+    let result = subscribe(&mut socket, events).await;
+    if let Err(mut err) = result {
+        // Distinguish a dead helper from a dropped listener connection.
+        if err == TRANSPORT && connect(path).await.err() == Some(SERVICE_STOPPED) {
+            err = SERVICE_STOPPED;
+        }
+        eprintln!("Keycap updates stopped: {err}");
+        return Err(err);
+    }
+    Ok(())
 }
 
 async fn subscribe(
@@ -262,7 +297,8 @@ mod tests {
             for event in [
                 json!([2, "chat.1.NotifyChat.ChatInboxStale", [{}]]),
                 json!([1, 1, null, null]),
-                json!([2, "chat.1.NotifyChat.ChatTypingUpdate", [{}]]),
+                json!([2, "chat.1.NotifyChat.ChatTypingUpdate", []]),
+                json!([2, "chat.1.NotifyChat.ChatConvUpdate", [{"conv": null}]]),
                 json!([2,"chat.1.NotifyChat.NewChatActivity",[{"activity":{"incomingMessage":{"convID":[171,205],"message":{"text":"ignored"}}}}],{}]),
                 json!([2, "chat.1.NotifyChat.ChatJoinedConversation", [{}]]),
             ] {
@@ -277,10 +313,15 @@ mod tests {
         assert_eq!(block_on(subscribe(&mut stream, tx)), Err(TRANSPORT));
         server.join().unwrap();
         assert!(matches!(rx.try_recv(), Ok(Change::Resync)));
+        assert!(matches!(rx.try_recv(), Ok(Change::Inbox)));
         let changed = rx.try_recv().unwrap();
         assert!(changed.affects("abcd"));
         assert!(!changed.affects("other"));
         assert!(matches!(rx.try_recv(), Ok(Change::Inbox)));
         assert!(rx.is_empty());
+
+        let (tx, _rx) = async_channel::unbounded();
+        let missing = Path::new("/nonexistent-keycap-service-socket");
+        assert_eq!(block_on(listen(missing, tx)), Err(SERVICE_STOPPED));
     }
 }
