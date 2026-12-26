@@ -163,7 +163,7 @@ impl Inbox {
                     .fixed()
                     .size(width)
                     .size_range(min..max)
-                    .child(self.sidebar(chats, active, width < rem * 16., cx)),
+                    .child(self.sidebar(chats, active, width < rem * 16., window, cx)),
             )
             .on_resize(move |state, _, cx| {
                 if rem > px(0.) {
@@ -290,7 +290,7 @@ impl Inbox {
                     IconName::Star
                 })
                 .text_color(if pinned {
-                    rgb(0xd39a19).into()
+                    theme.warning
                 } else {
                     theme.muted_foreground
                 }),
@@ -316,6 +316,8 @@ impl Inbox {
         };
         let quiet = self.settings.quiet.contains(&chat.id);
         let muted = chat.muted;
+        let is_dm = chat.kind == ChatKind::Direct;
+        let dm_initials = is_dm.then(|| super::history::initials(&name));
         div()
             .id(id.clone())
             .role(Role::Button)
@@ -339,7 +341,7 @@ impl Inbox {
                         .bottom_2()
                         .w(px(3.))
                         .rounded_full()
-                        .bg(rgb(if theme.is_dark() { 0xbaf370 } else { 0x568a24 })),
+                        .bg(theme.primary),
                 )
             })
             .when(!active, |row| row.hover(move |row| row.bg(hover)))
@@ -350,12 +352,22 @@ impl Inbox {
                     .items_center()
                     .gap_2()
                     .when(self.settings.signals_unread(chat), |row| {
+                        row.child(div().size_2().flex_shrink_0().rounded_full().bg(theme.info))
+                    })
+                    .when_some(dm_initials, |row, initials| {
                         row.child(
                             div()
-                                .size_2()
+                                .size(px(18.))
                                 .flex_shrink_0()
                                 .rounded_full()
-                                .bg(rgb(0x3288e6)),
+                                .bg(theme.muted)
+                                .text_color(theme.muted_foreground)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(initials),
                         )
                     })
                     .child(
@@ -371,6 +383,15 @@ impl Inbox {
                             .when(muted, |el| el.text_color(theme.muted_foreground))
                             .child(name),
                     )
+                    .when(compact && muted, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Muted"),
+                        )
+                    })
                     .when(attention > 0, |row| {
                         row.child(
                             div()
@@ -389,6 +410,7 @@ impl Inbox {
                     .when(compact && quiet, |row| {
                         row.child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child("Quiet"),
@@ -426,10 +448,11 @@ impl Inbox {
                         .text_color(theme.muted_foreground)
                         .child({
                             let topic = last.map_or(&chat.topic, |msg| &msg.body);
-                            if quiet {
-                                format!("Quiet · {topic}")
-                            } else {
-                                topic.clone()
+                            match (muted, quiet) {
+                                (true, true) => format!("Muted · Quiet · {topic}"),
+                                (true, false) => format!("Muted · {topic}"),
+                                (false, true) => format!("Quiet · {topic}"),
+                                (false, false) => topic.clone(),
                             }
                         }),
                 )
@@ -669,14 +692,16 @@ impl Inbox {
         chats: Vec<usize>,
         active: Option<usize>,
         compact: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let count = self.attention.count(&self.chats);
         let theme = cx.theme();
+        let mac_inset = cfg!(target_os = "macos") && !self.confirm_quit && !window.is_fullscreen();
         static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
             std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, crate::ICON.to_vec()))
         });
-        let logo = img(LOGO.clone()).size_10();
+        let logo = img(LOGO.clone()).size_6().rounded_md();
         let search = Input::new(&self.search)
             .id("search")
             .aria_label("Filter conversations by name")
@@ -689,23 +714,41 @@ impl Inbox {
             .flex()
             .flex_col()
             .bg(theme.sidebar)
+            .when(mac_inset, |sidebar| {
+                sidebar.child(
+                    self.titlebar_drag(div().id("sidebar-titlebar").h(px(32.)).flex_shrink_0(), cx),
+                )
+            })
             .child(
                 div()
                     .px_4()
-                    .pt_4()
+                    .when(!mac_inset, |el| el.pt_4())
+                    .when(mac_inset, |el| el.pt_1())
                     .pb_2()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_lg()
+                            .text_base()
                             .font_weight(FontWeight::BOLD)
-                            .child(logo)
-                            .child(div().flex_1().child("Keycap"))
+                            .child(
+                                self.titlebar_drag(
+                                    div()
+                                        .id("sidebar-brand")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2(),
+                                    cx,
+                                )
+                                .child(logo)
+                                .child(div().truncate().child("Keycap")),
+                            )
                             .child(
                                 Button::new("commands")
                                     .ghost()

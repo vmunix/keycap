@@ -162,6 +162,14 @@ fn run() -> Result<(), &'static str> {
             let bounds = Bounds::centered(None, size(px(940.), px(620.)), cx);
             let options = WindowOptions {
                 app_id: Some(APP_ID.into()),
+                #[cfg(target_os = "macos")]
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Keycap".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.), px(12.))),
+                }),
+                #[cfg(target_os = "macos")]
+                app_owns_titlebar_drag: true,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(720.), px(440.))),
                 ..Default::default()

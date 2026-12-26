@@ -1,4 +1,5 @@
 mod identity;
+pub(super) use identity::initials;
 
 use super::*;
 use crate::{

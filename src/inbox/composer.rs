@@ -410,18 +410,22 @@ impl Inbox {
         true
     }
 
-    pub(super) fn quit_notice(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn quit_notice(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let notice = if self.has_pending_send() {
             "A send was pending. Quitting can interrupt delivery and discards drafts."
         } else {
             "You have unsent drafts. Quitting discards them."
         };
+        let mac_inset = cfg!(target_os = "macos") && !window.is_fullscreen();
         div()
             .flex()
             .items_center()
             .gap_2()
             .p_2()
+            .when(mac_inset, |el| el.pl(px(82.)))
             .bg(cx.theme().muted)
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(div().flex_1().child(notice))
             .child(
                 Button::new("stay")
@@ -445,16 +449,26 @@ impl Inbox {
         &self,
         chat: &Conversation,
         draft: &Draft,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let focused = draft.input.read(cx).focus_handle(cx).is_focused(window);
         let id = chat.id.clone();
         let sending = draft.sending.is_some();
         let paste_chat = chat.id.clone();
         let edit_chat = chat.id.clone();
         let view = cx.weak_entity();
+        let send_hint = if self.settings.enter_sends {
+            "↵ Send · ⇧↵ Newline"
+        } else if cfg!(target_os = "macos") {
+            "⌘↵ Send"
+        } else {
+            "Ctrl+↵ Send"
+        };
         let button = Button::new("send")
             .primary()
+            .small()
             .label(if sending {
                 "Sending…"
             } else if draft.editing() {
@@ -469,9 +483,9 @@ impl Inbox {
             .flex_col()
             .flex_shrink_0()
             .gap_2()
-            .p_3()
-            .border_t_1()
-            .border_color(theme.border)
+            .px_4()
+            .pt_2()
+            .pb_3()
             .children(self.file_tray(chat, draft, cx))
             .when_some(draft.target.as_ref(), |view, target| {
                 view.child(self.action_panel(chat, draft, target, cx))
@@ -479,9 +493,9 @@ impl Inbox {
             .when(
                 draft.slash && !draft.editing() && draft.files.empty(),
                 |view| {
-                    view.child(
+                    view.child(div().text_xs().text_color(theme.muted_foreground).child(
                         "Keybase runs slash commands. Add a leading space to send this as text.",
-                    )
+                    ))
                 },
             )
             .when_some(
@@ -529,15 +543,20 @@ impl Inbox {
             .child(
                 div()
                     .flex()
-                    .items_end()
-                    .gap_2()
-                    .child(self.attach_button(chat, draft, cx))
+                    .flex_col()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(if focused { theme.ring } else { theme.border })
+                    .bg(theme.sidebar)
+                    .px_1()
+                    .pt_0p5()
+                    .pb_1p5()
+                    .shadow_xs()
                     .child(
                         self.with_completions(
                             div()
                                 .id("composer")
                                 .test_support()
-                                .flex_1()
                                 .min_w_0()
                                 .capture_action(cx.listener(
                                     move |s, _: &gpui_kit::component::input::MoveUp, window, cx| {
@@ -548,6 +567,7 @@ impl Inbox {
                                 ))
                                 .child(
                                     Textarea::new(&draft.input)
+                                        .appearance(false)
                                         .aria_label("Message")
                                         .readonly(draft.readonly())
                                         .on_paste(move |item, _, cx| {
@@ -564,8 +584,38 @@ impl Inbox {
                             cx,
                         ),
                     )
-                    .child(self.emoji_button(&chat.id, draft.readonly(), cx))
-                    .child(button),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .pt_1p5()
+                            .border_t_1()
+                            .border_color(theme.border.opacity(0.6))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(self.attach_button(chat, draft, cx))
+                                    .child(self.emoji_button(&chat.id, draft.readonly(), cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(send_hint),
+                                    )
+                                    .child(button),
+                            ),
+                    ),
             )
     }
 }

@@ -75,6 +75,7 @@ impl Inbox {
             })
             .child(
                 Button::new("insert-emoji")
+                    .small()
                     .ghost()
                     .label("🙂")
                     .accessibility_label("Insert emoji")

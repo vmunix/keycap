@@ -251,7 +251,8 @@ impl Inbox {
             || draft.target.is_some()
             || draft.files.items.len() >= MAX_UPLOADS;
         Button::new("attach")
-            .outline()
+            .small()
+            .ghost()
             .label("+")
             .tooltip("Attach up to five files · 24 MiB each")
             .disabled(disabled)

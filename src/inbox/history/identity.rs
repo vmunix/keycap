@@ -83,13 +83,26 @@ impl SenderColors {
     }
 }
 
-pub(super) fn initials(name: &str) -> String {
-    let mut letters = name.split('_').filter_map(|word| word.chars().next());
-    let first = letters.next().unwrap_or('?');
-    std::iter::once(first)
-        .chain(letters.take(1))
-        .map(|ch| ch.to_ascii_uppercase())
-        .collect()
+pub(in crate::inbox) fn initials(name: &str) -> String {
+    let mut letters = if name.contains(',') {
+        name.split(',')
+            .filter_map(|part| part.trim().chars().next())
+            .collect::<Vec<_>>()
+            .into_iter()
+    } else {
+        name.split(['_', ' ', '-'])
+            .filter_map(|word| word.chars().next())
+            .collect::<Vec<_>>()
+            .into_iter()
+    };
+    let mut out = String::new();
+    for ch in letters.by_ref().take(2) {
+        out.extend(ch.to_uppercase());
+    }
+    if out.is_empty() {
+        out.push('?');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -200,6 +213,10 @@ mod tests {
     fn initials_are_short() {
         assert_eq!(initials("maya"), "M");
         assert_eq!(initials("_ada__dev_ops"), "AD");
+        assert_eq!(initials("alice, bob, carol"), "AB");
+        assert_eq!(initials("alice, bob_jones"), "AB");
+        assert_eq!(initials("Notes to Self"), "NT");
+        assert_eq!(initials("émile"), "É");
         assert_eq!(initials("雪_山"), "雪山");
         assert_eq!(initials(""), "?");
     }
