@@ -33,6 +33,8 @@ fn input(cmd: &mut Command, format: &str) {
         "cache:pipe:0",
     ])
     .env_remove("FFREPORT")
+    .env_remove("KEYCAP_GITHUB_TOKEN")
+    .env_remove("KEYCAP_LINEAR_API_KEY")
     .stdin(Stdio::piped())
     .stderr(Stdio::null())
     .kill_on_drop(true);
@@ -43,6 +45,10 @@ pub(crate) async fn stream(
     frames: &async_channel::Sender<Decoded>,
 ) -> Result<(), &'static str> {
     let mut cmd = Command::from(ffmpeg());
+    cmd.env_clear();
+    if let Some(path) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
+        cmd.env("PATH", path);
+    }
     cmd.args(["-nostdin", "-max_pixels", "16777216", "-threads", "1"]);
     input(&mut cmd, container(&data)?);
     let filter = format!(

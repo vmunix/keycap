@@ -88,13 +88,17 @@ impl Inbox {
         self.font_picker = Some(picker);
     }
 
-    pub(in crate::inbox) fn save_settings(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::inbox) fn persist_settings(&mut self, cx: &mut Context<Self>) {
         if !cfg!(test) {
             self.settings_error = self.settings.save().err();
         }
+        cx.notify();
+    }
+
+    pub(in crate::inbox) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        self.persist_settings(cx);
         self.history.remeasure();
         self.sync_media(cx);
-        cx.notify();
     }
 
     pub(super) fn apply_repository(&mut self, cx: &mut Context<Self>) {

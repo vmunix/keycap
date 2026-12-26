@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::{
     io::Read,
     net::{IpAddr, ToSocketAddrs},
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
 use url::Url;
@@ -26,11 +26,13 @@ pub enum Preview {
 
 impl Preview {
     pub fn from_url(mut url: Url) -> Option<Self> {
+        let domain = url.domain()?;
         if url.scheme() != "https"
             || url.port().is_some()
             || !url.username().is_empty()
             || url.password().is_some()
-            || !url.domain()?.contains('.')
+            || domain.ends_with('.')
+            || !domain.contains('.')
         {
             return None;
         }
@@ -51,7 +53,7 @@ impl Preview {
             path.next(),
         ) {
             ("github.com", Some(owner), Some(repo), Some("issues" | "pull"), Some(n))
-                if name(owner) && name(repo) && n.parse::<u64>().is_ok() =>
+                if name(owner) && name(repo) && !n.starts_with('+') && n.parse::<u64>().is_ok() =>
             {
                 let api = format!("https://api.github.com/repos/{owner}/{repo}/issues/{n}");
                 Some(Self::GitHub(Url::parse(&api).ok()?))
@@ -138,14 +140,14 @@ impl Preview {
                 let req = client
                     .get(url.clone())
                     .header("Accept", "application/vnd.github+json");
-                if let Ok(token) = std::env::var("KEYCAP_GITHUB_TOKEN") {
+                if let Some(token) = env_token("KEYCAP_GITHUB_TOKEN") {
                     req.bearer_auth(token)
                 } else {
                     req
                 }
             }
             Self::Linear { issue, .. } => {
-                let key = std::env::var("KEYCAP_LINEAR_API_KEY").map_err(|_| LINEAR)?;
+                let key = env_token("KEYCAP_LINEAR_API_KEY").ok_or(LINEAR)?;
                 client.post("https://api.linear.app/graphql")
                     .header("Authorization",key)
                     .json(&serde_json::json!({
@@ -270,17 +272,18 @@ fn github_error(status: u16, exhausted: bool) -> &'static str {
     }
 }
 
+fn env_token(name: &str) -> Option<String> {
+    non_empty_token(std::env::var(name).ok())
+}
+
+fn non_empty_token(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.is_empty())
+}
+
 // The path is built from validated owner/repository/issue components above.
 // Let gh own authentication. Never copy its credentials or surface its stderr.
 fn github_via_cli(api: &Url) -> Result<Vec<u8>, &'static str> {
-    let mut command = Command::new("gh");
-    #[cfg(target_os = "macos")]
-    {
-        // Finder-launched apps may not inherit the user's Homebrew PATH.
-        let mut path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
-        path.push(":/opt/homebrew/bin:/usr/local/bin");
-        command.env("PATH", path);
-    }
+    let mut command = super::image::tool("gh");
     let mut child = command
         .args(["api", "--hostname", "github.com", "--method", "GET", api.path(),
             "--jq", "{title:(.title[:240]),state,number,pull_request:(if .pull_request then {} else null end)}"])
@@ -349,12 +352,17 @@ mod tests {
         for url in [
             "http://example.org",
             "https://localhost/a",
+            "https://localhost./a",
+            "https://github.com./a/b/issues/1",
             "https://user@example.org/",
             "https://example.org:1234/",
             "https://127.0.0.1",
         ] {
-            assert!(preview(url).is_none());
+            assert!(preview(url).is_none(), "{url}");
         }
+        assert_eq!(non_empty_token(None), None);
+        assert_eq!(non_empty_token(Some(String::new())), None);
+        assert_eq!(non_empty_token(Some("tok".into())), Some("tok".into()));
         for ip in [
             "127.0.0.1",
             "10.9.0.1",
@@ -393,6 +401,7 @@ mod tests {
             "https://github.com.example.com/a/b/issues/1",
             "https://github.com/a/%7Brepo%7D/issues/1",
             "https://github.com/a/b/issues/not-a-number",
+            "https://github.com/a/b/issues/+1",
         ] {
             assert!(!preview(url).unwrap().is_github());
         }

@@ -39,18 +39,21 @@ impl Backend {
     ) -> Result<Page, &'static str> {
         let mut pages = Pages::new(request);
         let mut newer = Vec::new();
+        let mut total_events = 0;
         loop {
             let (page, finished) = pages.next(self, sample).await?;
             let Page::Thread(mut part) = page else {
                 return Ok(page);
             };
-            if part.offline && part.events == 0 {
+            if part.offline && part.events == 0 && newer.iter().all(Vec::is_empty) {
                 return Ok(Page::Thread(part));
             }
+            total_events += part.events;
             if finished {
                 for mut page in newer.into_iter().rev() {
                     part.messages.append(&mut page);
                 }
+                part.events = total_events;
                 return Ok(Page::Thread(part));
             }
             newer.push(part.messages);
@@ -103,6 +106,10 @@ impl Pages {
             unreachable!()
         };
         if part.offline && part.events == 0 {
+            part.newest = self.newest;
+            if part.next.is_none() {
+                part.next = q.next.clone();
+            }
             return Ok((Page::Thread(part), true));
         }
         if let Some(cursor) = &part.next
@@ -167,15 +174,24 @@ mod tests {
                     cursor.map(|v| vec![v])
                 );
                 cursor = Some(next);
-                let row = if id == 0 {
-                    json!({"state":3})
+                let rows = if id == 0 && offline {
+                    vec![]
+                } else if id == 0 {
+                    vec![json!({"state":3})]
                 } else {
-                    json!({"state":1,"valid":{"senderUsername":"eli","clientHeader":{},
+                    vec![
+                        json!({"state":1,"valid":{"senderUsername":"eli","clientHeader":{},
                         "serverHeader":{"ctime":1000,"messageID":id},
-                        "messageBody":{"messageType":1,"text":{"body":"sample"}}}})
+                        "messageBody":{"messageType":1,"text":{"body":"sample"}}}}),
+                    ]
+                };
+                let pagination = if next == 0 {
+                    json!({})
+                } else {
+                    json!({"next":[next]})
                 };
                 let frame = rmp_serde::to_vec(&json!([1,seq,null,{
-                    "offline":offline,"thread":{"messages":[row],"pagination":{"next":[next]}}
+                    "offline":offline,"thread":{"messages":rows,"pagination":pagination}
                 }]))
                 .unwrap();
                 peer.write_all(&rmp_serde::to_vec(&frame.len()).unwrap())
@@ -218,5 +234,25 @@ mod tests {
         let cached = walk(&[(9, 11, false), (8, 12, true)]).unwrap();
         assert!(cached.offline);
         assert_eq!(cached.messages.len(), 2);
+        // Page 2 returning offline+empty must preserve earlier pages, newest, events, and cursor.
+        let partial = walk(&[(9, 11, false), (0, 0, true)]).unwrap();
+        assert!(partial.offline);
+        assert_eq!(
+            partial.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [9]
+        );
+        assert_eq!(partial.newest, 9);
+        assert_eq!(partial.events, 1);
+        assert_eq!(partial.next, Some(vec![11]));
+        // Page 1 offline+empty stays empty with events == 0.
+        let empty = walk(&[(0, 0, true)]).unwrap();
+        assert!(empty.offline);
+        assert!(empty.messages.is_empty());
+        assert_eq!(empty.events, 0);
+        // Control-event-only page 1 followed by offline+empty page 2 stays events == 0.
+        let control_then_offline = walk(&[(0, 11, false), (0, 0, true)]).unwrap();
+        assert!(control_then_offline.offline);
+        assert!(control_then_offline.messages.is_empty());
+        assert_eq!(control_then_offline.events, 0);
     }
 }

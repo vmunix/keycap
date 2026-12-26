@@ -1,6 +1,10 @@
 //! Preferences, reading position and attention references only. Messages and drafts stay in memory.
 use serde::{Deserialize, Serialize};
-use std::{fs, io, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{
+    fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 pub enum Appearance {
@@ -33,13 +37,23 @@ pub struct Section {
     pub collapsed: bool,
 }
 
+fn null_channel_share<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?.unwrap_or(0.5))
+}
+
+fn null_sidebar_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?.unwrap_or(16.5))
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
     #[serde(skip)]
     pub read_only: bool,
     pub grouping: Grouping,
+    #[serde(deserialize_with = "null_channel_share")]
     pub channel_share: f32,
+    #[serde(deserialize_with = "null_sidebar_width")]
     pub sidebar_width_rem: f32,
     pub order: ChatOrder,
     pub sections: Vec<Section>,
@@ -135,8 +149,7 @@ fn directory() -> Option<PathBuf> {
     Some(dir)
 }
 
-pub(crate) fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> io::Result<T> {
-    let dir = directory().ok_or_else(|| io::Error::other("Missing configuration directory"))?;
+fn load_from<T: serde::de::DeserializeOwned + Default>(dir: &Path, name: &str) -> io::Result<T> {
     match fs::read(dir.join(name)) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
@@ -144,50 +157,86 @@ pub(crate) fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> io::
     }
 }
 
-pub(crate) fn save<T: Serialize>(name: &str, data: &T) -> io::Result<()> {
-    use io::Write;
+pub(crate) fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> io::Result<T> {
     let dir = directory().ok_or_else(|| io::Error::other("Missing configuration directory"))?;
-    fs::create_dir_all(&dir)?;
-    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let result = (|| {
-        file.write_all(&serde_json::to_vec_pretty(data)?)?;
-        fs::rename(&tmp, dir.join(name))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
+    load_from(&dir, name)
+}
+
+fn save_to<T: Serialize>(dir: &Path, name: &str, data: &T) -> io::Result<()> {
+    use io::Write;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!(".{name}."))
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(dir)?;
+    file.write_all(&serde_json::to_vec_pretty(data)?)?;
+    file.persist(dir.join(name)).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn save<T: Serialize>(name: &str, data: &T) -> io::Result<()> {
+    let dir = directory().ok_or_else(|| io::Error::other("Missing configuration directory"))?;
+    save_to(&dir, name, data)
 }
 
 pub const SAVE_ERROR: &str = "Could not save settings";
 
 impl Settings {
-    pub fn load() -> Self {
+    fn load_from_dir(dir: &Path) -> Self {
         // Don't overwrite unreadable preferences on the next star click.
-        let mut settings = load("settings.json").unwrap_or_else(|_| Self {
+        let mut settings = load_from(dir, "settings.json").unwrap_or_else(|_| Self {
             read_only: true,
             ..Self::default()
         });
         settings.font_size = settings.font_size.clamp(12, 22);
         settings.ui_scale = settings.ui_scale.clamp(80, 120);
+        if !settings.channel_share.is_finite() {
+            settings.channel_share = Self::default().channel_share;
+        }
+        if !settings.sidebar_width_rem.is_finite() {
+            settings.sidebar_width_rem = Self::default().sidebar_width_rem;
+        }
         settings
     }
-    pub fn save(&self) -> Result<(), &'static str> {
+
+    pub fn load() -> Self {
+        match directory() {
+            Some(dir) => Self::load_from_dir(&dir),
+            None => Self {
+                read_only: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    fn save_to_dir(&self, dir: &Path) -> Result<(), &'static str> {
         if self.read_only {
             return Err(SAVE_ERROR);
         }
-        save("settings.json", self).map_err(|_| SAVE_ERROR)
+        save_to(dir, "settings.json", self).map_err(|_| SAVE_ERROR)
+    }
+
+    pub fn save(&self) -> Result<(), &'static str> {
+        let dir = directory().ok_or(SAVE_ERROR)?;
+        self.save_to_dir(&dir)
     }
 }
 
 impl Session {
+    fn load_from_dir(dir: &Path) -> Self {
+        let mut session: Self = load_from(dir, "session.json").unwrap_or_default();
+        if let Some(pos) = &mut session.position
+            && !pos.offset.is_finite()
+        {
+            pos.offset = 0.;
+        }
+        session
+    }
+
     pub fn load() -> Self {
-        load("session.json").unwrap_or_default()
+        directory()
+            .map(|dir| Self::load_from_dir(&dir))
+            .unwrap_or_default()
     }
     pub fn save(&self) {
         if save("session.json", self).is_err() {
@@ -208,5 +257,80 @@ mod tests {
         assert!(!s.github_cli);
         assert!(!s.autoplay && !s.github && !s.previews && !s.linear && !s.notifications);
         assert!(s.hosts.is_empty() && s.avatars.is_empty());
+    }
+
+    #[test]
+    fn saves_atomically_with_private_permissions_and_protects_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings {
+            compact: true,
+            font_size: 20,
+            ui_scale: 110,
+            ..Settings::default()
+        };
+        settings.save_to_dir(dir.path()).unwrap();
+        settings.font_size = 16;
+        settings.save_to_dir(dir.path()).unwrap();
+
+        let path = dir.path().join("settings.json");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+
+        let restored = Settings::load_from_dir(dir.path());
+        assert!(!restored.read_only);
+        assert!(restored.compact);
+        assert_eq!((restored.font_size, restored.ui_scale), (16, 110));
+
+        // Null (from legacy NaN serialization) or overflowing floats reset to defaults.
+        for bad in [
+            &br#"{"channel_share":null,"sidebar_width_rem":null}"#[..],
+            &br#"{"channel_share":1e40,"sidebar_width_rem":1e40}"#[..],
+        ] {
+            fs::write(&path, bad).unwrap();
+            let sanitized = Settings::load_from_dir(dir.path());
+            assert!(!sanitized.read_only);
+            assert_eq!(sanitized.channel_share, Settings::default().channel_share);
+            assert_eq!(
+                sanitized.sidebar_width_rem,
+                Settings::default().sidebar_width_rem
+            );
+        }
+
+        // Corrupt JSON switches to read-only and refuses to overwrite the file.
+        fs::write(&path, b"{not valid json").unwrap();
+        let damaged = Settings::load_from_dir(dir.path());
+        assert!(damaged.read_only);
+        assert_eq!(damaged.save_to_dir(dir.path()), Err(SAVE_ERROR));
+        assert_eq!(fs::read(&path).unwrap(), b"{not valid json");
+    }
+
+    #[test]
+    fn session_round_trips_and_defaults_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Session::load_from_dir(dir.path());
+        assert!(empty.chat.is_none() && empty.position.is_none());
+
+        let saved = Session {
+            chat: Some("dead".into()),
+            position: Some(Position {
+                message: 42,
+                offset: -12.5,
+            }),
+        };
+        save_to(dir.path(), "session.json", &saved).unwrap();
+        let loaded = Session::load_from_dir(dir.path());
+        assert_eq!(loaded.chat.as_deref(), Some("dead"));
+        let pos = loaded.position.unwrap();
+        assert_eq!((pos.message, pos.offset), (42, -12.5));
+
+        fs::write(
+            dir.path().join("session.json"),
+            br#"{"chat":"dead","position":{"message":42,"offset":1e40}}"#,
+        )
+        .unwrap();
+        let sanitized = Session::load_from_dir(dir.path());
+        assert_eq!(sanitized.position.unwrap().offset, 0.);
     }
 }

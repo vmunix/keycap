@@ -60,3 +60,16 @@ jobs:
       - name: Test video and headless audio
         if: runner.os == 'Linux'
         run: cargo test --locked video -- --ignored
+      - name: Verify packaged bundle
+        run: |
+          set -o pipefail
+          archive=$(./scripts/package-release.sh | tail -n 1)
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            ditto -x -k "$archive" "$tmp"
+            "$tmp/Keycap.app/Contents/MacOS/keycap" --service-check
+          else
+            tar -xzf "$archive" -C "$tmp"
+            "$tmp/keycap/bin/keycap" --service-check
+          fi

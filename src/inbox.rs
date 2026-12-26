@@ -278,7 +278,7 @@ impl Inbox {
             } else {
                 self.settings.feeds_collapsed = false;
             }
-            self.save_settings(cx);
+            self.persist_settings(cx);
         }
         self.open(id.clone(), cx);
         if self.selected.as_ref() == Some(&id) && self.has_composer() {
@@ -540,6 +540,9 @@ impl Render for Inbox {
             },
         };
         let view = view.child(split.child(content));
+        if self.confirm_quit && !self.has_pending_send() && !self.has_unsent_drafts(cx) {
+            self.confirm_quit = false;
+        }
         let view = div()
             .size_full()
             .flex()

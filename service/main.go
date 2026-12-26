@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/keybase/client/go/chat/storage"
 	"github.com/keybase/client/go/chat/types"
@@ -61,6 +62,29 @@ func run(mode, socket string) (err error) {
 	// The upstream sender otherwise fetches link previews after posting text.
 	svc.ChatG().Unfurler = types.DummyUnfurler{}
 
+	// Watch the private control socket from startup so parent exit during
+	// background login/sync still releases the profile lock promptly.
+	var (
+		mu       sync.Mutex
+		listener net.Listener
+		eof      bool
+	)
+	if mode != "login" {
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			mu.Lock()
+			eof = true
+			l := listener
+			mu.Unlock()
+			if l != nil {
+				l.Close()
+				return
+			}
+			_ = g.Shutdown(libkb.NewMetaContextBackground(g))
+			os.Exit(1)
+		}()
+	}
+
 	if mode != "check" {
 		if mode == "serve" && !g.Env.GetConfig().GetUID().Exists() {
 			return errors.New("run keycap --login to provision this profile first")
@@ -87,21 +111,23 @@ func run(mode, socket string) (err error) {
 		}
 	}
 
-	listener, err := net.Listen("unix", socket)
+	l, err := net.Listen("unix", socket)
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
+	defer l.Close()
+	mu.Lock()
+	if eof {
+		mu.Unlock()
+		return nil
+	}
+	listener = l
+	mu.Unlock()
 	// stdin is the private control socket. Report readiness after setup.
-	// EOF also stops the service when the parent crashes.
 	if _, err := os.Stdin.Write([]byte{1}); err != nil {
 		return err
 	}
-	go func() {
-		_, _ = io.Copy(io.Discard, os.Stdin)
-		listener.Close()
-	}()
-	return svc.ListenLoop(listener)
+	return svc.ListenLoop(l)
 }
 
 // Cargo embeds the service's supported shortcodes, glyphs and search aliases.
