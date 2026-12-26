@@ -447,3 +447,44 @@ fn keyboard_triage_steps_dismisses_and_views(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[test]
+fn muted_chats_are_skipped_by_attention_and_requeued_when_unmuted() {
+    let mut chats = preview::conversations();
+    chats.truncate(1);
+    chats[0].read = 0;
+    chats[0].latest = 10;
+    let settings = crate::settings::Settings::default();
+    let mut state = super::Attention {
+        uid: vec![1],
+        ..Default::default()
+    };
+
+    // Unmuted unread chat is queued for scanning.
+    state.observe(&chats, &settings);
+    assert_eq!(state.queue.front().map(String::as_str), Some("api"));
+    state.failed.insert("api".into());
+    state.index.entry("api".into()).or_default().pending.insert(
+        5,
+        Hit {
+            reason: Reason::Mention,
+            time: 100,
+            summary: "ping".into(),
+            author: "maya".into(),
+        },
+    );
+    assert_eq!(state.count(&chats), 1);
+
+    // Muting removes it from queue, failed, and count without discarding saved progress.
+    chats[0].muted = true;
+    state.observe(&chats, &settings);
+    assert!(state.queue.is_empty());
+    assert!(!state.failed.contains("api"));
+    assert_eq!(state.count(&chats), 0);
+
+    // Unmuting restores count and re-queues scanning for unread messages.
+    chats[0].muted = false;
+    state.observe(&chats, &settings);
+    assert_eq!(state.queue.front().map(String::as_str), Some("api"));
+    assert_eq!(state.count(&chats), 1);
+}

@@ -16,8 +16,14 @@ use syntect::{easy::HighlightLines, highlighting::ThemeSet, util::LinesWithEndin
 type Highlights = Vec<(Range<usize>, HighlightStyle)>;
 
 impl Inbox {
-    pub(super) fn message_content(&self, msg: &Message, cx: &App) -> impl IntoElement + use<> {
+    pub(super) fn message_content(
+        &self,
+        chat: &crate::chat::Conversation,
+        msg: &Message,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let settings = &self.settings;
+        let repository = settings.repository_for(&chat.id);
         let query = self
             .panel_is(super::PanelKind::Find)
             .then(|| self.tool_input.read(cx).value().trim().to_lowercase())
@@ -52,6 +58,7 @@ impl Inbox {
                 Block::Prose(text) => row.child(render_prose(
                     text,
                     settings,
+                    repository,
                     query.as_deref(),
                     highlight_color,
                 )),
@@ -69,6 +76,7 @@ impl Inbox {
                             .child(render_prose(
                                 &text,
                                 settings,
+                                repository,
                                 query.as_deref(),
                                 highlight_color,
                             )),
@@ -83,11 +91,12 @@ impl Inbox {
 fn render_prose(
     text: &str,
     settings: &crate::settings::Settings,
+    repository: &str,
     query: Option<&str>,
     highlight_color: Hsla,
 ) -> AnyElement {
     let links = if settings.links {
-        content::links(text, &settings.repository)
+        content::links(text, repository)
     } else {
         Vec::new()
     };

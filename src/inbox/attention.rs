@@ -214,6 +214,11 @@ impl Attention {
         }
         let mut changed = false;
         for chat in chats {
+            if chat.muted {
+                self.queue.retain(|id| id != &chat.id);
+                self.failed.remove(&chat.id);
+                continue;
+            }
             if chat.read >= chat.latest && !self.index.contains_key(&chat.id) {
                 continue;
             }
@@ -282,6 +287,7 @@ impl Attention {
     pub(super) fn count(&self, chats: &[Conversation]) -> usize {
         chats
             .iter()
+            .filter(|c| !c.muted)
             .filter_map(|c| self.index.get(&c.id))
             .map(|p| p.pending.len())
             .sum()
@@ -352,7 +358,7 @@ impl Inbox {
         }
         while let Some(id) = state.queue.pop_front() {
             let p = state.index.get_mut(&id).unwrap();
-            if p.through >= p.target || !self.chats.iter().any(|c| c.id == id) {
+            if p.through >= p.target || !self.chats.iter().any(|c| c.id == id && !c.muted) {
                 continue;
             }
             let mut walk = p
@@ -373,6 +379,13 @@ impl Inbox {
                     cx.spawn(async move |this, cx| {
                         if let Ok((walk, result)) = rx.recv().await {
                             let _ = this.update(cx, |inbox, cx| {
+                                if !inbox.chat(&id).is_some_and(|c| !c.muted) {
+                                    inbox.attention.active = None;
+                                    inbox.attention.failed.remove(&id);
+                                    inbox.next_scan(cx);
+                                    cx.notify();
+                                    return;
+                                }
                                 let refresh = inbox.panel_is(PanelKind::Attention)
                                     && !walk.hits.is_empty()
                                     && matches!(result, Step::Complete(_));
@@ -440,7 +453,8 @@ impl Inbox {
             return;
         }
         for c in &self.chats {
-            if change.affects(&c.id)
+            if !c.muted
+                && change.affects(&c.id)
                 && let Some(p) = self.attention.index.get_mut(&c.id)
                 && !p.pending.is_empty()
             {
@@ -579,6 +593,9 @@ impl Inbox {
     pub(super) fn attention_items(&self) -> Vec<(std::cmp::Reverse<i64>, String, u32, String)> {
         let mut items = Vec::new();
         for chat in &self.chats {
+            if chat.muted {
+                continue;
+            }
             if let Some(p) = self.attention.index.get(&chat.id) {
                 for (&key, hit) in &p.pending {
                     items.push((
@@ -704,7 +721,11 @@ impl Inbox {
             Some("Waiting for account details")
         } else if state.active.is_some() {
             Some("Checking unread messages…")
-        } else if self.chats.iter().any(|c| state.failed.contains(&c.id)) {
+        } else if self
+            .chats
+            .iter()
+            .any(|c| !c.muted && state.failed.contains(&c.id))
+        {
             Some("Some chats could not be checked. Refresh to try again.")
         } else if items.is_empty() {
             Some("All caught up")

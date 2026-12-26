@@ -91,7 +91,7 @@ impl Inbox {
             .as_ref()
             .is_some_and(|file| !file.title().is_empty())
         {
-            grid = grid.child(self.message_content(first, cx));
+            grid = grid.child(self.message_content(chat, first, cx));
         }
         let split = if group.len() > 3 { 2 } else { group.len() };
         for row in [&group[..split], &group[split..]] {
@@ -120,7 +120,7 @@ impl Inbox {
         let item = Item::for_message(msg, "")
             .pop()
             .expect("supported gallery image");
-        let state = self.media.state(&item);
+        let state = self.media.state(&item, &self.settings);
         let tile = div()
             .id(("tile", msg.id as usize))
             .test_support()
@@ -200,7 +200,7 @@ impl Inbox {
                     .text_color(cx.theme().muted_foreground)
                     .child("Loading…")
             }
-            None if item.auto(&self.settings) => {
+            None if item.auto(Some(&chat.id), &self.settings) => {
                 let id = chat.id.clone();
                 let key = item.clone();
                 frame = frame.child(

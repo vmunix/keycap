@@ -93,6 +93,7 @@ enum Command {
     Switch,
     Search,
     SearchInbox,
+    Details,
     Preferences,
     Sections,
     Feeds,
@@ -115,6 +116,7 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Switch, "Switch conversation"),
     (Command::Search, "Find a message"),
     (Command::SearchInbox, "Search across all conversations"),
+    (Command::Details, "Toggle conversation details"),
     (Command::Latest, "Jump to latest message"),
     (Command::Unread, "Jump to first unread"),
     (Command::MarkRead, "Mark conversation as read"),
@@ -168,6 +170,13 @@ fn command_shortcut(cmd: Command) -> Option<&'static str> {
                 "⌘Shift+F"
             } else {
                 "Ctrl+Shift+F"
+            }
+        }
+        Command::Details => {
+            if mac {
+                "⌘."
+            } else {
+                "Ctrl+."
             }
         }
         Command::Latest => {
@@ -376,6 +385,7 @@ impl Inbox {
                         | Command::Older
                         | Command::Pin
                         | Command::Search
+                        | Command::Details
                 ))
                 && (live || !matches!(cmd, Command::MarkRead | Command::MarkUnread))
                 && {
@@ -418,6 +428,7 @@ impl Inbox {
             Command::Preferences => self.show_panel(PanelKind::Settings, window, cx),
             Command::Search => self.show_panel(PanelKind::Find, window, cx),
             Command::SearchInbox => self.show_panel(PanelKind::SearchInbox, window, cx),
+            Command::Details => self.toggle_details(window, cx),
             Command::Latest => self.jump_latest(cx),
             Command::Unread => {
                 if let Some(chat) = self.active_chat(cx) {

@@ -452,6 +452,21 @@ impl Inbox {
                     self.reads.failed.clear();
                 }
                 self.inbox_offline = offline;
+                // Preserve fetched team channel participants across inbox refreshes
+                // (Keybase omits team participants in getInboxAndUnboxUILocal).
+                let old_participants: HashMap<String, Vec<crate::chat::Participant>> = self
+                    .chats
+                    .iter_mut()
+                    .filter(|c| !c.participants.is_empty())
+                    .map(|c| (c.id.clone(), std::mem::take(&mut c.participants)))
+                    .collect();
+                for chat in &mut chats {
+                    if chat.participants.is_empty()
+                        && let Some(prev) = old_participants.get(&chat.id)
+                    {
+                        chat.participants = prev.clone();
+                    }
+                }
                 if let Some(id) = &self.selected {
                     if let Some(new) = chats.iter_mut().find(|chat| chat.id == *id) {
                         let old = self.chats.iter_mut().find(|chat| chat.id == *id).unwrap();

@@ -64,7 +64,7 @@ impl Settings {
     }
 
     pub(super) fn signals_unread(&self, chat: &Conversation) -> bool {
-        chat.read < chat.latest && !self.quiet.contains(&chat.id)
+        chat.read < chat.latest && !chat.muted && !self.quiet.contains(&chat.id)
     }
 
     // Sort once per inbox or preference change. Filtering and keyboard
@@ -309,8 +309,13 @@ impl Inbox {
             .last()
             .filter(|_| matches!(self.status, Status::Preview));
         let compact = self.settings.compact;
-        let attention = self.attention.count_for(&chat.id);
+        let attention = if chat.muted {
+            0
+        } else {
+            self.attention.count_for(&chat.id)
+        };
         let quiet = self.settings.quiet.contains(&chat.id);
+        let muted = chat.muted;
         div()
             .id(id.clone())
             .role(Role::Button)
@@ -358,7 +363,12 @@ impl Inbox {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(if muted {
+                                FontWeight::NORMAL
+                            } else {
+                                FontWeight::SEMIBOLD
+                            })
+                            .when(muted, |el| el.text_color(theme.muted_foreground))
                             .child(name),
                     )
                     .when(attention > 0, |row| {

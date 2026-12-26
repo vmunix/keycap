@@ -1,5 +1,5 @@
 //! A single budget for rendered inline media, including inactive chats.
-use super::{Card, Item, Settings, State, Target, auto_link, preview::Preview};
+use super::{Card, Item, Settings, State, Target, auto_link_anywhere, preview::Preview};
 use gpui_kit::App;
 use std::{
     cell::Cell,
@@ -21,7 +21,7 @@ pub enum CacheKey {
 
 impl CacheKey {
     pub fn new(chat: &str, item: &Item, settings: &Settings, manual: bool) -> Self {
-        if !item.auto(settings) || (manual && item.motion() && !settings.autoplay) {
+        if !item.auto(Some(chat), settings) || (manual && item.motion() && !settings.autoplay) {
             return Self::Once(item.clone());
         }
         match &item.target {
@@ -70,10 +70,11 @@ impl Media {
         if switched {
             self.collapsed.clear();
         }
+        let selected_id = selected.as_deref();
         self.entries.retain_mut(|entry| {
             let keep = match &entry.key {
                 CacheKey::Link(link) => {
-                    auto_link(link, settings)
+                    auto_link_anywhere(link, settings)
                         && !(auth_changed && link.is_github())
                         && entry.loaded.elapsed() < TITLE_TTL
                 }
@@ -88,7 +89,8 @@ impl Media {
                     !switched
                         && match &item.target {
                             Target::Link(link) => {
-                                !item.auto(settings) && !(auth_changed && link.is_github())
+                                !item.auto(selected_id, settings)
+                                    && !(auth_changed && link.is_github())
                             }
                             Target::File(_) => {
                                 !images_changed && !(autoplay_changed && item.motion())
@@ -119,13 +121,13 @@ impl Media {
         }
     }
 
-    pub fn state(&self, item: &Item) -> Option<&State> {
-        // An explicit Play/Stop can override an already cached poster.
-        let entry = self
-            .entries
-            .iter()
-            .rev()
-            .find(|e| e.key.matches(self.chat.as_deref(), item))?;
+    pub fn state(&self, item: &Item, settings: &Settings) -> Option<&State> {
+        // An explicit Play/Stop or per-channel override can mask a shared entry.
+        let entry = self.entries.iter().rev().find(|e| {
+            e.key.matches(self.chat.as_deref(), item)
+                && (!matches!(e.key, CacheKey::Link(_))
+                    || item.auto(self.chat.as_deref(), settings))
+        })?;
         entry.used.set(Instant::now());
         Some(&entry.state)
     }
@@ -364,29 +366,38 @@ mod tests {
             let task = cx.background_spawn(async {});
             cache.set(key.clone(), State::Loading { _task: task }, cx);
             cache.sync(&Some("b".into()), &settings, cx);
-            assert!(matches!(cache.state(&b), Some(State::Loading { .. })));
-            assert!(cache.state(&c).is_none());
+            assert!(matches!(
+                cache.state(&b, &settings),
+                Some(State::Loading { .. })
+            ));
+            assert!(cache.state(&c, &settings).is_none());
             cache.set(key.clone(), title(), cx);
-            assert!(matches!(cache.state(&b), Some(State::Ready(_))));
+            assert!(matches!(cache.state(&b, &settings), Some(State::Ready(_))));
+            // Visiting a chat with github = Some(false) hides the shared card without evicting it.
+            settings.update_channel("muted-gh", |ch| ch.github = Some(false));
+            cache.sync(&Some("muted-gh".into()), &settings, cx);
+            assert!(cache.state(&b, &settings).is_none());
+            cache.sync(&Some("b".into()), &settings, cx);
+            assert!(matches!(cache.state(&b, &settings), Some(State::Ready(_))));
             cache.toggle_preview(&b);
             assert!(cache.collapsed(&b));
             assert!(!cache.collapsed(&a));
             cache.entries[0].loaded -= TITLE_TTL;
             cache.sync(&Some("b".into()), &settings, cx);
-            assert!(cache.state(&b).is_none());
+            assert!(cache.state(&b, &settings).is_none());
             assert!(cache.collapsed(&b));
             cache.set(key.clone(), title(), cx);
             assert!(cache.collapsed(&b));
             cache.sync(&Some("a".into()), &settings, cx);
             assert!(!cache.collapsed(&b));
-            assert!(matches!(cache.state(&b), Some(State::Ready(_))));
+            assert!(matches!(cache.state(&b, &settings), Some(State::Ready(_))));
             settings.github_cli = true;
             cache.sync(&Some("b".into()), &settings, cx);
-            assert!(cache.state(&b).is_none());
+            assert!(cache.state(&b, &settings).is_none());
             cache.set(key, title(), cx);
             cache.entries[0].loaded -= TITLE_TTL;
             cache.sync(&Some("b".into()), &settings, cx);
-            assert!(cache.state(&b).is_none());
+            assert!(cache.state(&b, &settings).is_none());
         });
     }
 
@@ -399,16 +410,16 @@ mod tests {
             let b = link(2, "https://example.org/news");
             cache.sync(&Some("a".into()), &settings, cx);
             cache.set(CacheKey::new("a", &a, &settings, true), title(), cx);
-            assert!(cache.state(&a).is_some() && cache.state(&b).is_none());
+            assert!(cache.state(&a, &settings).is_some() && cache.state(&b, &settings).is_none());
             cache.sync(&Some("b".into()), &settings, cx);
-            assert!(cache.state(&a).is_none());
+            assert!(cache.state(&a, &settings).is_none());
             settings.hosts.push("example.org".into());
             cache.sync(&Some("b".into()), &settings, cx);
             cache.set(CacheKey::new("b", &a, &settings, false), title(), cx);
-            assert!(cache.state(&b).is_some());
+            assert!(cache.state(&b, &settings).is_some());
             settings.hosts.clear();
             cache.sync(&Some("b".into()), &settings, cx);
-            assert!(cache.state(&b).is_none());
+            assert!(cache.state(&b, &settings).is_none());
         });
     }
 
@@ -425,14 +436,20 @@ mod tests {
                 State::Stopped,
                 cx,
             );
-            assert!(matches!(cache.state(&item), Some(State::Stopped)));
+            assert!(matches!(
+                cache.state(&item, &settings),
+                Some(State::Stopped)
+            ));
             cache.sync(&Some("b".into()), &settings, cx);
-            assert!(cache.state(&item).is_none());
+            assert!(cache.state(&item, &settings).is_none());
             cache.sync(&Some("a".into()), &settings, cx);
-            assert!(matches!(cache.state(&item), Some(State::Ready(_))));
+            assert!(matches!(
+                cache.state(&item, &settings),
+                Some(State::Ready(_))
+            ));
             settings.images = false;
             cache.sync(&Some("a".into()), &settings, cx);
-            assert!(cache.state(&item).is_none());
+            assert!(cache.state(&item, &settings).is_none());
         });
     }
 
@@ -453,8 +470,14 @@ mod tests {
                 picture(),
                 cx
             ));
-            assert!(matches!(cache.state(&poster(1)), Some(State::Stopped)));
-            assert!(matches!(cache.state(&poster(2)), Some(State::Ready(_))));
+            assert!(matches!(
+                cache.state(&poster(1), &settings),
+                Some(State::Stopped)
+            ));
+            assert!(matches!(
+                cache.state(&poster(2), &settings),
+                Some(State::Ready(_))
+            ));
             for i in 0..MAX_CARDS {
                 let item = link(i as u32, "https://example.org/news");
                 cache.set(CacheKey::Once(item), title(), cx);
@@ -478,7 +501,7 @@ mod tests {
             cache.set(CacheKey::Once(gif.clone()), animated, cx);
             assert!(!cache.stop_motion(&gif, cx));
             assert!(matches!(
-                cache.state(&gif),
+                cache.state(&gif, &settings),
                 Some(State::Ready(Card::Picture(img))) if img.frame_count() == 1
             ));
 
@@ -512,7 +535,10 @@ mod tests {
                 cx,
             );
             assert!(!cache.stop_motion(&video_item, cx));
-            assert!(matches!(cache.state(&video_item), Some(State::Stopped)));
+            assert!(matches!(
+                cache.state(&video_item, &autoplay),
+                Some(State::Stopped)
+            ));
             assert_eq!(cache.video_bytes(&video_item), Some(raw));
 
             // Stopping an auto-played GIF shows frame 0 and Play resumes it without re-downloading.
@@ -528,12 +554,12 @@ mod tests {
             );
             assert!(!cache.stop_motion(&auto_gif, cx));
             assert!(matches!(
-                cache.state(&auto_gif),
+                cache.state(&auto_gif, &autoplay),
                 Some(State::Ready(Card::Picture(img))) if img.frame_count() == 1
             ));
             assert!(cache.resume_motion(&auto_gif, cx));
             assert!(matches!(
-                cache.state(&auto_gif),
+                cache.state(&auto_gif, &autoplay),
                 Some(State::Ready(Card::Picture(img))) if img.frame_count() == 2
             ));
         });

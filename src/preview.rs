@@ -1,6 +1,6 @@
 //! Fictional conversations for the offline preview.
 
-use crate::chat::{ChatKind, Conversation, Message};
+use crate::chat::{ChatKind, Conversation, Message, Participant};
 
 fn message(author: &str, time: &str, body: &str) -> Message {
     Message {
@@ -23,6 +23,21 @@ pub fn conversations() -> Vec<Conversation> {
             id: "api".into(),
             name: "forge #api".into(),
             topic: "Gateway and client libraries".into(),
+            headline: "Gateway and client libraries".into(),
+            participants: vec![
+                Participant {
+                    username: "eli".into(),
+                    full_name: Some("Eli Vance".into()),
+                },
+                Participant {
+                    username: "maya".into(),
+                    full_name: Some("Maya Lin".into()),
+                },
+                Participant {
+                    username: "you".into(),
+                    full_name: None,
+                },
+            ],
             messages: vec![
                 message(
                     "maya",
@@ -52,6 +67,17 @@ pub fn conversations() -> Vec<Conversation> {
             id: "dm-1".into(),
             name: "maya".into(),
             topic: "Direct message".into(),
+            headline: String::new(),
+            participants: vec![
+                Participant {
+                    username: "maya".into(),
+                    full_name: Some("Maya Lin".into()),
+                },
+                Participant {
+                    username: "you".into(),
+                    full_name: None,
+                },
+            ],
             messages: vec![
                 message("maya", "09:03", "Have a minute to look at the trace?"),
                 message("you", "09:05", "Sure. What should I look for?"),
@@ -71,6 +97,17 @@ pub fn conversations() -> Vec<Conversation> {
             id: "builds".into(),
             name: "forge #builds".into(),
             topic: "CI and release builds".into(),
+            headline: "CI and release builds".into(),
+            participants: vec![
+                Participant {
+                    username: "eli".into(),
+                    full_name: Some("Eli Vance".into()),
+                },
+                Participant {
+                    username: "you".into(),
+                    full_name: None,
+                },
+            ],
             messages: vec![
                 message("eli", "08:41", "How do I run just the pagination tests?"),
                 message(
@@ -90,6 +127,17 @@ pub fn conversations() -> Vec<Conversation> {
             id: "dm-2".into(),
             name: "eli".into(),
             topic: "Direct message".into(),
+            headline: String::new(),
+            participants: vec![
+                Participant {
+                    username: "eli".into(),
+                    full_name: Some("Eli Vance".into()),
+                },
+                Participant {
+                    username: "you".into(),
+                    full_name: None,
+                },
+            ],
             messages: vec![
                 message("you", "08:10", "Still up for the ferry ride on Sunday?"),
                 message("eli", "08:14", "Yep. Meet at the bike racks at nine?"),

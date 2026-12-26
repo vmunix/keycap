@@ -461,7 +461,7 @@ impl Inbox {
                             }),
                         )
                     })
-                    .child(self.message_content(msg, cx)),
+                    .child(self.message_content(chat, msg, cx)),
             )
             .child(self.media_row(chat, msg, cx))
             .children(self.message_footer(chat, msg, cx))

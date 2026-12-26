@@ -336,7 +336,7 @@ impl Item {
         items
     }
 
-    pub fn auto(&self, settings: &Settings) -> bool {
+    pub fn auto(&self, chat: Option<&str>, settings: &Settings) -> bool {
         match &self.target {
             Target::File(file) => {
                 settings.images
@@ -347,7 +347,7 @@ impl Item {
                             Kind::Video => settings.autoplay,
                         })
             }
-            Target::Link(card) => auto_link(card, settings),
+            Target::Link(card) => auto_link(card, chat, settings),
         }
     }
 
@@ -389,11 +389,26 @@ impl Item {
     }
 }
 
-fn auto_link(card: &preview::Preview, settings: &Settings) -> bool {
+fn auto_link(card: &preview::Preview, chat: Option<&str>, settings: &Settings) -> bool {
     use preview::Preview;
     match card {
-        Preview::GitHub(_) => settings.github,
-        Preview::Linear { .. } => settings.linear,
+        Preview::GitHub(_) => settings.github_for(chat),
+        Preview::Linear { .. } => settings.linear_for(chat),
+        Preview::Page(_) => {
+            settings.previews || settings.hosts.iter().any(|host| host == card.host())
+        }
+    }
+}
+
+fn auto_link_anywhere(card: &preview::Preview, settings: &Settings) -> bool {
+    use preview::Preview;
+    match card {
+        Preview::GitHub(_) => {
+            settings.github || settings.channels.values().any(|c| c.github == Some(true))
+        }
+        Preview::Linear { .. } => {
+            settings.linear || settings.channels.values().any(|c| c.linear == Some(true))
+        }
         Preview::Page(_) => {
             settings.previews || settings.hosts.iter().any(|host| host == card.host())
         }
@@ -646,27 +661,35 @@ mod tests {
         let cards = Item::for_message(&msg, "");
         assert_eq!(cards.len(), 3);
         let mut settings = Settings::default();
-        assert!(cards.iter().all(|item| !item.auto(&settings)));
+        assert!(cards.iter().all(|item| !item.auto(None, &settings)));
         settings.github_cli = true;
-        assert!(cards.iter().all(|item| !item.auto(&settings)));
+        assert!(cards.iter().all(|item| !item.auto(None, &settings)));
         settings.previews = true;
-        assert!(cards[0].auto(&settings));
-        assert!(!cards[1].auto(&settings));
-        assert!(!cards[2].auto(&settings));
+        assert!(cards[0].auto(None, &settings));
+        assert!(!cards[1].auto(None, &settings));
+        assert!(!cards[2].auto(None, &settings));
         settings.previews = false;
         settings.hosts.push("example.org".into());
-        assert!(cards[0].auto(&settings));
-        assert!(!cards[1].auto(&settings));
+        assert!(cards[0].auto(None, &settings));
+        assert!(!cards[1].auto(None, &settings));
         settings
             .hosts
             .extend(["api.github.com".into(), "api.linear.app".into()]);
-        assert!(!cards[1].auto(&settings));
-        assert!(!cards[2].auto(&settings));
+        assert!(!cards[1].auto(None, &settings));
+        assert!(!cards[2].auto(None, &settings));
         settings.github = true;
-        assert!(cards[1].auto(&settings));
-        assert!(!cards[2].auto(&settings));
+        assert!(cards[1].auto(None, &settings));
+        assert!(!cards[2].auto(None, &settings));
         settings.linear = true;
-        assert!(cards[2].auto(&settings));
+        assert!(cards[2].auto(None, &settings));
+        // Per-channel overrides take precedence over global defaults.
+        settings.update_channel("api", |c| {
+            c.github = Some(false);
+            c.linear = Some(false);
+        });
+        assert!(!cards[1].auto(Some("api"), &settings));
+        assert!(!cards[2].auto(Some("api"), &settings));
+        assert!(cards[1].auto(Some("other"), &settings));
     }
 
     #[test]
@@ -709,7 +732,7 @@ mod tests {
                 unreachable!()
             };
             let mut settings = Settings::default();
-            assert!(item.auto(&settings));
+            assert!(item.auto(None, &settings));
             assert!(file.use_preview(item.motion() && settings.autoplay));
             settings.autoplay = true;
             assert_eq!(
@@ -736,13 +759,17 @@ mod tests {
         let png = file("image/png");
         let gif = file("image/gif");
         let video = file("video/mp4");
-        assert!(!png.auto(&settings) && !png.motion());
-        assert!(gif.auto(&settings) && gif.motion());
-        assert!(!video.auto(&settings));
+        assert!(!png.auto(None, &settings) && !png.motion());
+        assert!(gif.auto(None, &settings) && gif.motion());
+        assert!(!video.auto(None, &settings));
         settings.autoplay = true;
-        assert!(video.auto(&settings));
+        assert!(video.auto(None, &settings));
         settings.images = false;
-        assert!(!png.auto(&settings) && !gif.auto(&settings) && !video.auto(&settings));
+        assert!(
+            !png.auto(None, &settings)
+                && !gif.auto(None, &settings)
+                && !video.auto(None, &settings)
+        );
     }
 
     #[test]

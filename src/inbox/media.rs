@@ -128,7 +128,7 @@ impl Inbox {
             .binary_search_by_key(&item.message, |m| m.id)
             .ok()?;
         let message = &thread.messages[index];
-        Item::for_message(message, &self.settings.repository)
+        Item::for_message(message, self.settings.repository_for(chat))
             .contains(item)
             .then_some(message)
     }
@@ -155,7 +155,8 @@ impl Inbox {
         if self.current_media(chat, item).is_none() {
             return;
         }
-        let Some(State::Ready(Card::Picture(image))) = self.media.state(item) else {
+        let Some(State::Ready(Card::Picture(image))) = self.media.state(item, &self.settings)
+        else {
             return;
         };
         let range = self.timeline.galleries.range(index);
@@ -174,7 +175,8 @@ impl Inbox {
                 current = slides.len();
                 (image.clone(), true)
             } else if let Some(msg_item) = Item::for_message(msg, "").into_iter().next()
-                && let Some(State::Ready(Card::Picture(pic))) = self.media.state(&msg_item)
+                && let Some(State::Ready(Card::Picture(pic))) =
+                    self.media.state(&msg_item, &self.settings)
             {
                 (pic.clone(), true)
             } else {
@@ -492,9 +494,9 @@ impl Inbox {
             cx.notify();
             return;
         }
-        let state = self.media.state(&item);
+        let state = self.media.state(&item, &self.settings);
         let automatic = matches!(intent, Intent::Auto);
-        if automatic && (state.is_some() || !item.auto(&self.settings)) {
+        if automatic && (state.is_some() || !item.auto(Some(chat), &self.settings)) {
             return;
         }
         let is_loading = matches!(state, Some(State::Loading { .. }));
@@ -529,9 +531,9 @@ impl Inbox {
             return;
         }
         if let (Intent::Always, Target::Link(card)) = (intent, &item.target)
-            && !item.auto(&self.settings)
+            && !item.auto(Some(chat), &self.settings)
         {
-            card.allow(&mut self.settings);
+            card.allow_for(chat, &mut self.settings);
             self.save_settings(cx);
         }
         if matches!(intent, Intent::UseGithubCli) {
@@ -612,7 +614,7 @@ impl Inbox {
         if let Some(att) = msg.attachment.as_ref().filter(|a| a.is_document()) {
             view = view.child(self.file_card(chat, msg, att, cx));
         }
-        for (index, item) in Item::for_message(msg, &self.settings.repository)
+        for (index, item) in Item::for_message(msg, self.settings.repository_for(&chat.id))
             .into_iter()
             .enumerate()
         {
@@ -637,7 +639,7 @@ impl Inbox {
                 view = view.child(card.child(self.preview_toggle(chat, item, label, true, cx)));
                 continue;
             }
-            let state = self.media.state(&item);
+            let state = self.media.state(&item, &self.settings);
             let mut line = div().flex().flex_wrap().items_center().gap_1();
             if let Target::Link(link) = &item.target {
                 if let Some(State::Ready(Card::Title(title))) = state {
@@ -722,7 +724,7 @@ impl Inbox {
                     }
                 }
                 Some(State::Loading { .. }) => line = line.child("Loading preview…"),
-                None if item.auto(&self.settings) => {
+                None if item.auto(Some(&chat.id), &self.settings) => {
                     // A virtual list constructs nearby rows for measurement. Fetch
                     // only when the card actually intersects the paint viewport.
                     let id = chat.id.clone();
@@ -772,12 +774,12 @@ impl Inbox {
                                         )
                                     },
                                 );
-                            if item.auto(&self.settings) {
+                            if item.auto(Some(&chat.id), &self.settings) {
                                 row
                             } else {
                                 row.child(
                                     button(card.allow_label(), Intent::Always)
-                                        .tooltip(card.allow_hint()),
+                                        .tooltip(card.allow_hint_for(&chat.id, &self.settings)),
                                 )
                             }
                         }

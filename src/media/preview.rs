@@ -101,8 +101,18 @@ impl Preview {
         }
     }
 
-    pub fn allow_hint(&self) -> String {
+    pub fn allow_hint_for(&self, chat: &str, settings: &crate::settings::Settings) -> String {
         match self {
+            Self::GitHub(_)
+                if settings.channels.get(chat).and_then(|c| c.github) == Some(false) =>
+            {
+                "Enable GitHub previews in this conversation".into()
+            }
+            Self::Linear { .. }
+                if settings.channels.get(chat).and_then(|c| c.linear) == Some(false) =>
+            {
+                "Enable Linear previews in this conversation".into()
+            }
             Self::GitHub(_) => {
                 "Automatically preview GitHub issues and pull requests in all chats".into()
             }
@@ -114,10 +124,24 @@ impl Preview {
         }
     }
 
-    pub fn allow(&self, settings: &mut crate::settings::Settings) {
+    pub fn allow_for(&self, chat: &str, settings: &mut crate::settings::Settings) {
         match self {
-            Self::GitHub(_) => settings.github = true,
-            Self::Linear { .. } => settings.linear = true,
+            Self::GitHub(_) => {
+                if settings.channels.get(chat).and_then(|c| c.github) == Some(false) {
+                    let next = if settings.github { None } else { Some(true) };
+                    settings.update_channel(chat, |c| c.github = next);
+                } else {
+                    settings.github = true;
+                }
+            }
+            Self::Linear { .. } => {
+                if settings.channels.get(chat).and_then(|c| c.linear) == Some(false) {
+                    let next = if settings.linear { None } else { Some(true) };
+                    settings.update_channel(chat, |c| c.linear = next);
+                } else {
+                    settings.linear = true;
+                }
+            }
             Self::Page(_) => settings.hosts.push(self.host().to_owned()),
         }
     }

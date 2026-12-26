@@ -99,6 +99,12 @@ pub enum ChatKind {
     Direct,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Participant {
+    pub username: String,
+    pub full_name: Option<String>,
+}
+
 pub struct Conversation {
     pub kind: ChatKind,
     pub activity: i64,
@@ -108,6 +114,8 @@ pub struct Conversation {
     pub id: String,
     pub name: String,
     pub topic: String,
+    pub headline: String,
+    pub participants: Vec<Participant>,
     pub messages: Vec<Message>,
 }
 

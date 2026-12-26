@@ -30,6 +30,23 @@ pub enum ChatOrder {
     Unread,
 }
 
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ChannelSettings {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<bool>,
+}
+
+impl ChannelSettings {
+    pub fn is_empty(&self) -> bool {
+        self.repository.is_empty() && self.github.is_none() && self.linear.is_none()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Section {
     pub name: String,
@@ -72,6 +89,8 @@ pub struct Settings {
     pub diffs: bool,
     pub links: bool,
     pub repository: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub channels: std::collections::BTreeMap<String, ChannelSettings>,
     pub avatars: std::collections::BTreeSet<String>,
     pub images: bool,
     pub autoplay: bool,
@@ -110,6 +129,7 @@ impl Default for Settings {
             diffs: true,
             links: true,
             repository: String::new(),
+            channels: Default::default(),
             avatars: Default::default(),
             images: true,
             autoplay: false,
@@ -239,6 +259,36 @@ pub(crate) fn save_state<T: Serialize>(name: &str, data: &T) -> io::Result<()> {
 pub const SAVE_ERROR: &str = "Could not save settings";
 
 impl Settings {
+    pub fn repository_for(&self, chat_id: &str) -> &str {
+        self.channels
+            .get(chat_id)
+            .map(|c| c.repository.as_str())
+            .filter(|r| !r.is_empty())
+            .unwrap_or(&self.repository)
+    }
+
+    pub fn github_for(&self, chat_id: Option<&str>) -> bool {
+        chat_id
+            .and_then(|id| self.channels.get(id))
+            .and_then(|c| c.github)
+            .unwrap_or(self.github)
+    }
+
+    pub fn linear_for(&self, chat_id: Option<&str>) -> bool {
+        chat_id
+            .and_then(|id| self.channels.get(id))
+            .and_then(|c| c.linear)
+            .unwrap_or(self.linear)
+    }
+
+    pub fn update_channel(&mut self, chat_id: &str, update: impl FnOnce(&mut ChannelSettings)) {
+        let mut entry = self.channels.remove(chat_id).unwrap_or_default();
+        update(&mut entry);
+        if !entry.is_empty() {
+            self.channels.insert(chat_id.to_owned(), entry);
+        }
+    }
+
     fn load_from_dir(dir: &Path) -> Self {
         // Don't overwrite unreadable preferences on the next star click.
         let mut settings = load_from(dir, "settings.json").unwrap_or_else(|_| Self {

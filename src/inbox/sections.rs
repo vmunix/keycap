@@ -272,6 +272,15 @@ impl Inbox {
         self.members(panel, None, cx)
     }
 
+    pub(super) fn toggle_quiet(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.settings.quiet.remove(id) {
+            self.settings.quiet.insert(id.to_owned());
+            self.advance_notify_baseline(id);
+        }
+        self.arrange(cx);
+        self.scan_attention(cx);
+    }
+
     fn members(&self, panel: Div, section: Option<usize>, cx: &Context<Self>) -> Div {
         let (mut chats, _) = self.visible(cx);
         chats.sort_by_cached_key(|&j| {
@@ -322,20 +331,12 @@ impl Inbox {
                                     Button::new(SharedString::from(format!("member-{id}")))
                                         .small()
                                         .label(label)
-                                        .on_click(cx.listener(move |s, _, _, cx| {
-                                            match section {
-                                                Some(i) => s.settings.toggle_member(i, id.clone()),
-                                                None => {
-                                                    if !s.settings.quiet.remove(&id) {
-                                                        s.settings.quiet.insert(id.clone());
-                                                        s.advance_notify_baseline(&id);
-                                                    }
-                                                }
+                                        .on_click(cx.listener(move |s, _, _, cx| match section {
+                                            Some(i) => {
+                                                s.settings.toggle_member(i, id.clone());
+                                                s.arrange(cx);
                                             }
-                                            s.arrange(cx);
-                                            if section.is_none() {
-                                                s.scan_attention(cx);
-                                            }
+                                            None => s.toggle_quiet(&id, cx),
                                         })),
                                 )
                         })

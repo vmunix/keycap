@@ -2,6 +2,7 @@ mod actions;
 mod attention;
 mod avatars;
 mod content;
+mod detail;
 mod gallery;
 mod history;
 mod media;
@@ -21,6 +22,7 @@ use crate::{
 };
 use composer::Draft;
 use gpui_kit::{
+    base::Selectable,
     component::{
         ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
@@ -85,6 +87,7 @@ pub struct Inbox {
     settings: Settings,
     font_picker: Option<Entity<tools::FontPicker>>,
     panel: Option<Panel>,
+    detail: detail::Detail,
     preview_scroll: ScrollHandle,
     tool_input: Entity<InputState>,
     _tool_events: Subscription,
@@ -151,6 +154,7 @@ impl Inbox {
             _ => {}
         });
         let (tool_input, events) = Self::tool_input(window, cx);
+        let detail = detail::Detail::new(window, cx);
         let settings = Settings::default();
         settings.arrange(&mut chats, None);
         Self {
@@ -179,6 +183,7 @@ impl Inbox {
             settings,
             font_picker: None,
             panel: None,
+            detail,
             preview_scroll: ScrollHandle::new(),
             tool_input,
             _tool_events: events,
@@ -386,7 +391,12 @@ impl Inbox {
         }
     }
 
-    fn thread(&self, chat: &Conversation, cx: &Context<Self>) -> impl IntoElement {
+    fn thread(
+        &self,
+        chat: &Conversation,
+        detail_overlay: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let drop_id = chat.id.clone();
         let name = chat.display_name(self.username.as_deref());
@@ -468,6 +478,23 @@ impl Inbox {
                                 inbox.show_panel(PanelKind::Find, window, cx)
                             })),
                     )
+                    .child(
+                        Button::new("toggle-details")
+                            .ghost()
+                            .small()
+                            .selected(self.detail.open)
+                            .label("Details")
+                            .tooltip(if cfg!(target_os = "macos") {
+                                "Channel details and settings  ⌘."
+                            } else {
+                                "Channel details and settings  Ctrl+."
+                            })
+                            .on_click(
+                                cx.listener(|inbox, _, window, cx| {
+                                    inbox.toggle_details(window, cx)
+                                }),
+                            ),
+                    )
                     .when(
                         self.selected.as_ref() == Some(&chat.id)
                             && !self.history.is_following_tail(),
@@ -488,23 +515,41 @@ impl Inbox {
                 self.panel_is(PanelKind::Find) && self.showing_thread(cx),
                 |v| v.child(self.find_bar(chat, cx)),
             )
-            .when_some(self.notice(Some(chat)), |view, text| {
-                view.child(
-                    div()
-                        .px_5()
-                        .pt_3()
-                        .text_color(theme.muted_foreground)
-                        .child(text),
-                )
-            })
-            .child(self.message_list(chat, cx))
-            .when(self.selected.as_ref() == Some(&chat.id), |view| {
-                view.children(
-                    self.drafts
-                        .get(&chat.id)
-                        .map(|draft| self.composer(chat, draft, cx)),
-                )
-            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .when_some(self.notice(Some(chat)), |view, text| {
+                                view.child(
+                                    div()
+                                        .px_5()
+                                        .pt_3()
+                                        .text_color(theme.muted_foreground)
+                                        .child(text),
+                                )
+                            })
+                            .child(self.message_list(chat, cx))
+                            .when(self.selected.as_ref() == Some(&chat.id), |view| {
+                                view.children(
+                                    self.drafts
+                                        .get(&chat.id)
+                                        .map(|draft| self.composer(chat, draft, cx)),
+                                )
+                            }),
+                    )
+                    .when(self.detail.open, |row| {
+                        row.child(self.detail_pane(chat, detail_overlay, cx))
+                    }),
+            )
     }
 
     fn notice(&self, chat: Option<&Conversation>) -> Option<&'static str> {
@@ -532,6 +577,7 @@ impl Render for Inbox {
         let building = (!self.samples.is_empty()).then(Instant::now);
         self.finish_prepend(window, cx);
         self.check_dwell(window, cx);
+        self.sync_detail(window, cx);
         if !self.panel_is(PanelKind::Attention) {
             self.attention.close_summaries();
         }
@@ -595,10 +641,29 @@ impl Render for Inbox {
                     return;
                 }
                 if key == "escape" && s.picker.is_none() {
-                    if s.panel.is_some() {
+                    if s.detail
+                        .repo_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    {
+                        s.close_details(window, cx);
+                        cx.stop_propagation();
+                    } else if s.panel.is_some() {
                         s.close_panel(window, cx);
                         cx.stop_propagation();
                     } else if s.cancel_target(window, cx) {
+                        cx.stop_propagation();
+                    } else if s.detail.open
+                        && !s
+                            .selected
+                            .as_ref()
+                            .and_then(|id| s.drafts.get(id))
+                            .is_some_and(composer::Draft::has_completion)
+                        && !(s.search.read(cx).focus_handle(cx).is_focused(window)
+                            && !s.search.read(cx).value().is_empty())
+                    {
+                        s.close_details(window, cx);
                         cx.stop_propagation();
                     }
                 }
@@ -615,6 +680,9 @@ impl Render for Inbox {
             }))
             .on_action(cx.listener(|inbox, _: &crate::SearchInbox, window, cx| {
                 inbox.show_panel(PanelKind::SearchInbox, window, cx)
+            }))
+            .on_action(cx.listener(|inbox, _: &crate::ToggleDetails, window, cx| {
+                inbox.toggle_details(window, cx)
             }))
             .on_action(cx.listener(|inbox, _: &FindNext, _, cx| {
                 if inbox.panel_is(PanelKind::Find) {
@@ -643,6 +711,7 @@ impl Render for Inbox {
             .on_action(
                 cx.listener(|inbox, _: &PreviousChat, window, cx| inbox.step(true, window, cx)),
             );
+        let detail_overlay = window.viewport_size().width < px(960.);
         let content = match self.panel {
             Some(Panel::Attention) => view_panel.child(self.attention_panel(cx)),
             Some(Panel::SearchInbox { .. }) => view_panel.child(self.search_inbox_panel(cx)),
@@ -650,7 +719,7 @@ impl Render for Inbox {
             Some(Panel::Sections { .. }) => view_panel.child(self.section_editor(cx)),
             Some(Panel::Settings) => view_panel.child(self.preferences(cx)),
             _ => match active {
-                Some(i) => view_panel.child(self.thread(&self.chats[i], cx)),
+                Some(i) => view_panel.child(self.thread(&self.chats[i], detail_overlay, cx)),
                 None => view_panel.child(
                     div()
                         .flex_1()

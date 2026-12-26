@@ -168,6 +168,61 @@ pub async fn account(path: &Path) -> Result<Account, &'static str> {
     decode_account(&data)
 }
 
+#[derive(Deserialize)]
+struct LocalParticipant {
+    #[serde(default)]
+    username: String,
+    #[serde(default, alias = "fullName")]
+    fullname: Option<String>,
+}
+
+async fn fetch_participants(
+    stream: &mut Async<UnixStream>,
+    id: &str,
+) -> Result<Vec<crate::chat::Participant>, &'static str> {
+    #[derive(Serialize)]
+    struct Args {
+        #[serde(rename = "convID", with = "serde_bytes")]
+        id: Vec<u8>,
+    }
+    let data = call(
+        stream,
+        1,
+        "chat.1.local.getParticipants",
+        Args {
+            id: hex::decode(id).map_err(|_| INVALID)?,
+        },
+    )
+    .await?;
+    let raw: Option<Vec<LocalParticipant>> = reply(1, &data)?;
+    let mut members: Vec<crate::chat::Participant> = raw
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            let username = p.username.trim().to_owned();
+            (!username.is_empty()).then(|| crate::chat::Participant {
+                username,
+                full_name: p
+                    .fullname
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+            })
+        })
+        .collect();
+    members.sort_by_cached_key(|p| p.username.to_ascii_lowercase());
+    Ok(members)
+}
+
+pub async fn participants(
+    path: &Path,
+    id: &str,
+) -> Result<Vec<crate::chat::Participant>, &'static str> {
+    let mut socket = Async::<UnixStream>::connect(path)
+        .await
+        .map_err(|_| TRANSPORT)?;
+    fetch_participants(&mut socket, id).await
+}
+
 async fn thread(
     stream: &mut Async<UnixStream>,
     id: &str,
@@ -238,11 +293,23 @@ struct List {
 }
 
 #[derive(Deserialize)]
+struct RawParticipant {
+    #[serde(default)]
+    assertion: String,
+    #[serde(default, rename = "fullName")]
+    full_name: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Row {
     #[serde(rename = "convID")]
     id: String,
     name: String,
     channel: String,
+    #[serde(default)]
+    headline: String,
+    #[serde(default, deserialize_with = "nullable_list")]
+    participants: Vec<RawParticipant>,
     #[serde(rename = "membersType")]
     members_type: Option<i32>,
     time: i64,
@@ -366,12 +433,29 @@ pub fn decode(request: &Request, bytes: &[u8]) -> Result<Page, &'static str> {
                     name.push_str(" #");
                     name.push_str(&row.channel);
                 }
+                let mut participants: Vec<crate::chat::Participant> = row
+                    .participants
+                    .into_iter()
+                    .filter_map(|p| {
+                        let username = p.assertion.trim().to_owned();
+                        (!username.is_empty()).then(|| crate::chat::Participant {
+                            username,
+                            full_name: p
+                                .full_name
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty()),
+                        })
+                    })
+                    .collect();
+                participants.sort_by_cached_key(|p| p.username.to_ascii_lowercase());
                 chats.push(Conversation {
                     kind,
                     activity: row.time,
                     id: row.id,
                     name,
                     topic: time(row.time)?,
+                    headline: row.headline.trim().to_owned(),
+                    participants,
                     read: row.read,
                     latest: row.latest,
                     muted: row.status == 4,
@@ -847,6 +931,72 @@ mod tests {
             panic!()
         };
         assert_eq!(messages[0].body, "�arlier");
+    }
+
+    #[test]
+    fn inbox_decode_reads_headline_and_sorted_participants() {
+        let packet = |body| rmp_serde::to_vec(&json!([1, 1, null, body])).unwrap();
+        let data = packet(json!({
+            "offline": false,
+            "conversations": [{
+                "convID": "c1",
+                "name": "ops",
+                "channel": "deploy",
+                "headline": "  Release coordination  ",
+                "participants": [
+                    {"assertion": "zoe", "fullName": "Zoe K"},
+                    {"assertion": "Alice", "fullName": "  "},
+                    {"assertion": ""}
+                ],
+                "membersType": 1,
+                "time": 1000,
+                "readMsgID": 1,
+                "maxVisibleMsgID": 2,
+                "status": 0
+            }]
+        }));
+        let Page::Inbox(chats, false) = decode(&Request::Inbox, &data).unwrap() else {
+            panic!()
+        };
+        assert_eq!(chats[0].headline, "Release coordination");
+        assert_eq!(chats[0].participants.len(), 2);
+        assert_eq!(chats[0].participants[0].username, "Alice");
+        assert_eq!(chats[0].participants[0].full_name, None);
+        assert_eq!(chats[0].participants[1].username, "zoe");
+        assert_eq!(chats[0].participants[1].full_name.as_deref(), Some("Zoe K"));
+    }
+
+    #[test]
+    fn fetch_participants_encodes_conv_id_and_sorts_members() {
+        let (client, mut service) = UnixStream::pair().unwrap();
+        let mut client = Async::new(client).unwrap();
+        let server = std::thread::spawn(move || {
+            #[derive(Deserialize)]
+            struct Args {
+                #[serde(rename = "convID", with = "serde_bytes")]
+                id: Vec<u8>,
+            }
+            let frame = read_test_frame(&mut service);
+            let (kind, seq, method, [args]): (u8, u32, String, [Args; 1]) =
+                rmp_serde::from_slice(&frame).unwrap();
+            assert_eq!((kind, seq), (0, 1));
+            assert_eq!(method, "chat.1.local.getParticipants");
+            assert_eq!(args.id, [0xde, 0xad]);
+            let response = rmp_serde::to_vec(&json!([1, 1, null, [
+                {"username": "maya", "fullname": "Maya Lin"},
+                {"username": "eli", "fullname": ""},
+                {"username": ""}
+            ]]))
+            .unwrap();
+            write_test_frame(&mut service, &response);
+        });
+        let members = block_on(fetch_participants(&mut client, "dead")).unwrap();
+        server.join().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].username, "eli");
+        assert_eq!(members[0].full_name, None);
+        assert_eq!(members[1].username, "maya");
+        assert_eq!(members[1].full_name.as_deref(), Some("Maya Lin"));
     }
 
     #[test]
