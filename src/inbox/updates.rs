@@ -177,6 +177,7 @@ impl Inbox {
     }
 
     pub(super) fn cancel_seek(&mut self, cx: &mut Context<Self>) {
+        self.timeline.highlight = None;
         if self.timeline.seek.take().is_some() {
             self.timeline.loading_older = false;
             if std::mem::take(&mut self.updates.thread).dirty {
@@ -187,9 +188,14 @@ impl Inbox {
     }
 
     pub(super) fn older(&mut self, cx: &mut Context<Self>) {
-        self.load_older(None, cx)
+        self.load_older(None, cx);
     }
-    pub(super) fn load_older(&mut self, goal: Option<crate::chat::Goal>, cx: &mut Context<Self>) {
+
+    pub(super) fn load_older(
+        &mut self,
+        goal: Option<crate::chat::Goal>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.timeline.next.is_some()
             && self.updates.thread.active.is_none()
             && self.selected.is_some()
@@ -199,6 +205,9 @@ impl Inbox {
             self.timeline.older_error = false;
             self.load(true, cx);
             cx.notify();
+            true
+        } else {
+            false
         }
     }
 
@@ -356,6 +365,7 @@ impl Inbox {
                 self.timeline.loading_older = false;
                 self.timeline.older_error = true;
                 self.timeline.seek = None;
+                self.timeline.highlight = None;
             }
             Ok(Page::Sent) => unreachable!("a read cannot send"),
             Err(error) if !thread && !self.chats.is_empty() => {

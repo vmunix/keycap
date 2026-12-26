@@ -98,17 +98,23 @@ fn notification(frame: &[u8]) -> Result<Option<Change>, &'static str> {
     })
 }
 
-pub async fn mark_read(path: &Path, id: &str, through: u32) -> Result<(), &'static str> {
+pub async fn mark_read(
+    path: &Path,
+    id: &str,
+    through: u32,
+    force_unread: bool,
+) -> Result<(), &'static str> {
     let mut socket = Async::<UnixStream>::connect(path)
         .await
         .map_err(|_| TRANSPORT)?;
-    write_read_position(&mut socket, id, through).await
+    write_read_position(&mut socket, id, through, force_unread).await
 }
 
 async fn write_read_position(
     socket: &mut Async<UnixStream>,
     id: &str,
     through: u32,
+    force_unread: bool,
 ) -> Result<(), &'static str> {
     #[derive(Serialize)]
     struct Mark {
@@ -127,7 +133,7 @@ async fn write_read_position(
         Mark {
             conversation: hex::decode(id).map_err(|_| INVALID)?,
             message: through,
-            force_unread: false,
+            force_unread,
         },
     )
     .await?;
@@ -218,39 +224,42 @@ mod tests {
 
     #[test]
     fn mark_read_targets_only_the_displayed_conversation_and_message() {
-        let (client, mut peer) = UnixStream::pair().unwrap();
-        let server = std::thread::spawn(move || {
-            let len: usize = rmp_serde::from_read(&mut peer).unwrap();
-            let mut frame = vec![0; len];
-            peer.read_exact(&mut frame).unwrap();
-            #[derive(Deserialize)]
-            struct Args {
-                #[serde(rename = "conversationID")]
-                id: serde_bytes::ByteBuf,
-                #[serde(rename = "msgID")]
-                through: u32,
-                #[serde(rename = "forceUnread")]
-                force: bool,
-            }
-            let (kind, seq, method, [arg]): (u8, u32, String, [Args; 1]) =
-                rmp_serde::from_slice(&frame).unwrap();
-            assert_eq!(kind, 0);
-            assert_eq!(method, "chat.1.local.markAsReadLocal");
-            assert_eq!(arg.id.as_ref(), [0xde, 0xad]);
-            assert_eq!(arg.through, 42);
-            assert!(!arg.force);
-            let data = rmp_serde::to_vec(&json!([1,seq,null,{"offline":false}])).unwrap();
-            peer.write_all(&rmp_serde::to_vec(&data.len()).unwrap())
-                .unwrap();
-            peer.write_all(&data).unwrap();
-        });
-        block_on(write_read_position(
-            &mut Async::new(client).unwrap(),
-            "dead",
-            42,
-        ))
-        .unwrap();
-        server.join().unwrap();
+        for (through, force_unread) in [(42, false), (0, true)] {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                let len: usize = rmp_serde::from_read(&mut peer).unwrap();
+                let mut frame = vec![0; len];
+                peer.read_exact(&mut frame).unwrap();
+                #[derive(Deserialize)]
+                struct Args {
+                    #[serde(rename = "conversationID")]
+                    id: serde_bytes::ByteBuf,
+                    #[serde(rename = "msgID")]
+                    through: u32,
+                    #[serde(rename = "forceUnread")]
+                    force: bool,
+                }
+                let (kind, seq, method, [arg]): (u8, u32, String, [Args; 1]) =
+                    rmp_serde::from_slice(&frame).unwrap();
+                assert_eq!(kind, 0);
+                assert_eq!(method, "chat.1.local.markAsReadLocal");
+                assert_eq!(arg.id.as_ref(), [0xde, 0xad]);
+                assert_eq!(arg.through, through);
+                assert_eq!(arg.force, force_unread);
+                let data = rmp_serde::to_vec(&json!([1,seq,null,{"offline":false}])).unwrap();
+                peer.write_all(&rmp_serde::to_vec(&data.len()).unwrap())
+                    .unwrap();
+                peer.write_all(&data).unwrap();
+            });
+            block_on(write_read_position(
+                &mut Async::new(client).unwrap(),
+                "dead",
+                through,
+                force_unread,
+            ))
+            .unwrap();
+            server.join().unwrap();
+        }
     }
 
     #[test]

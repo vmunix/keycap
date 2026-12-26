@@ -369,3 +369,86 @@ fn show_hit_under_failed_status_keeps_target_position(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn keyboard_triage_steps_dismisses_and_views(cx: &mut TestAppContext) {
+    cx.update(init);
+    let mut entity = None;
+    let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+        let view = cx.new(|cx| {
+            let mut inbox = Inbox::new(preview::conversations(), window, cx);
+            inbox.attention_account(vec![1], cx);
+            inbox.chats[0].read = 2;
+            inbox.preview_attention();
+            inbox
+        });
+        entity = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = entity.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 2);
+        window.press(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-i"
+            } else {
+                "ctrl-shift-i"
+            },
+            cx,
+        );
+        assert!(view.read(cx).panel == Some(crate::inbox::Panel::Attention));
+        let first = view.read(cx).attention.selected.clone().unwrap();
+        window.press("down", cx);
+        let second = view.read(cx).attention.selected.clone().unwrap();
+        assert_ne!(first, second);
+        window.press("up", cx);
+        assert_eq!(view.read(cx).attention.selected, Some(first.clone()));
+        // A newer mention arriving at row 0 must not shift selection before pressing 'd'.
+        view.update(cx, |inbox, cx| {
+            inbox
+                .attention
+                .index
+                .entry("builds".into())
+                .or_default()
+                .finish(
+                    10,
+                    vec![(
+                        10,
+                        Hit {
+                            reason: Reason::Mention,
+                            time: i64::MAX,
+                            summary: "brand new".into(),
+                            author: "eli".into(),
+                        },
+                    )],
+                );
+            cx.notify();
+        });
+        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 3);
+        // Focusing sidebar search lets 'd' type into search instead of dismissing Needs me.
+        window.click("search", cx);
+        window.input("d", cx);
+        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 3);
+        view.update(cx, |inbox, cx| {
+            inbox
+                .search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            inbox.focus.focus(window, cx);
+        });
+        // 'd' dismisses the originally selected item, NOT the newly arrived top mention.
+        window.press("d", cx);
+        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 2);
+        assert!(
+            view.read(cx).attention.index["builds"]
+                .pending
+                .contains_key(&10)
+        );
+        assert!(view.read(cx).panel == Some(crate::inbox::Panel::Attention));
+        // Enter opens the next selected item and closes Needs me.
+        window.press("enter", cx);
+        assert!(view.read(cx).panel.is_none());
+        assert!(view.read(cx).find_hit.is_some());
+    })
+    .unwrap();
+}

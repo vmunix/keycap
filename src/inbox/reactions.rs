@@ -190,6 +190,14 @@ pub(super) fn glyph(code: &str) -> &str {
     LOOKUP.get(code).map_or(code, |e| e.glyph)
 }
 
+pub(super) fn exact(code: &str) -> Option<&'static Emoji> {
+    let lower = code.to_ascii_lowercase();
+    LOOKUP
+        .get(lower.as_str())
+        .copied()
+        .filter(|e| !e.code.starts_with(":skin-tone-"))
+}
+
 fn browse(group: Option<Group>, frequent: &[String]) -> Vec<&'static Emoji> {
     if let Some(group) = group {
         // Unicode supplies the order. Only offer Keybase reactions.
@@ -224,6 +232,10 @@ fn browse(group: Option<Group>, frequent: &[String]) -> Vec<&'static Emoji> {
 }
 
 pub(super) fn results(query: &str) -> Vec<&'static Emoji> {
+    results_ranked(query, &[])
+}
+
+pub(super) fn results_ranked(query: &str, frequent: &[String]) -> Vec<&'static Emoji> {
     let query = query
         .trim()
         .trim_matches(':')
@@ -238,7 +250,25 @@ pub(super) fn results(query: &str) -> Vec<&'static Emoji> {
     let mut matches = available
         .filter_map(|e| e.rank(&query).map(|rank| (rank, e)))
         .collect::<Vec<_>>();
-    matches.sort_by_key(|(rank, _)| *rank);
+    if frequent.is_empty() {
+        matches.sort_by_key(|(rank, _)| *rank);
+    } else {
+        let freq_pos = |e: &Emoji| {
+            frequent
+                .iter()
+                .position(|code| LOOKUP.get(code.as_str()).is_some_and(|f| f.code == e.code))
+        };
+        matches.sort_by_key(|(rank, e)| {
+            let freq = freq_pos(e);
+            // Keep exact shortcode hits ahead; boost frequent reactions among partial hits.
+            (
+                rank.0 != 0,
+                freq.is_none(),
+                freq.unwrap_or(usize::MAX),
+                *rank,
+            )
+        });
+    }
     matches.into_iter().map(|(_, e)| e).collect()
 }
 
@@ -1028,6 +1058,117 @@ mod tests {
             w.render_frame(cx);
             assert!(w.try_find("emoji-suggestions").is_none());
             assert!(view.read(cx).drafts["api"].sending.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn composer_completes_frequent_emoji_closed_shortcodes_mentions_and_channels(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(init);
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            view.update(cx, |s, cx| {
+                s.username = Some("you".into());
+                s.frequent_reactions = vec![":rocket:".into()];
+                s.chats[0].messages.push(crate::chat::Message {
+                    id: 90,
+                    author: "rachel".into(),
+                    body: "hi".into(),
+                    ..Default::default()
+                });
+                s.chats[0].messages.push(crate::chat::Message {
+                    id: 91,
+                    author: "maya (revoked device)".into(),
+                    body: "hi".into(),
+                    ..Default::default()
+                });
+                s.chats[0].messages.push(crate::chat::Message {
+                    id: 92,
+                    author: "Keybase".into(),
+                    body: "notice".into(),
+                    ..Default::default()
+                });
+                s.drafts.get_mut("api").unwrap().replace("", w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.input(":ro", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(("emoji-suggestion", 0usize)).label(),
+                Some(":rocket:")
+            );
+            w.press("escape", cx);
+            view.update(cx, |s, cx| {
+                s.drafts.get_mut("api").unwrap().replace("", w, cx);
+            });
+            w.input(":wave", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.input(":", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), "👋");
+            // Prefix match @channel beats substring author match rachel.
+            w.input(" @ch", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(("emoji-suggestion", 0usize)).label(),
+                Some("@channel")
+            );
+            view.update(cx, |s, cx| {
+                s.drafts.get_mut("api").unwrap().replace("", w, cx);
+            });
+            // "Keybase" system notices must not appear in @mention suggestions.
+            w.input("@keyb", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("emoji-suggestions").is_none());
+            view.update(cx, |s, cx| {
+                s.drafts.get_mut("api").unwrap().replace("", w, cx);
+            });
+            w.input("@ma", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(("emoji-suggestion", 0usize)).label(), Some("@maya"));
+            assert!(w.try_find(("emoji-suggestion", 1usize)).is_none());
+            w.press("tab", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), "@maya ");
+            w.input("#bu", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find(("emoji-suggestion", 0usize)).label(),
+                Some("#builds")
+            );
+            w.press("tab", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, _, cx| {
+            assert_eq!(
+                view.read(cx).drafts["api"].input.read(cx).value(),
+                "@maya #builds "
+            );
         })
         .unwrap();
     }

@@ -44,6 +44,8 @@ pub(super) fn install_menus(cx: &mut App) {
             MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
             MenuItem::Separator,
             MenuItem::action("Find in Conversation…", FindMessage),
+            MenuItem::action("Find Next", FindNext),
+            MenuItem::action("Find Previous", FindPrevious),
         ]),
         Menu::new("View").items([
             MenuItem::action("Command Palette…", Commands),
@@ -51,6 +53,8 @@ pub(super) fn install_menus(cx: &mut App) {
         ]),
         Menu::new("Go").items([
             MenuItem::action("Switch Conversation…", FindChat),
+            MenuItem::action("Needs Me…", NeedsMe),
+            MenuItem::action("Next Unread Conversation", NextUnread),
             MenuItem::action("Next Conversation", NextChat),
             MenuItem::action("Previous Conversation", PreviousChat),
             MenuItem::Separator,

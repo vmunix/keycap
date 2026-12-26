@@ -37,6 +37,7 @@ pub(super) struct Draft {
     files: files::Files,
     has_text: bool,
     slash: bool,
+    last_len: usize,
 }
 
 fn hint(enter_sends: bool) -> &'static str {
@@ -52,6 +53,10 @@ fn hint(enter_sends: bool) -> &'static str {
 impl Draft {
     pub(super) fn discard_files(&mut self) {
         self.files = Default::default();
+    }
+
+    pub(super) fn has_completion(&self) -> bool {
+        self.completion.is_some()
     }
 
     pub(super) fn composing_response(&self) -> bool {
@@ -102,6 +107,7 @@ impl Draft {
     // GPUI suppresses Change events for programmatic replacements.
     pub(super) fn replace(&mut self, text: &str, window: &mut Window, cx: &mut App) {
         self.completion = None;
+        self.last_len = text.len();
         self.update_flags(text);
         self.input
             .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
@@ -111,14 +117,20 @@ impl Draft {
         self.sending.as_ref().is_some_and(|s| s.reaction.is_none())
     }
 
-    pub(super) fn insert_emoji(&mut self, glyph: &'static str, window: &mut Window, cx: &mut App) {
+    pub(super) fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut App) {
         if self.readonly() || self.input.read(cx).is_composing() {
             return;
         }
         self.completion = None;
         self.input
-            .update(cx, |input, cx| input.replace(glyph, window, cx));
-        self.update_flags(&self.input.read(cx).value());
+            .update(cx, |input, cx| input.replace(text, window, cx));
+        let value = self.input.read(cx).value();
+        self.last_len = value.len();
+        self.update_flags(&value);
+    }
+
+    pub(super) fn insert_emoji(&mut self, glyph: &'static str, window: &mut Window, cx: &mut App) {
+        self.insert_text(glyph, window, cx);
     }
 
     fn finish(
@@ -185,18 +197,50 @@ impl Inbox {
                             inbox.send(&id, window, cx)
                         }
                         InputEvent::Change => {
-                            let Some(draft) = inbox.drafts.get_mut(&id) else {
-                                return;
+                            let (focused, readonly, grew_by_one) = {
+                                let Some(draft) = inbox.drafts.get_mut(&id) else {
+                                    return;
+                                };
+                                if let Some(target) = &mut draft.target {
+                                    target.confirm_discard = false;
+                                }
+                                let state = input.read(cx);
+                                let len = state.value().len();
+                                let grew = len == draft.last_len + 1;
+                                draft.last_len = len;
+                                (
+                                    state.focus_handle(cx).is_focused(window),
+                                    draft.readonly(),
+                                    grew,
+                                )
                             };
                             let state = input.read(cx);
                             let text = state.value();
+                            if focused
+                                && !readonly
+                                && grew_by_one
+                                && !state.is_composing()
+                                && state.selected_range().is_empty()
+                                && state.selections().len() == 1
+                                && let Some((range, glyph)) =
+                                    emoji::closed_shortcode(&text, state.cursor())
+                            {
+                                let draft = inbox.drafts.get_mut(&id).unwrap();
+                                draft
+                                    .input
+                                    .update(cx, |input, cx| input.set_selected_range(range, cx));
+                                draft.insert_text(glyph, window, cx);
+                                cx.notify();
+                                return;
+                            }
+                            let next = if focused && !readonly {
+                                emoji::Completion::new(state, &text, inbox, &id)
+                            } else {
+                                None
+                            };
+                            let draft = inbox.drafts.get_mut(&id).unwrap();
                             let was_open = draft.completion.is_some();
-                            draft.completion =
-                                if state.focus_handle(cx).is_focused(window) && !draft.readonly() {
-                                    emoji::Completion::new(state, &text)
-                                } else {
-                                    None
-                                };
+                            draft.completion = next;
                             if draft.update_flags(&text) || was_open || draft.completion.is_some() {
                                 cx.notify();
                             }
@@ -224,6 +268,7 @@ impl Inbox {
                 files: Default::default(),
                 has_text: false,
                 slash: false,
+                last_len: 0,
             }
         });
         if draft.enter_sends != enter_sends {
@@ -421,6 +466,7 @@ impl Inbox {
         let id = chat.id.clone();
         let sending = draft.sending.is_some();
         let paste_chat = chat.id.clone();
+        let edit_chat = chat.id.clone();
         let view = cx.weak_entity();
         let button = Button::new("send")
             .primary()
@@ -497,6 +543,13 @@ impl Inbox {
                                 .test_support()
                                 .flex_1()
                                 .min_w_0()
+                                .capture_action(cx.listener(
+                                    move |s, _: &gpui_kit::component::input::MoveUp, window, cx| {
+                                        if s.edit_last_own(&edit_chat, window, cx) {
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
                                 .child(
                                     Textarea::new(&draft.input)
                                         .aria_label("Message")

@@ -5,7 +5,64 @@ use url::Url;
 #[derive(Debug, PartialEq)]
 pub enum Block<'a> {
     Prose(&'a str),
+    Quote(&'a str),
     Code { language: &'a str, source: &'a str },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineKind {
+    Code,
+    Bold,
+    Italic,
+    Strike,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineSpan {
+    pub outer: Range<usize>,
+    pub inner: Range<usize>,
+    pub kind: InlineKind,
+}
+
+fn push_prose_and_quotes<'a>(parts: &mut Vec<Block<'a>>, text: &'a str) {
+    if text.is_empty() {
+        return;
+    }
+    let is_quote = |line: &str| {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        trimmed.starts_with("> ") || trimmed == ">"
+    };
+    let mut start = 0;
+    let mut in_quote = false;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let quoted = is_quote(line);
+        if offset == 0 {
+            in_quote = quoted;
+        } else if quoted != in_quote {
+            let chunk = text[start..offset]
+                .strip_suffix('\n')
+                .unwrap_or(&text[start..offset]);
+            let chunk = chunk.strip_suffix('\r').unwrap_or(chunk);
+            if !chunk.is_empty() {
+                parts.push(if in_quote {
+                    Block::Quote(chunk)
+                } else {
+                    Block::Prose(chunk)
+                });
+            }
+            start = offset;
+            in_quote = quoted;
+        }
+        offset += line.len();
+    }
+    if start < text.len() {
+        parts.push(if in_quote {
+            Block::Quote(&text[start..])
+        } else {
+            Block::Prose(&text[start..])
+        });
+    }
 }
 
 fn fence_len(line: &str) -> Option<usize> {
@@ -69,9 +126,7 @@ pub fn blocks(body: &str) -> Vec<Block<'_>> {
                         .strip_suffix('\n')
                         .unwrap_or_default();
                     let text = text.strip_suffix('\r').unwrap_or(text);
-                    if !text.is_empty() {
-                        parts.push(Block::Prose(text));
-                    }
+                    push_prose_and_quotes(&mut parts, text);
                     let language = if language.is_empty() && is_patch(source) {
                         "diff"
                     } else {
@@ -90,16 +145,158 @@ pub fn blocks(body: &str) -> Vec<Block<'_>> {
         offset = end;
     }
     if prose_start < body.len() {
-        parts.push(Block::Prose(&body[prose_start..]));
+        push_prose_and_quotes(&mut parts, &body[prose_start..]);
     }
+    parts
+}
+
+pub fn prose_and_quotes(body: &str) -> Vec<Block<'_>> {
+    let mut parts = Vec::new();
+    push_prose_and_quotes(&mut parts, body);
     parts
 }
 
 pub fn prose(body: &str) -> impl Iterator<Item = &str> {
     blocks(body).into_iter().filter_map(|part| match part {
-        Block::Prose(text) => Some(text),
+        Block::Prose(text) | Block::Quote(text) => Some(text),
         Block::Code { .. } => None,
     })
+}
+
+pub fn strip_quote_markers(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (i, line) in raw.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let stripped = line
+            .strip_prefix("> ")
+            .or_else(|| line.strip_prefix('>'))
+            .unwrap_or(line);
+        out.push_str(stripped);
+    }
+    out
+}
+
+/// Parse single-line inline `` `code` ``, `*bold*`, `**bold**`, `_italic_`, and
+/// `~strike~` spans without crossing newlines or overlapping detected links.
+pub fn inline_spans(text: &str, links: &[Link]) -> Vec<InlineSpan> {
+    let overlaps_link = |range: &Range<usize>| {
+        links
+            .iter()
+            .any(|l| l.range.start < range.end && range.start < l.range.end)
+    };
+    let mut spans = Vec::new();
+    let mut line_start = 0;
+    for line in text.split_inclusive('\n') {
+        let line_text = line.trim_end_matches(['\r', '\n']);
+        let line_end = line_start + line_text.len();
+        let bytes = text.as_bytes();
+        // Once a delimiter has no valid closer on this line, don't rescan O(N^2).
+        let mut no_close = [false; 4];
+        let mut pos = line_start;
+        while pos < line_end {
+            if let Some(link) = links
+                .iter()
+                .find(|l| l.range.start <= pos && pos < l.range.end)
+            {
+                pos = link.range.end.min(line_end);
+                continue;
+            }
+            let b = bytes[pos];
+            if b == b'`' {
+                if let Some(rel) = text[pos + 1..line_end].find('`') {
+                    let close = pos + 1 + rel;
+                    let outer = pos..close + 1;
+                    if close == pos + 1 {
+                        pos = close + 1;
+                        continue;
+                    }
+                    if !overlaps_link(&outer) {
+                        spans.push(InlineSpan {
+                            outer,
+                            inner: pos + 1..close,
+                            kind: InlineKind::Code,
+                        });
+                        pos = close + 1;
+                        continue;
+                    }
+                }
+                pos += 1;
+                continue;
+            }
+            if matches!(b, b'*' | b'_' | b'~') {
+                let double = b == b'*' && text[pos..line_end].starts_with("**");
+                let slot = match (b, double) {
+                    (b'*', true) => 0,
+                    (b'*', false) => 1,
+                    (b'_', _) => 2,
+                    (b'~', _) => 3,
+                    _ => unreachable!(),
+                };
+                if !no_close[slot] {
+                    let delim_len = if double { 2 } else { 1 };
+                    let delim = if double { "**" } else { &text[pos..pos + 1] };
+                    let prev_ok = text[line_start..pos]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| c.is_whitespace() || "([{\"'".contains(c));
+                    let after_open = pos + delim_len;
+                    let next_ok = after_open < line_end
+                        && text[after_open..line_end]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| !c.is_whitespace() && c != b as char);
+                    if prev_ok && next_ok {
+                        let mut search = after_open;
+                        let mut matched = None;
+                        let mut saw_link_blocked = false;
+                        while let Some(rel) = text[search..line_end].find(delim) {
+                            let close = search + rel;
+                            let before_close_ok = close > after_open
+                                && text[after_open..close]
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(|c| !c.is_whitespace());
+                            let after_close = close + delim_len;
+                            let after_close_ok = text[after_close..line_end]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| c.is_whitespace() || ".,:;!?)]}\"'".contains(c));
+                            let outer = pos..after_close;
+                            if before_close_ok && after_close_ok {
+                                if !overlaps_link(&outer) {
+                                    matched = Some((outer, after_open..close));
+                                    break;
+                                }
+                                saw_link_blocked = true;
+                            }
+                            search = close + 1;
+                        }
+                        if let Some((outer, inner)) = matched {
+                            let kind = match b {
+                                b'*' => InlineKind::Bold,
+                                b'_' => InlineKind::Italic,
+                                b'~' => InlineKind::Strike,
+                                _ => unreachable!(),
+                            };
+                            pos = outer.end;
+                            spans.push(InlineSpan { outer, inner, kind });
+                            continue;
+                        }
+                        if !saw_link_blocked {
+                            no_close[slot] = true;
+                        }
+                    }
+                }
+            }
+            let ch = text[pos..line_end].chars().next().unwrap();
+            pos += ch.len_utf8();
+        }
+        line_start += line.len();
+    }
+    spans
 }
 
 #[derive(Debug)]
@@ -364,5 +561,51 @@ mod tests {
                 ("https://example.org/d", "https://example.org/d".into()),
             ]
         );
+    }
+
+    #[test]
+    fn inline_formatting_and_blockquotes_respect_boundaries_and_links() {
+        let msg = "intro\n> quoted https://example.org/a_b\n> second line\n>50ms stays prose";
+        assert_eq!(
+            blocks(msg),
+            vec![
+                Block::Prose("intro"),
+                Block::Quote("> quoted https://example.org/a_b\n> second line"),
+                Block::Prose(">50ms stays prose"),
+            ]
+        );
+        assert_eq!(strip_quote_markers("> quoted\n>\n> line"), "quoted\n\nline");
+        assert_eq!(prose(msg).flat_map(|s| links(s, "")).count(), 1);
+
+        let text = "use `cargo test` for *bold*, **strong**, _italic_, and ~old~; keep snake_case_var, foo*bar, ~/dir, and https://example.org/a_b_c literal.";
+        let found = links(text, "");
+        let spans = inline_spans(text, &found);
+        let rendered: Vec<_> = spans
+            .iter()
+            .map(|s| (s.kind, &text[s.inner.clone()]))
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                (InlineKind::Code, "cargo test"),
+                (InlineKind::Bold, "bold"),
+                (InlineKind::Bold, "strong"),
+                (InlineKind::Italic, "italic"),
+                (InlineKind::Strike, "old"),
+            ]
+        );
+        // Empty backtick pairs must not mis-pair with a later code span.
+        let empty_pair = "foo `` bar `baz`";
+        let spans = inline_spans(empty_pair, &[]);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| &empty_pair[s.inner.clone()])
+                .collect::<Vec<_>>(),
+            ["baz"]
+        );
+        // Unmatched delimiters across a long line stay linear (no quadratic rescan).
+        let long = "*a ".repeat(4000);
+        assert!(inline_spans(&long, &[]).is_empty());
     }
 }

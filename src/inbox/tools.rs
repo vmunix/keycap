@@ -25,8 +25,11 @@ enum Command {
     Attention,
     Latest,
     Unread,
+    MarkRead,
+    MarkUnread,
     Older,
     Refresh,
+    NextUnread,
     Next,
     Previous,
     Pin,
@@ -39,7 +42,10 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Search, "Find a message"),
     (Command::Latest, "Jump to latest message"),
     (Command::Unread, "Jump to first unread"),
+    (Command::MarkRead, "Mark conversation as read"),
+    (Command::MarkUnread, "Mark conversation as unread"),
     (Command::Older, "Load older messages"),
+    (Command::NextUnread, "Next unread conversation"),
     (Command::Next, "Next conversation"),
     (Command::Previous, "Previous conversation"),
     (Command::Preferences, "Preferences and capabilities"),
@@ -64,6 +70,58 @@ const COMMANDS: &[(Command, &str)] = &[
         "Combine channels and DMs",
     ),
 ];
+
+fn command_shortcut(cmd: Command) -> Option<&'static str> {
+    let mac = cfg!(target_os = "macos");
+    Some(match cmd {
+        Command::Switch => {
+            if mac {
+                "⌘K"
+            } else {
+                "Ctrl+K"
+            }
+        }
+        Command::Search => {
+            if mac {
+                "⌘F"
+            } else {
+                "Ctrl+F"
+            }
+        }
+        Command::Latest => {
+            if mac {
+                "⌘End"
+            } else {
+                "Ctrl+End"
+            }
+        }
+        Command::NextUnread => "Alt+Shift+↓",
+        Command::Next => "Ctrl+Tab",
+        Command::Previous => "Ctrl+Shift+Tab",
+        Command::Preferences => {
+            if mac {
+                "⌘,"
+            } else {
+                "Ctrl+,"
+            }
+        }
+        Command::Attention => {
+            if mac {
+                "⌘Shift+I"
+            } else {
+                "Ctrl+Shift+I"
+            }
+        }
+        Command::Refresh => {
+            if mac {
+                "⌘R"
+            } else {
+                "Ctrl+R"
+            }
+        }
+        _ => return None,
+    })
+}
 
 impl Inbox {
     pub(super) fn tool_input(
@@ -167,6 +225,10 @@ impl Inbox {
             self.open_font_picker(window, cx);
             self.focus.focus(window, cx)
         } else if panel == Panel::Attention {
+            self.attention.selected = self
+                .attention_items()
+                .first()
+                .map(|(_, id, key, _)| (id.clone(), *key));
             self.focus.focus(window, cx);
             self.load_summaries(cx);
         } else if panel == Panel::Feeds {
@@ -201,18 +263,26 @@ impl Inbox {
 
     fn commands(&self, cx: &App) -> impl Iterator<Item = (Command, &'static str)> + use<> {
         let q = self.tool_input.read(cx).value().trim().to_lowercase();
+        let words: Vec<String> = q.split_whitespace().map(str::to_owned).collect();
         let active = self.showing_thread(cx);
+        let live = self.has_composer();
         COMMANDS.iter().copied().filter(move |(cmd, name)| {
             (active
                 || !matches!(
                     cmd,
                     Command::Latest
                         | Command::Unread
+                        | Command::MarkRead
+                        | Command::MarkUnread
                         | Command::Older
                         | Command::Pin
                         | Command::Search
                 ))
-                && name.to_lowercase().contains(&q)
+                && (live || !matches!(cmd, Command::MarkRead | Command::MarkUnread))
+                && {
+                    let lower = name.to_lowercase();
+                    words.iter().all(|w| lower.contains(w))
+                }
         })
     }
 
@@ -275,8 +345,11 @@ impl Inbox {
                     });
                 }
             }
+            Command::MarkRead => self.mark_chat_read(cx),
+            Command::MarkUnread => self.mark_chat_unread(cx),
             Command::Older => self.older(cx),
             Command::Refresh => self.refresh(&Refresh, window, cx),
+            Command::NextUnread => self.step_unread(window, cx),
             Command::Next | Command::Previous => {
                 self.step(matches!(cmd, Command::Previous), window, cx)
             }
@@ -305,51 +378,101 @@ impl Inbox {
     }
 
     pub(super) fn command_palette(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
         div()
-            .id("palette")
-            .flex_1()
-            .p_5()
+            .id("palette-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
             .flex()
-            .flex_col()
+            .justify_center()
+            .items_start()
+            .pt(px(56.))
+            .px_4()
+            .bg(gpui_kit::black().opacity(0.35))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, cx| s.close_panel(w, cx)),
+            )
             .child(
                 div()
-                    .mb_3()
+                    .id("palette")
+                    .test_support()
+                    .w(px(480.))
+                    .max_w_full()
+                    .max_h(px(420.))
+                    .p_4()
                     .flex()
-                    .justify_between()
-                    .child("Commands")
-                    .child(self.close_button(cx)),
-            )
-            .child(
-                Input::new(&self.tool_input)
-                    .id("command-query")
-                    .aria_label("Filter commands"),
-            )
-            .child(
-                div()
-                    .id("command-results")
-                    .flex_1()
-                    .track_scroll(&self.commands_scroll)
-                    .overflow_y_scroll()
-                    .children(self.commands(cx).enumerate().map(|(i, (cmd, label))| {
+                    .flex_col()
+                    .bg(theme.popover)
+                    .text_color(theme.popover_foreground)
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_lg()
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
                         div()
-                            .id(("command", i))
-                            .role(Role::Button)
-                            .aria_selected(i == self.command_index)
-                            .test_support()
-                            .aria_label(label)
-                            .mt_1()
-                            .p_2()
-                            .rounded_md()
-                            .when(i == self.command_index, |row| row.bg(cx.theme().accent))
-                            .hover(|s| s.bg(cx.theme().muted))
-                            .cursor_pointer()
-                            .child(label)
-                            .on_click(cx.listener(move |s, _, w, cx| s.execute(cmd, w, cx)))
-                    })),
+                            .mb_2()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child("Commands")
+                            .child(self.close_button(cx)),
+                    )
+                    .child(
+                        Input::new(&self.tool_input)
+                            .id("command-query")
+                            .aria_label("Filter commands"),
+                    )
+                    .child(
+                        div()
+                            .id("command-results")
+                            .flex_1()
+                            .min_h_0()
+                            .mt_2()
+                            .track_scroll(&self.commands_scroll)
+                            .overflow_y_scroll()
+                            .children(self.commands(cx).enumerate().map(|(i, (cmd, label))| {
+                                div()
+                                    .id(("command", i))
+                                    .role(Role::Button)
+                                    .aria_selected(i == self.command_index)
+                                    .test_support()
+                                    .aria_label(label)
+                                    .mt_1()
+                                    .p_2()
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .when(i == self.command_index, |row| row.bg(cx.theme().accent))
+                                    .hover(|s| s.bg(cx.theme().muted))
+                                    .cursor_pointer()
+                                    .child(div().flex_1().truncate().child(label))
+                                    .when_some(command_shortcut(cmd), |row, keys| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(keys),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |s, _, w, cx| s.execute(cmd, w, cx)))
+                            })),
+                    )
+                    .when(self.commands(cx).next().is_none(), |v| {
+                        v.child(
+                            div()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("No matching commands"),
+                        )
+                    }),
             )
-            .when(self.commands(cx).next().is_none(), |v| {
-                v.child("No matching commands")
-            })
     }
 
     // Rebuild when the query or messages change, never during paint.
@@ -384,7 +507,7 @@ impl Inbox {
             .ok()
     }
 
-    fn find_next(&mut self, backwards: bool, cx: &mut Context<Self>) {
+    pub(super) fn find_next(&mut self, backwards: bool, cx: &mut Context<Self>) {
         let Some(chat) = self.active_chat(cx) else {
             return;
         };
@@ -589,6 +712,79 @@ mod tests {
             window.click("close-panel", cx);
             assert!(entity.read(cx).settings_error.is_none());
             assert!(window.try_find("thread").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_multiword_overlay_and_find_shortcuts(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| Inbox::new(preview::conversations(), window, cx));
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-shift-p"
+                } else {
+                    "ctrl-shift-p"
+                },
+                cx,
+            );
+            // Overlay keeps thread mounted underneath.
+            assert!(window.try_find("palette").is_some());
+            assert!(window.try_find("thread").is_some());
+            window.input("sort recent", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("command", 0usize)).label(),
+                Some("Sort by recent activity")
+            );
+            assert!(window.try_find(("command", 1usize)).is_none());
+            window.press("escape", cx);
+            assert!(entity.read(cx).panel.is_none());
+
+            // Cmd+G / Cmd+Shift+G cycle matches in Find.
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-f"
+                } else {
+                    "ctrl-f"
+                },
+                cx,
+            );
+            window.input("page", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(entity.read(cx).find_hit, Some(4));
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-g"
+                } else {
+                    "ctrl-g"
+                },
+                cx,
+            );
+            assert_eq!(entity.read(cx).find_hit, Some(3));
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-shift-g"
+                } else {
+                    "ctrl-shift-g"
+                },
+                cx,
+            );
+            assert_eq!(entity.read(cx).find_hit, Some(4));
         })
         .unwrap();
     }
