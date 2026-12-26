@@ -225,7 +225,10 @@ impl Inbox {
             self.open_font_picker(window, cx);
             self.focus.focus(window, cx)
         } else if panel == Panel::Attention {
-            self.attention.selected = 0;
+            self.attention.selected = self
+                .attention_items()
+                .first()
+                .map(|(_, id, key, _)| (id.clone(), *key));
             self.focus.focus(window, cx);
             self.load_summaries(cx);
         } else if panel == Panel::Feeds {

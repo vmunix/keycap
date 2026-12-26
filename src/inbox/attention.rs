@@ -197,7 +197,7 @@ pub(super) struct Attention {
     failed: BTreeSet<String>,
     read_only: bool,
     save_failed: bool,
-    pub selected: usize,
+    pub selected: Option<(String, u32)>,
     scroll: UniformListScrollHandle,
 }
 
@@ -554,7 +554,7 @@ impl Inbox {
         cx.notify();
     }
 
-    fn attention_items(&self) -> Vec<(std::cmp::Reverse<i64>, String, u32, String)> {
+    pub(super) fn attention_items(&self) -> Vec<(std::cmp::Reverse<i64>, String, u32, String)> {
         let mut items = Vec::new();
         for chat in &self.chats {
             if let Some(p) = self.attention.index.get(&chat.id) {
@@ -572,6 +572,24 @@ impl Inbox {
         items
     }
 
+    fn attention_selected_index(
+        &self,
+        items: &[(std::cmp::Reverse<i64>, String, u32, String)],
+    ) -> Option<usize> {
+        if items.is_empty() {
+            return None;
+        }
+        self.attention
+            .selected
+            .as_ref()
+            .and_then(|(id, msg)| {
+                items
+                    .iter()
+                    .position(|(_, cid, k, _)| cid == id && k == msg)
+            })
+            .or(Some(0))
+    }
+
     pub(super) fn attention_key(
         &mut self,
         key: &str,
@@ -579,11 +597,10 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) -> bool {
         let items = self.attention_items();
-        if items.is_empty() {
+        let Some(current) = self.attention_selected_index(&items) else {
             return false;
-        }
+        };
         let len = items.len();
-        let current = self.attention.selected.min(len - 1);
         match key {
             "up" | "down" => {
                 let next = if key == "up" {
@@ -591,7 +608,7 @@ impl Inbox {
                 } else {
                     (current + 1) % len
                 };
-                self.attention.selected = next;
+                self.attention.selected = Some((items[next].1.clone(), items[next].2));
                 self.attention
                     .scroll
                     .scroll_to_item(next, ScrollStrategy::Nearest);
@@ -604,12 +621,15 @@ impl Inbox {
                 true
             }
             "d" => {
+                let next = items
+                    .get(current + 1)
+                    .or_else(|| current.checked_sub(1).and_then(|i| items.get(i)))
+                    .map(|(_, cid, k, _)| (cid.clone(), *k));
                 let (_, id, msg, _) = &items[current];
                 if let Some(p) = self.attention.index.get_mut(id) {
                     p.done(*msg);
                     self.attention.save();
-                    let remaining = len.saturating_sub(1);
-                    self.attention.selected = current.min(remaining.saturating_sub(1));
+                    self.attention.selected = next;
                     cx.notify();
                 }
                 true
@@ -621,7 +641,7 @@ impl Inbox {
     pub(super) fn attention_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = &self.attention;
         let items = self.attention_items();
-        let selected = (!items.is_empty()).then(|| state.selected.min(items.len() - 1));
+        let selected = self.attention_selected_index(&items);
         let muted = cx.theme().muted_foreground;
         let mut panel = div()
             .flex_1()

@@ -7,7 +7,8 @@ pub(super) struct Reads {
     dwell: Option<(u32, Task<()>)>,
     pending: HashMap<String, Pending>,
     accepted: HashMap<String, u32>,
-    accepted_unread: HashMap<String, u32>,
+    // (target_read, old_latest) while awaiting server confirmation of forceUnread.
+    accepted_unread: HashMap<String, (u32, u32)>,
     pub failed: HashMap<String, u32>,
     // Suppress automatic mark-read for the current visit after manual Mark as unread.
     pub suppressed: Option<String>,
@@ -29,8 +30,8 @@ impl Reads {
                     chat.read = chat.read.max(seen);
                 }
             }
-            if let Some(&target) = self.accepted_unread.get(&chat.id) {
-                if !offline && chat.read <= target {
+            if let Some(&(target, old_latest)) = self.accepted_unread.get(&chat.id) {
+                if !offline && (chat.read <= target || chat.read > old_latest) {
                     self.accepted_unread.remove(&chat.id);
                 } else {
                     chat.read = chat.read.min(target);
@@ -70,6 +71,16 @@ impl Inbox {
         // A busy channel can advance several times during one dwell. Finish
         // through the painted ID, then let the next dwell cover new arrivals.
         let through = self.reads.dwell.as_ref().map_or(chat.latest, |(id, _)| *id);
+        // Keybase skips non-forced mark-read while its cached server cursor is still
+        // at old_latest. Wait until forceUnread is confirmed or a newer message arrives.
+        if self
+            .reads
+            .accepted_unread
+            .get(id)
+            .is_some_and(|&(_, old_latest)| through <= old_latest)
+        {
+            return None;
+        }
         (chat.read < through
             && through <= chat.latest
             && through <= self.timeline.newest
@@ -144,7 +155,14 @@ impl Inbox {
         let Some(chat) = self.chats.iter().find(|c| c.id == id) else {
             return;
         };
-        if chat.read >= chat.latest || self.reads.pending.contains_key(&id) {
+        if chat.read >= chat.latest
+            || self.reads.pending.contains_key(&id)
+            || self
+                .reads
+                .accepted_unread
+                .get(&id)
+                .is_some_and(|&(_, old_latest)| chat.latest <= old_latest)
+        {
             return;
         }
         if self.reads.suppressed.as_deref() == Some(id.as_str()) {
@@ -164,12 +182,13 @@ impl Inbox {
         let Some(chat) = self.chats.iter().find(|c| c.id == id) else {
             return;
         };
-        if chat.latest == 0 || self.reads.pending.contains_key(&id) {
+        // Keybase's own client avoids forcing unread to message ID 0.
+        if chat.latest <= 1 {
             return;
         }
         self.reads.suppressed = Some(id.clone());
         self.reads.cancel();
-        if chat.read < chat.latest {
+        if chat.read < chat.latest || self.reads.pending.contains_key(&id) {
             return;
         }
         let target = chat.latest.saturating_sub(1);
@@ -211,6 +230,7 @@ impl Inbox {
         if let Some(chat) = self.chats.iter_mut().find(|c| c.id == id)
             && (force_unread || chat.read < through)
         {
+            let latest = chat.latest;
             if accepted {
                 chat.read = through;
                 self.attention.observe([&*chat], &self.settings);
@@ -220,7 +240,7 @@ impl Inbox {
                 }
                 if force_unread {
                     self.reads.accepted.remove(&id);
-                    self.reads.accepted_unread.insert(id, through);
+                    self.reads.accepted_unread.insert(id, (through, latest));
                 } else {
                     self.reads.accepted_unread.remove(&id);
                     self.reads.accepted.insert(id, through);
@@ -230,7 +250,8 @@ impl Inbox {
                 if self.reads.suppressed.as_deref() == Some(id.as_str()) {
                     self.reads.suppressed = None;
                 }
-                self.reads.failed.insert(id, chat.latest);
+                // Keep the failure visible across refreshes while chat.read == chat.latest.
+                self.reads.failed.insert(id, u32::MAX);
             } else {
                 self.reads.failed.insert(id, through);
             }
@@ -395,16 +416,27 @@ mod tests {
                 s.reads.reconcile(&mut s.chats, false);
                 assert_eq!(s.chats[0].read, 4);
                 assert!(s.reads.accepted_unread.contains_key("api"));
-                // Online confirmation retires the unread overlay.
-                s.chats[0].read = 4;
+                // Manual mark_chat_read waits until accepted_unread is confirmed to avoid
+                // Keybase's ReadMsgid == MaxMsgid short-circuit.
+                s.mark_chat_read(cx);
+                assert!(!s.reads.pending.contains_key("api"));
+                // A read from another device past old_latest retires the unread clamp.
+                s.chats[0].read = 6;
+                s.chats[0].latest = 6;
+                s.reads.reconcile(&mut s.chats, false);
+                assert_eq!(s.chats[0].read, 6);
+                assert!(!s.reads.accepted_unread.contains_key("api"));
+                // Re-mark unread, confirm online, then manual mark_chat_read works.
+                s.mark_chat_unread(cx);
+                s.finish_read("api".into(), 5, true, true, cx);
+                s.chats[0].read = 5;
                 s.reads.reconcile(&mut s.chats, false);
                 assert!(!s.reads.accepted_unread.contains_key("api"));
-                // Manual mark_chat_read lifts suppression and pushes read.
                 s.mark_chat_read(cx);
                 assert!(s.reads.suppressed.is_none());
                 assert!(s.reads.pending.contains_key("api"));
-                s.finish_read("api".into(), 5, false, true, cx);
-                assert_eq!(s.chats[0].read, 5);
+                s.finish_read("api".into(), 6, false, true, cx);
+                assert_eq!(s.chats[0].read, 6);
             });
         })
         .unwrap();

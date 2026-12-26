@@ -44,14 +44,14 @@ contexts:
     - meta_scope: string.quoted.double.ts
     - match: '\\.'
       scope: constant.character.escape.ts
-    - match: '"'
+    - match: '"|\n'
       scope: string.quoted.double.ts
       pop: true
   single_string:
     - meta_scope: string.quoted.single.ts
     - match: '\\.'
       scope: constant.character.escape.ts
-    - match: "'"
+    - match: "'|\\n"
       scope: string.quoted.single.ts
       pop: true
   template_string:
@@ -91,12 +91,12 @@ contexts:
     - meta_scope: string.quoted.double.toml
     - match: '\\.'
       scope: constant.character.escape.toml
-    - match: '"'
+    - match: '"|\n'
       scope: string.quoted.double.toml
       pop: true
   single_string:
     - meta_scope: string.quoted.single.toml
-    - match: "'"
+    - match: "'|\\n"
       scope: string.quoted.single.toml
       pop: true
 "#,
@@ -125,12 +125,12 @@ contexts:
     - meta_scope: string.quoted.double.dockerfile
     - match: '\\.'
       scope: constant.character.escape.dockerfile
-    - match: '"'
+    - match: '"|\n'
       scope: string.quoted.double.dockerfile
       pop: true
   single_string:
     - meta_scope: string.quoted.single.dockerfile
-    - match: "'"
+    - match: "'|\\n"
       scope: string.quoted.single.dockerfile
       pop: true
 "#,
@@ -167,7 +167,7 @@ contexts:
     - meta_scope: string.quoted.double.nix
     - match: '\\.'
       scope: constant.character.escape.nix
-    - match: '"'
+    - match: '"|\n'
       scope: string.quoted.double.nix
       pop: true
   indented_string:
@@ -208,7 +208,7 @@ contexts:
     - meta_scope: string.quoted.double.swift
     - match: '\\.'
       scope: constant.character.escape.swift
-    - match: '"'
+    - match: '"|\n'
       scope: string.quoted.double.swift
       pop: true
 "#,
@@ -247,14 +247,14 @@ contexts:
     - meta_scope: string.quoted.double.kotlin
     - match: '\\.'
       scope: constant.character.escape.kotlin
-    - match: '"'
+    - match: '"|\n'
       scope: string.quoted.double.kotlin
       pop: true
   single_string:
     - meta_scope: string.quoted.single.kotlin
     - match: '\\.'
       scope: constant.character.escape.kotlin
-    - match: "'"
+    - match: "'|\\n"
       scope: string.quoted.single.kotlin
       pop: true
 "#,
@@ -287,14 +287,14 @@ contexts:
     - meta_scope: string.quoted.double.zig
     - match: '\\.'
       scope: constant.character.escape.zig
-    - match: '"'
+    - match: '"|\n'
       scope: string.quoted.double.zig
       pop: true
   single_string:
     - meta_scope: string.quoted.single.zig
     - match: '\\.'
       scope: constant.character.escape.zig
-    - match: "'"
+    - match: "'|\\n"
       scope: string.quoted.single.zig
       pop: true
 "#,

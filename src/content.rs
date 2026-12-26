@@ -193,6 +193,8 @@ pub fn inline_spans(text: &str, links: &[Link]) -> Vec<InlineSpan> {
         let line_text = line.trim_end_matches(['\r', '\n']);
         let line_end = line_start + line_text.len();
         let bytes = text.as_bytes();
+        // Once a delimiter has no valid closer on this line, don't rescan O(N^2).
+        let mut no_close = [false; 4];
         let mut pos = line_start;
         while pos < line_end {
             if let Some(link) = links
@@ -226,50 +228,66 @@ pub fn inline_spans(text: &str, links: &[Link]) -> Vec<InlineSpan> {
             }
             if matches!(b, b'*' | b'_' | b'~') {
                 let double = b == b'*' && text[pos..line_end].starts_with("**");
-                let delim_len = if double { 2 } else { 1 };
-                let delim = if double { "**" } else { &text[pos..pos + 1] };
-                let prev_ok = text[line_start..pos]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| c.is_whitespace() || "([{\"'".contains(c));
-                let after_open = pos + delim_len;
-                let next_ok = after_open < line_end
-                    && text[after_open..line_end]
+                let slot = match (b, double) {
+                    (b'*', true) => 0,
+                    (b'*', false) => 1,
+                    (b'_', _) => 2,
+                    (b'~', _) => 3,
+                    _ => unreachable!(),
+                };
+                if !no_close[slot] {
+                    let delim_len = if double { 2 } else { 1 };
+                    let delim = if double { "**" } else { &text[pos..pos + 1] };
+                    let prev_ok = text[line_start..pos]
                         .chars()
-                        .next()
-                        .is_some_and(|c| !c.is_whitespace() && c != b as char);
-                if prev_ok && next_ok {
-                    let mut search = after_open;
-                    let mut matched = None;
-                    while let Some(rel) = text[search..line_end].find(delim) {
-                        let close = search + rel;
-                        let before_close_ok = close > after_open
-                            && text[after_open..close]
-                                .chars()
-                                .next_back()
-                                .is_some_and(|c| !c.is_whitespace());
-                        let after_close = close + delim_len;
-                        let after_close_ok = text[after_close..line_end]
+                        .next_back()
+                        .is_none_or(|c| c.is_whitespace() || "([{\"'".contains(c));
+                    let after_open = pos + delim_len;
+                    let next_ok = after_open < line_end
+                        && text[after_open..line_end]
                             .chars()
                             .next()
-                            .is_none_or(|c| c.is_whitespace() || ".,:;!?)]}\"'".contains(c));
-                        let outer = pos..after_close;
-                        if before_close_ok && after_close_ok && !overlaps_link(&outer) {
-                            matched = Some((outer, after_open..close));
-                            break;
+                            .is_some_and(|c| !c.is_whitespace() && c != b as char);
+                    if prev_ok && next_ok {
+                        let mut search = after_open;
+                        let mut matched = None;
+                        let mut saw_link_blocked = false;
+                        while let Some(rel) = text[search..line_end].find(delim) {
+                            let close = search + rel;
+                            let before_close_ok = close > after_open
+                                && text[after_open..close]
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(|c| !c.is_whitespace());
+                            let after_close = close + delim_len;
+                            let after_close_ok = text[after_close..line_end]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| c.is_whitespace() || ".,:;!?)]}\"'".contains(c));
+                            let outer = pos..after_close;
+                            if before_close_ok && after_close_ok {
+                                if !overlaps_link(&outer) {
+                                    matched = Some((outer, after_open..close));
+                                    break;
+                                }
+                                saw_link_blocked = true;
+                            }
+                            search = close + 1;
                         }
-                        search = close + 1;
-                    }
-                    if let Some((outer, inner)) = matched {
-                        let kind = match b {
-                            b'*' => InlineKind::Bold,
-                            b'_' => InlineKind::Italic,
-                            b'~' => InlineKind::Strike,
-                            _ => unreachable!(),
-                        };
-                        pos = outer.end;
-                        spans.push(InlineSpan { outer, inner, kind });
-                        continue;
+                        if let Some((outer, inner)) = matched {
+                            let kind = match b {
+                                b'*' => InlineKind::Bold,
+                                b'_' => InlineKind::Italic,
+                                b'~' => InlineKind::Strike,
+                                _ => unreachable!(),
+                            };
+                            pos = outer.end;
+                            spans.push(InlineSpan { outer, inner, kind });
+                            continue;
+                        }
+                        if !saw_link_blocked {
+                            no_close[slot] = true;
+                        }
                     }
                 }
             }
@@ -586,5 +604,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["baz"]
         );
+        // Unmatched delimiters across a long line stay linear (no quadratic rescan).
+        let long = "*a ".repeat(4000);
+        assert!(inline_spans(&long, &[]).is_empty());
     }
 }

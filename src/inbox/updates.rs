@@ -365,6 +365,7 @@ impl Inbox {
                 self.timeline.loading_older = false;
                 self.timeline.older_error = true;
                 self.timeline.seek = None;
+                self.timeline.highlight = None;
             }
             Ok(Page::Sent) => unreachable!("a read cannot send"),
             Err(error) if !thread && !self.chats.is_empty() => {
