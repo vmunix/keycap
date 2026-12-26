@@ -152,6 +152,7 @@ impl Inbox {
                             if matches!(label, "Desktop notifications" | "Notify only for Needs me")
                             {
                                 s.clear_pending_notifications();
+                                s.advance_all_notify_baselines();
                             }
                             s.save_settings(cx);
                         })),

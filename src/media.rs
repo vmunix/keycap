@@ -441,6 +441,100 @@ pub async fn download_file(
     rpc::media::download(&path, &chat, message, false).await
 }
 
+#[cfg(target_os = "macos")]
+fn quarantine_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn setxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *const c_void,
+            size: usize,
+            position: u32,
+            options: c_int,
+        ) -> c_int;
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+    let name = c"com.apple.quarantine";
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let value = format!("0081;{secs:08x};Keycap;");
+    // SAFETY: c_path and name are NUL-terminated; value points to value.len() readable bytes.
+    let rc = unsafe {
+        setxattr(
+            c_path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Atomically write untrusted attachment bytes to a user-chosen destination,
+/// applying macOS Gatekeeper quarantine before persisting so saved files
+/// cannot bypass first-open checks or leave partial files on failure.
+pub(crate) fn write_quarantined_atomic(
+    dest: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = dest.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination has no parent",
+        )
+    })?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    #[cfg(target_os = "macos")]
+    if let Err(err) = quarantine_file(tmp.path()) {
+        // Only tolerate filesystems that do not support extended attributes (ENOTSUP = 45).
+        if err.raw_os_error() != Some(45) {
+            return Err(err);
+        }
+    }
+    tmp.persist(dest).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Write untrusted attachment bytes to a private (0600) new temp file for
+/// 1-click Open, requiring macOS Gatekeeper quarantine before returning.
+pub(crate) fn write_quarantined_private(
+    dest: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)?;
+    if let Err(err) = file.write_all(bytes) {
+        let _ = std::fs::remove_file(dest);
+        return Err(err);
+    }
+    drop(file);
+    #[cfg(target_os = "macos")]
+    if let Err(err) = quarantine_file(dest) {
+        let _ = std::fs::remove_file(dest);
+        return Err(err);
+    }
+    Ok(())
+}
+
 type Job = Box<dyn FnOnce() + Send>;
 
 fn spawn_pool(threads: usize) -> async_channel::Sender<Job> {
@@ -672,5 +766,28 @@ mod tests {
         assert!(!make("..pdf", "application/pdf").can_open_externally());
         assert!(!make("...txt", "text/plain").can_open_externally());
         assert!(!make("photo.png", "image/png").is_document());
+
+        // Atomic save and private open helpers write full bytes (and quarantine on macOS).
+        let saved = dir.path().join("saved.txt");
+        write_quarantined_atomic(&saved, b"hello").unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"hello");
+        let opened = dir.path().join("opened.txt");
+        write_quarantined_private(&opened, b"world").unwrap();
+        assert_eq!(std::fs::read(&opened).unwrap(), b"world");
+        #[cfg(target_os = "macos")]
+        {
+            for p in [&saved, &opened] {
+                let out = std::process::Command::new("/usr/bin/xattr")
+                    .args(["-p", "com.apple.quarantine"])
+                    .arg(p)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "missing quarantine xattr on {p:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stdout).contains(";Keycap;"),
+                    "unexpected quarantine value"
+                );
+            }
+        }
     }
 }

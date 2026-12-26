@@ -133,7 +133,6 @@ const SLASH_COMMANDS: &[&str] = &[
     "/hide",
     "/join",
     "/leave",
-    "/location",
     "/me",
     "/msg",
     "/mute",

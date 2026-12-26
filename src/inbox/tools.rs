@@ -990,21 +990,6 @@ impl Inbox {
                             break;
                         }
                     }
-                    let _ = this.update(cx, |inbox, cx| {
-                        if let Some(Panel::SearchInbox {
-                            query,
-                            loading,
-                            _pending,
-                            ..
-                        }) = &mut inbox.panel
-                            && *query == expected
-                            && *loading
-                        {
-                            *loading = false;
-                            *_pending = None;
-                            cx.notify();
-                        }
-                    });
                 })
             },
         );
@@ -1074,21 +1059,31 @@ impl Inbox {
                 _ => "Searching…".to_owned(),
             }
         } else if !query.is_empty() {
-            let count = if hits.is_empty() {
-                "No matching messages".to_owned()
+            if *offline && hits.is_empty() {
+                "Offline — search unavailable".to_owned()
             } else {
-                results_word(hits.len())
-            };
-            let suffix = if *offline {
-                " · Offline (locally indexed)".to_owned()
-            } else if let Some(pct) = percent_indexed
-                && *pct < 100
-            {
-                format!(" · {pct}% indexed")
-            } else {
-                String::new()
-            };
-            format!("{count}{suffix}")
+                let short_plain = hits.is_empty()
+                    && !query.starts_with('/')
+                    && !query.contains(':')
+                    && query.split_whitespace().all(|w| w.len() < 3);
+                let count = if short_plain {
+                    "No matching messages · terms under 3 characters are not indexed".to_owned()
+                } else if hits.is_empty() {
+                    "No matching messages".to_owned()
+                } else {
+                    results_word(hits.len())
+                };
+                let suffix = if *offline {
+                    " · Offline — search incomplete".to_owned()
+                } else if let Some(pct) = percent_indexed
+                    && *pct < 100
+                {
+                    format!(" · {pct}% indexed")
+                } else {
+                    String::new()
+                };
+                format!("{count}{suffix}")
+            }
         } else {
             String::new()
         };

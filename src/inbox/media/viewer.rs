@@ -55,6 +55,7 @@ struct Picture {
     image: Arc<RenderImage>,
     raw: Option<Arc<Vec<u8>>>,
     status: Option<&'static str>,
+    failed: bool,
     _load: Option<Task<()>>,
 }
 
@@ -65,6 +66,7 @@ impl Picture {
                 image: preview,
                 raw: None,
                 status: Some("Preview only · over 24 MiB"),
+                failed: false,
                 _load: None,
             });
         };
@@ -93,9 +95,11 @@ impl Picture {
                             Ok(image) => {
                                 picture.image = image;
                                 picture.status = Some("Preview only · over 24 MiB");
+                                picture.failed = false;
                             }
                             Err(error) => {
                                 picture.status = Some(error);
+                                picture.failed = true;
                                 cx.default_global::<Originals>().active.remove(&key);
                             }
                         }
@@ -117,11 +121,13 @@ impl Picture {
                                 picture.image = image;
                                 picture.raw = Some(raw);
                                 picture.status = None;
+                                picture.failed = false;
                                 let entity = cx.entity();
                                 cx.default_global::<Originals>().remember(entity, total);
                             }
                             Err(error) => {
                                 picture.status = Some(error);
+                                picture.failed = true;
                                 cx.default_global::<Originals>().active.remove(&key);
                             }
                         }
@@ -137,6 +143,7 @@ impl Picture {
                 } else {
                     "Loading original…"
                 }),
+                failed: false,
                 _load: Some(task),
             }
         })
@@ -214,13 +221,51 @@ impl Viewer {
     }
 
     fn ensure_loaded(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if self.pictures[idx].is_none() {
+        let should_load = match &self.pictures[idx] {
+            None => true,
+            Some(pic) => pic.read(cx).failed && self.slides[idx].source.is_some(),
+        };
+        if should_load {
             let slide = &self.slides[idx];
             let picture = Picture::get(slide.preview.clone(), slide.source.clone(), cx);
             let sub = cx.observe(&picture, |_, _, cx| cx.notify());
             self.pictures[idx] = Some(picture);
             self._observers.push(sub);
         }
+    }
+
+    fn sync_slides(
+        &mut self,
+        slides: Vec<Slide>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if slides.is_empty() {
+            return;
+        }
+        let mut by_source: HashMap<Source, Entity<Picture>> = HashMap::new();
+        for (slide, pic) in self.slides.drain(..).zip(self.pictures.drain(..)) {
+            if let (Some(src), Some(pic)) = (slide.source, pic) {
+                by_source.insert(src, pic);
+            }
+        }
+        let handle = window.window_handle();
+        let weak = cx.weak_entity();
+        let windows = &mut cx.default_global::<Originals>().windows;
+        windows.retain(|_, slot| !matches!(slot, Some((h, _)) if *h == handle));
+        for slide in &slides {
+            if let Some(src) = &slide.source {
+                windows.insert(src.clone(), Some((handle, weak.clone())));
+            }
+        }
+        self.pictures = slides
+            .iter()
+            .map(|s| s.source.as_ref().and_then(|src| by_source.remove(src)))
+            .collect();
+        self.slides = slides;
+        let target = index.min(self.slides.len() - 1);
+        self.jump_to(target, window, cx);
     }
 
     fn current_picture(&self) -> &Entity<Picture> {
@@ -331,7 +376,9 @@ impl Viewer {
                 }
             };
             let result = cx
-                .background_spawn(async move { std::fs::write(&dest, raw.as_ref()) })
+                .background_spawn(
+                    async move { media::write_quarantined_atomic(&dest, raw.as_ref()) },
+                )
                 .await;
             let _ = this.update(cx, |viewer, cx| {
                 if result.is_ok() {
@@ -356,11 +403,14 @@ pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut A
             match cx.default_global::<Originals>().windows.get(key).cloned() {
                 Some(None) => return,
                 Some(Some((existing, weak_viewer))) => {
+                    let slides_update = slides.clone();
                     if existing
                         .update(cx, |_, window, cx| {
                             window.activate_window();
                             if let Some(viewer) = weak_viewer.upgrade() {
-                                viewer.update(cx, |v, cx| v.jump_to(index, window, cx));
+                                viewer.update(cx, |v, cx| {
+                                    v.sync_slides(slides_update, index, window, cx)
+                                });
                             }
                         })
                         .is_ok()
@@ -394,18 +444,11 @@ pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut A
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         let handle = window.window_handle();
         let view = cx.new(|cx: &mut Context<Viewer>| {
-            if !track.is_empty() {
-                let release_keys = track.clone();
-                cx.on_release(move |_, cx| {
-                    let windows = &mut cx.default_global::<Originals>().windows;
-                    for key in &release_keys {
-                        if matches!(windows.get(key), Some(Some((h, _))) if *h == handle) {
-                            windows.remove(key);
-                        }
-                    }
-                })
-                .detach();
-            }
+            cx.on_release(move |_, cx| {
+                let windows = &mut cx.default_global::<Originals>().windows;
+                windows.retain(|_, slot| !matches!(slot, Some((h, _)) if *h == handle));
+            })
+            .detach();
             Viewer::new(slides, index, window, cx)
         });
         if !track.is_empty() {
@@ -730,6 +773,21 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 2);
 
+        // Growing the gallery refreshes the existing viewer's slides and lands on the new slide.
+        let s2 = ("".into(), "aa".into(), 11, false);
+        let mut grown = slides();
+        grown.push(Slide {
+            preview: thumbnail(),
+            source: Some(s2.clone()),
+            filename: Some("third.png".into()),
+        });
+        cx.update_window(main.into(), |_, window, cx| {
+            super::open(grown, 2, window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+
         let viewer = cx
             .windows()
             .into_iter()
@@ -737,7 +795,7 @@ mod tests {
             .unwrap();
         cx.update_window(viewer, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("slide-counter").label(), Some("2 / 2"));
+            assert_eq!(window.find("slide-counter").label(), Some("3 / 3"));
             window.remove_window();
         })
         .unwrap();
@@ -747,6 +805,7 @@ mod tests {
             let windows = &cx.default_global::<Originals>().windows;
             assert!(!windows.contains_key(&s0));
             assert!(!windows.contains_key(&s1));
+            assert!(!windows.contains_key(&s2));
         });
     }
 

@@ -174,8 +174,8 @@ struct RawUiValid {
     ctime: i64,
     #[serde(default)]
     sender_username: String,
-    #[serde(default)]
-    body_summary: String,
+    #[serde(default, with = "serde_bytes")]
+    body_summary: Vec<u8>,
     #[serde(default)]
     is_ephemeral: bool,
     #[serde(default)]
@@ -210,8 +210,16 @@ fn convert_hits(raw: RawInboxHit, zone: &TimeZone) -> Vec<SearchHit> {
         if valid.is_ephemeral || valid.is_ephemeral_expired {
             continue;
         }
-        let body = if !valid.body_summary.trim().is_empty() {
-            valid.body_summary
+        // Thread view renders only text (1) and attachment (2) messages; skip
+        // system/flip hits that would jump to a message the thread hides.
+        if let Some(body) = &valid.message_body
+            && !matches!(body.kind, 1 | 2)
+        {
+            continue;
+        }
+        let summary = String::from_utf8_lossy(&valid.body_summary).into_owned();
+        let body = if !summary.trim().is_empty() {
+            summary
         } else if let Some(body) = valid.message_body {
             match body.kind {
                 1 => body
@@ -668,7 +676,7 @@ mod tests {
             }
         );
 
-        // Short query returning res: null emits Done with percent_indexed: None.
+        // Aborted or empty search returning res: null emits Done with percent_indexed: None.
         let (client, mut peer) = UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
             let _req = read_test_frame(&mut peer);
@@ -688,5 +696,105 @@ mod tests {
                 offline: false,
             }
         );
+
+        // Lossy UTF-8 in bodySummary decodes cleanly and non-displayable message types are skipped.
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let _req = read_test_frame(&mut peer);
+            #[derive(Serialize)]
+            struct RawValidBytes<'a> {
+                #[serde(rename = "messageID")]
+                message_id: u32,
+                ctime: i64,
+                #[serde(rename = "senderUsername")]
+                sender_username: &'a str,
+                #[serde(rename = "bodySummary")]
+                body_summary: ByteBuf,
+                #[serde(rename = "messageBody")]
+                message_body: serde_json::Value,
+            }
+            #[derive(Serialize)]
+            struct RawMsg<'a> {
+                state: u8,
+                valid: RawValidBytes<'a>,
+            }
+            #[derive(Serialize)]
+            struct RawHitWrap<'a> {
+                #[serde(rename = "hitMessage")]
+                hit_message: RawMsg<'a>,
+            }
+            #[derive(Serialize)]
+            struct RawConv<'a> {
+                #[serde(rename = "convID")]
+                conv_id: ByteBuf,
+                #[serde(rename = "convName")]
+                conv_name: &'a str,
+                hits: Vec<RawHitWrap<'a>>,
+            }
+            #[derive(Serialize)]
+            struct ResInner<'a> {
+                hits: Vec<RawConv<'a>>,
+                #[serde(rename = "percentIndexed")]
+                percent_indexed: i32,
+            }
+            #[derive(Serialize)]
+            struct ResOuter<'a> {
+                offline: bool,
+                res: ResInner<'a>,
+            }
+            let frame = rmp_serde::to_vec_named(&(
+                1u8,
+                1u32,
+                (),
+                ResOuter {
+                    offline: false,
+                    res: ResInner {
+                        percent_indexed: 100,
+                        hits: vec![RawConv {
+                            conv_id: ByteBuf::from(vec![0x12]),
+                            conv_name: "forge #api",
+                            hits: vec![
+                                RawHitWrap {
+                                    hit_message: RawMsg {
+                                        state: 1,
+                                        valid: RawValidBytes {
+                                            message_id: 7,
+                                            ctime: 1_700_000_000_000,
+                                            sender_username: "eli",
+                                            body_summary: ByteBuf::from(b"bad \xff utf8".to_vec()),
+                                            message_body: json!({"messageType": 1}),
+                                        },
+                                    },
+                                },
+                                RawHitWrap {
+                                    hit_message: RawMsg {
+                                        state: 1,
+                                        valid: RawValidBytes {
+                                            message_id: 8,
+                                            ctime: 1_700_000_001_000,
+                                            sender_username: "eli",
+                                            body_summary: ByteBuf::from(b"joined".to_vec()),
+                                            message_body: json!({"messageType": 11}),
+                                        },
+                                    },
+                                },
+                            ],
+                        }],
+                    },
+                },
+            ))
+            .unwrap();
+            write_test_frame(&mut peer, &frame);
+        });
+        let (tx, rx) = async_channel::unbounded();
+        let mut socket = Async::new(client).unwrap();
+        futures_lite::future::block_on(run(&mut socket, "utf8", &tx)).unwrap();
+        server.join().unwrap();
+        let SearchEvent::Hits(hits) = rx.try_recv().unwrap() else {
+            panic!("expected hits");
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].msg_id, 7);
+        assert!(hits[0].excerpt.contains("bad \u{fffd} utf8"));
     }
 }

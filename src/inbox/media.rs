@@ -14,13 +14,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use std::{
-    collections::HashMap,
-    fs,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::HashMap, fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
 
 pub(super) enum FileOp {
     Active { downloading: bool, _task: Task<()> },
@@ -47,7 +41,9 @@ impl FileOps {
     }
 
     fn next_open_path(&mut self, filename: &str) -> Result<PathBuf, &'static str> {
-        let root = if let Some(dir) = &self.open_dir {
+        let root = if let Some(dir) = &self.open_dir
+            && dir.path().is_dir()
+        {
             dir.path().to_path_buf()
         } else {
             let dir = tempfile::Builder::new()
@@ -254,7 +250,9 @@ impl Inbox {
                 .await;
             let status = match downloaded {
                 Ok(bytes) => match cx
-                    .background_spawn(async move { fs::write(&dest, bytes) })
+                    .background_spawn(async move {
+                        crate::media::write_quarantined_atomic(&dest, &bytes)
+                    })
                     .await
                 {
                     Ok(()) => "Saved",
@@ -309,12 +307,7 @@ impl Inbox {
                     let target = dest.clone();
                     let written = cx
                         .background_spawn(async move {
-                            let mut file = fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .mode(0o600)
-                                .open(&target)?;
-                            std::io::Write::write_all(&mut file, &bytes)
+                            crate::media::write_quarantined_private(&target, &bytes)
                         })
                         .await;
                     match written {
@@ -324,23 +317,33 @@ impl Inbox {
                                     if !dest.is_absolute() {
                                         return false;
                                     }
-                                    let mut cmd = if cfg!(target_os = "macos") {
-                                        let mut c = std::process::Command::new("open");
-                                        c.arg("--").arg(&dest);
-                                        c
-                                    } else {
-                                        // xdg-open rejects "--"; absolute paths start with "/".
-                                        let mut c = std::process::Command::new("xdg-open");
-                                        c.arg(&dest);
-                                        c
-                                    };
-                                    cmd.env_remove("KEYCAP_GITHUB_TOKEN")
-                                        .env_remove("KEYCAP_LINEAR_API_KEY")
-                                        .stdin(std::process::Stdio::null())
-                                        .stdout(std::process::Stdio::null())
-                                        .stderr(std::process::Stdio::null())
-                                        .status()
-                                        .is_ok_and(|s| s.success())
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        std::process::Command::new("open")
+                                            .arg("--")
+                                            .arg(&dest)
+                                            .env_remove("KEYCAP_GITHUB_TOKEN")
+                                            .env_remove("KEYCAP_LINEAR_API_KEY")
+                                            .stdin(std::process::Stdio::null())
+                                            .stdout(std::process::Stdio::null())
+                                            .stderr(std::process::Stdio::null())
+                                            .status()
+                                            .is_ok_and(|s| s.success())
+                                    }
+                                    #[cfg(not(target_os = "macos"))]
+                                    {
+                                        // xdg-open rejects "--" (absolute paths start with "/") and
+                                        // can stay in the foreground on minimal WMs until the app closes.
+                                        std::process::Command::new("xdg-open")
+                                            .arg(&dest)
+                                            .env_remove("KEYCAP_GITHUB_TOKEN")
+                                            .env_remove("KEYCAP_LINEAR_API_KEY")
+                                            .stdin(std::process::Stdio::null())
+                                            .stdout(std::process::Stdio::null())
+                                            .stderr(std::process::Stdio::null())
+                                            .spawn()
+                                            .is_ok()
+                                    }
                                 })
                                 .await;
                             if launched {

@@ -286,15 +286,45 @@ impl Inbox {
         self.updates.notify_timer = None;
     }
 
+    pub(super) fn advance_notify_baseline(&mut self, chat_id: &str) {
+        if let Some(latest) = self.chat(chat_id).map(|c| c.latest) {
+            self.updates
+                .notify_since
+                .entry(chat_id.to_owned())
+                .and_modify(|seen| *seen = (*seen).max(latest))
+                .or_insert(latest);
+        }
+    }
+
+    pub(super) fn advance_all_notify_baselines(&mut self) {
+        for chat in &self.chats {
+            self.updates
+                .notify_since
+                .entry(chat.id.clone())
+                .and_modify(|seen| *seen = (*seen).max(chat.latest))
+                .or_insert(chat.latest);
+        }
+    }
+
+    fn schedule_notify_flush(&mut self, cx: &mut Context<Self>) {
+        if !self.updates.notify_pending.is_empty() && self.updates.notify_timer.is_none() {
+            let delay = cx.background_executor().timer(Duration::from_secs(2));
+            self.updates.notify_timer = Some(cx.spawn(async move |this, cx| {
+                delay.await;
+                let _ = this.update(cx, |inbox, cx| {
+                    inbox.updates.notify_timer = None;
+                    inbox.flush_notifications(cx);
+                });
+            }));
+        }
+    }
+
     pub(super) fn notify_needs_me_hit(
         &mut self,
         chat_id: &str,
         msg_id: u32,
         cx: &mut Context<Self>,
     ) {
-        if !self.updates.received_inbox {
-            return;
-        }
         let baseline = self.updates.notify_since.get(chat_id).copied().unwrap_or(0);
         if msg_id <= baseline {
             return;
@@ -311,16 +341,7 @@ impl Inbox {
             return;
         }
         self.updates.notify_pending.insert(chat_id.to_owned());
-        if self.updates.notify_timer.is_none() {
-            let delay = cx.background_executor().timer(Duration::from_secs(2));
-            self.updates.notify_timer = Some(cx.spawn(async move |this, cx| {
-                delay.await;
-                let _ = this.update(cx, |inbox, cx| {
-                    inbox.updates.notify_timer = None;
-                    inbox.flush_notifications(cx);
-                });
-            }));
-        }
+        self.schedule_notify_flush(cx);
     }
 
     fn flush_notifications(&mut self, cx: &mut Context<Self>) {
@@ -395,16 +416,7 @@ impl Inbox {
         for id in ids {
             self.updates.notify_pending.insert(id);
         }
-        if !self.updates.notify_pending.is_empty() && self.updates.notify_timer.is_none() {
-            let delay = cx.background_executor().timer(Duration::from_secs(2));
-            self.updates.notify_timer = Some(cx.spawn(async move |this, cx| {
-                delay.await;
-                let _ = this.update(cx, |inbox, cx| {
-                    inbox.updates.notify_timer = None;
-                    inbox.flush_notifications(cx);
-                });
-            }));
-        }
+        self.schedule_notify_flush(cx);
     }
 
     fn apply(&mut self, result: Result<Page, &'static str>, thread: bool, cx: &mut Context<Self>) {

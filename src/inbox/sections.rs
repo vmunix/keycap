@@ -328,6 +328,7 @@ impl Inbox {
                                                 None => {
                                                     if !s.settings.quiet.remove(&id) {
                                                         s.settings.quiet.insert(id.clone());
+                                                        s.advance_notify_baseline(&id);
                                                     }
                                                 }
                                             }
