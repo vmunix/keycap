@@ -557,7 +557,7 @@ impl Inbox {
                                 } else {
                                     format!("@{}", member.username)
                                 };
-                                div()
+                                let row = div()
                                     .id(("detail-member", i))
                                     .test_support()
                                     .aria_label(member.username.clone())
@@ -584,9 +584,17 @@ impl Inbox {
                                                 )
                                             })
                                             .when(is_bot, |row| {
-                                                row.child(
-                                                    div().text_xs().text_color(muted).child("Bot"),
-                                                )
+                                                row.child(Inbox::bot_badge(
+                                                    Some(
+                                                        SharedString::from(format!(
+                                                            "detail-bot-{}",
+                                                            member.username
+                                                        ))
+                                                        .into(),
+                                                    ),
+                                                    false,
+                                                    cx,
+                                                ))
                                             }),
                                     )
                                     .when_some(member.full_name, |row, full| {
@@ -597,7 +605,32 @@ impl Inbox {
                                                 .truncate()
                                                 .child(full),
                                         )
-                                    })
+                                    });
+                                let can_toggle_bot = !is_me
+                                    && !member.username.contains('@')
+                                    && member.username != "Keybase";
+                                let user = member.username;
+                                row.when(can_toggle_bot, |row| {
+                                    row.on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            let view = cx.weak_entity();
+                                            let user = user.clone();
+                                            s.open_context_menu(
+                                                e.position,
+                                                move |menu, _, _| {
+                                                    menu.item(Inbox::bot_menu_item(
+                                                        user, is_bot, view,
+                                                    ))
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                })
+                                .into_any_element()
                             })),
                     ),
             )

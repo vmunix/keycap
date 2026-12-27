@@ -1,5 +1,5 @@
 mod identity;
-pub(super) use identity::initials;
+pub(super) use identity::{initials, username};
 
 use super::*;
 use crate::{
@@ -395,18 +395,51 @@ impl Inbox {
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(ink));
             gutter = self.sender_badge(badge, name, identity::initials(name), ink, cx);
+            let is_me = account.is_some_and(|me| me.eq_ignore_ascii_case(name));
+            let in_bot_list =
+                !name.is_empty() && self.settings.bots.contains(&name.to_ascii_lowercase());
+            let is_bot = msg.meta.bot || in_bot_list;
+            let can_toggle_bot =
+                !name.is_empty() && name != "Keybase" && !is_me && (!msg.meta.bot || in_bot_list);
+            let target_user = name.to_owned();
+            let sender_el = div()
+                .id(("sender-name", msg.id as usize))
+                .test_support()
+                .min_w_0()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(ink))
+                .when(can_toggle_bot, |el| {
+                    el.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let view = cx.weak_entity();
+                            let user = target_user.clone();
+                            s.open_context_menu(
+                                e.position,
+                                move |menu, _, _| {
+                                    menu.item(Inbox::bot_menu_item(user, in_bot_list, view))
+                                },
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                })
+                .child(msg.author.clone());
             body = body.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(ink))
-                            .child(msg.author.clone()),
-                    )
+                    .child(sender_el)
+                    .when(is_bot, |row| {
+                        row.child(Inbox::bot_badge(
+                            Some(("sender-bot-badge", msg.id as usize).into()),
+                            true,
+                            cx,
+                        ))
+                    })
                     .child(
                         div()
                             .flex_shrink_0()

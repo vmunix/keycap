@@ -14,6 +14,23 @@ fn identity_and_reason_are_explicit() {
     assert_eq!(reason(&msg, false, &none), None);
     assert_eq!(reason(&msg, true, &none), Some(Reason::Feed));
     assert_eq!(reason(&msg, true, &bots), None);
+    // Revoked-device suffixes must still match the bot list and self checks.
+    msg.author = "maya (revoked device)".into();
+    assert_eq!(reason(&msg, true, &bots), None);
+    let mut progress = Progress::default();
+    progress.observe(0, 1, true);
+    progress.finish(
+        1,
+        vec![(
+            1,
+            Hit::from_message(&msg, "you", &[1], true, &none).unwrap(),
+        )],
+    );
+    assert!(progress.exclude_bots(&bots));
+    assert!(progress.pending.is_empty());
+    msg.author = "you (revoked device)".into();
+    assert_eq!(reason(&msg, true, &none), None);
+    msg.author = "maya".into();
     msg.meta.bot = true;
     assert_eq!(reason(&msg, true, &none), None);
     msg.meta.mentions.push(vec![1]);

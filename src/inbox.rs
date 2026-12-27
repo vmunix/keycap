@@ -61,6 +61,15 @@ pub(super) fn on_visible(
     )
 }
 
+const WIDE_KEYBIND_BAR: Pixels = px(880.);
+
+struct ContextMenuPopup {
+    popup: Entity<component::menu::PopupMenu>,
+    position: Point<Pixels>,
+    previous_focus: Option<FocusHandle>,
+    _subscription: Subscription,
+}
+
 pub struct Inbox {
     window_id: WindowId,
     backend: Option<Backend>,
@@ -72,6 +81,7 @@ pub struct Inbox {
     drafts: HashMap<String, Draft>,
     reactions: reactions::Reactions,
     picker: Option<reactions::Picker>,
+    context_menu: Option<ContextMenuPopup>,
     frequent_reactions: Vec<String>,
     confirm_quit: bool,
     #[cfg(target_os = "macos")]
@@ -175,6 +185,7 @@ impl Inbox {
             drafts: HashMap::new(),
             reactions: Default::default(),
             picker: None,
+            context_menu: None,
             frequent_reactions: Vec::new(),
             confirm_quit: false,
             #[cfg(target_os = "macos")]
@@ -470,10 +481,98 @@ impl Inbox {
         el
     }
 
+    pub(super) fn open_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        build: impl FnOnce(
+            component::menu::PopupMenu,
+            &mut Window,
+            &mut Context<component::menu::PopupMenu>,
+        ) -> component::menu::PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picker = None;
+        let previous_focus = self
+            .context_menu
+            .as_ref()
+            .and_then(|menu| menu.previous_focus.clone())
+            .or_else(|| window.focused(cx));
+        let restore = previous_focus.clone().unwrap_or_else(|| self.focus.clone());
+        let popup = component::menu::PopupMenu::build(window, cx, |menu, window, cx| {
+            build(menu.action_context(restore), window, cx)
+        });
+        if popup.read(cx).is_empty() {
+            self.context_menu = None;
+            return;
+        }
+        let subscription = cx.subscribe(&popup, |inbox, popup, _: &DismissEvent, cx| {
+            if inbox
+                .context_menu
+                .as_ref()
+                .is_some_and(|m| m.popup == popup)
+            {
+                inbox.context_menu = None;
+                cx.notify();
+            }
+        });
+        popup.focus_handle(cx).focus(window, cx);
+        self.context_menu = Some(ContextMenuPopup {
+            popup,
+            position,
+            previous_focus,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn bot_badge(id: Option<ElementId>, with_icon: bool, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let badge = div()
+            .flex_shrink_0()
+            .px_1()
+            .py(px(1.))
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.muted)
+            .font_family(theme.mono_font_family.clone())
+            .text_size(px(9.))
+            .line_height(px(10.))
+            .text_color(theme.muted_foreground)
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(with_icon, |el| {
+                el.child(Icon::new(IconName::Bot).size(px(10.)))
+            })
+            .child("BOT");
+        match id {
+            Some(id) => badge.id(id).test_support().into_any_element(),
+            None => badge.into_any_element(),
+        }
+    }
+
+    pub(super) fn bot_menu_item(
+        user: String,
+        in_bot_list: bool,
+        view: WeakEntity<Self>,
+    ) -> component::menu::PopupMenuItem {
+        let label = if in_bot_list {
+            format!("Unmark @{user} as bot")
+        } else {
+            format!("Mark @{user} as bot")
+        };
+        component::menu::PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |s, cx| s.toggle_bot(&user, window, cx));
+        })
+    }
+
     fn thread(
         &self,
         chat: &Conversation,
         detail_overlay: bool,
+        show_header_find: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -555,20 +654,22 @@ impl Inbox {
                             )
                         },
                     )
-                    .child(
-                        Button::new("find-message")
-                            .ghost()
-                            .small()
-                            .label(if cfg!(target_os = "macos") {
-                                "Find  ⌘F"
-                            } else {
-                                "Find  Ctrl+F"
-                            })
-                            .tooltip("Find messages in this chat")
-                            .on_click(cx.listener(|inbox, _, window, cx| {
-                                inbox.show_panel(PanelKind::Find, window, cx)
-                            })),
-                    )
+                    .when(show_header_find, |row| {
+                        row.child(
+                            Button::new("find-message")
+                                .ghost()
+                                .small()
+                                .label(if cfg!(target_os = "macos") {
+                                    "Find  ⌘F"
+                                } else {
+                                    "Find  Ctrl+F"
+                                })
+                                .tooltip("Find messages in this chat")
+                                .on_click(cx.listener(|inbox, _, window, cx| {
+                                    inbox.show_panel(PanelKind::Find, window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("toggle-details")
                             .ghost()
@@ -682,26 +783,41 @@ impl Inbox {
             updates::LinkTone::Error => theme.danger,
             updates::LinkTone::Preview => theme.muted_foreground,
         };
-        let can_refresh = self.backend.is_some();
+        let is_error = state.tone == updates::LinkTone::Error;
+        let can_refresh = self.backend.is_some() && state.detail != crate::rpc::SERVICE_STOPPED;
         let detail = state.detail;
+        let display = if is_error { state.detail } else { state.label };
+        let aria = format!("{}: {}", state.label, state.detail);
+        let border = if is_error {
+            theme.danger.opacity(0.6)
+        } else {
+            theme.border
+        };
+        let fg = if is_error {
+            Self::readable_accent(theme.danger, theme.is_dark())
+        } else {
+            theme.muted_foreground
+        };
         div()
             .id("link-telemetry")
-            .role(Role::Button)
+            .when(can_refresh, |el| el.role(Role::Button))
             .test_support()
-            .aria_label(state.label)
+            .aria_label(aria)
             .flex_shrink_0()
+            .h(px(18.))
+            .my_auto()
             .px_2()
-            .py_0p5()
             .rounded(theme.radius)
             .border_1()
-            .border_color(theme.border)
+            .border_color(border)
             .bg(theme.sidebar)
             .flex()
             .items_center()
             .gap_1p5()
             .font_family(theme.mono_font_family.clone())
             .text_size(px(11.))
-            .text_color(theme.muted_foreground)
+            .line_height(px(11.))
+            .text_color(fg)
             .tooltip(move |window, cx| {
                 let text = if can_refresh {
                     format!("{detail} · Click to refresh")
@@ -715,14 +831,14 @@ impl Inbox {
                     cx.listener(|s, _, window, cx| s.refresh(&crate::Refresh, window, cx)),
                 )
             })
-            .child(div().size(px(6.)).rounded(px(1.)).bg(dot))
-            .child(state.label)
+            .child(div().size(px(6.)).flex_shrink_0().rounded(px(1.)).bg(dot))
+            .child(div().line_height(px(11.)).child(display))
     }
 
     fn keybind_bar(&self, viewport_width: Pixels, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let mac = cfg!(target_os = "macos");
-        let wide = viewport_width >= px(880.);
+        let wide = viewport_width >= WIDE_KEYBIND_BAR;
         let attention_count = self.attention.count(&self.chats);
         let needs_me_label = if attention_count > 99 {
             "NEEDS ME (99+)".to_owned()
@@ -983,6 +1099,7 @@ impl Render for Inbox {
             );
         let viewport_width = window.viewport_size().width;
         let detail_overlay = viewport_width < px(960.);
+        let show_header_find = !self.settings.keybind_bar || viewport_width < WIDE_KEYBIND_BAR;
         let content = match self.panel {
             Some(Panel::Attention) => view_panel.child(self.attention_panel(cx)),
             Some(Panel::SearchInbox { .. }) => view_panel.child(self.search_inbox_panel(cx)),
@@ -990,9 +1107,13 @@ impl Render for Inbox {
             Some(Panel::Sections { .. }) => view_panel.child(self.section_editor(cx)),
             Some(Panel::Settings) => view_panel.child(self.preferences(cx)),
             _ => match active {
-                Some(i) => {
-                    view_panel.child(self.thread(&self.chats[i], detail_overlay, window, cx))
-                }
+                Some(i) => view_panel.child(self.thread(
+                    &self.chats[i],
+                    detail_overlay,
+                    show_header_find,
+                    window,
+                    cx,
+                )),
                 None => view_panel.child(
                     div()
                         .flex_1()
@@ -1039,7 +1160,19 @@ impl Render for Inbox {
             .when(self.settings.keybind_bar, |root| {
                 root.child(self.keybind_bar(viewport_width, cx))
             })
-            .children(self.picker_view(cx));
+            .children(self.picker_view(cx))
+            .when_some(self.context_menu.as_ref(), |root, menu| {
+                root.child(
+                    deferred(
+                        anchored()
+                            .snap_to_window_with_margin(px(8.))
+                            .anchor(Anchor::TopLeft)
+                            .position(menu.position)
+                            .child(menu.popup.clone()),
+                    )
+                    .with_priority(1),
+                )
+            });
         #[cfg(target_os = "macos")]
         let view =
             crate::macos::window_actions(view).on_action(|_: &crate::CloseWindow, window, cx| {
@@ -1193,6 +1326,10 @@ mod tests {
                 Some("Starting Keybase service…")
             );
             assert_eq!(entity.read(cx).connection_label(), "Starting service…");
+            assert_eq!(
+                window.find("link-telemetry").label(),
+                Some("STARTING: Starting service…")
+            );
             assert!(window.try_find("refresh").is_none());
             entity.update(cx, |inbox, cx| {
                 inbox.attach_backend(Err("Helper failed to start"), cx);
@@ -1200,9 +1337,14 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(entity.read(cx).notice(None), Some("Helper failed to start"));
             assert_eq!(entity.read(cx).connection_label(), "Service unavailable");
+            assert_eq!(
+                window.find("link-telemetry").label(),
+                Some("DISCONNECTED: Service unavailable")
+            );
             assert!(window.try_find("refresh").is_none());
 
             entity.update(cx, |inbox, cx| {
+                inbox.settings.keybind_bar = false;
                 inbox.attach_backend(Ok(super::Backend("unused".into())), cx);
             });
             window.render_frame(cx);
@@ -1228,7 +1370,10 @@ mod tests {
         let entity = entity.unwrap();
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("link-telemetry").label(), Some("PREVIEW"));
+            assert_eq!(
+                window.find("link-telemetry").label(),
+                Some("PREVIEW: Offline preview · Sample chats")
+            );
             assert!(window.try_find("keybind-bar").is_some());
             // Clicking INSPECTOR in the keybind bar toggles the detail pane.
             window.click("kb-details", cx);
@@ -1280,7 +1425,119 @@ mod tests {
             assert!(window.try_find("keybind-bar").is_none());
             window.click("close-panel", cx);
             window.render_frame(cx);
-            assert_eq!(window.find("link-telemetry").label(), Some("PREVIEW"));
+            assert_eq!(
+                window.find("link-telemetry").label(),
+                Some("PREVIEW: Offline preview · Sample chats")
+            );
+            assert!(window.try_find("find-message").is_some());
+            // Marking a user as a bot shows BOT badges in both transcript and sidebar DM rows.
+            entity.update(cx, |inbox, cx| {
+                inbox.username = Some("you".into());
+                inbox.toggle_bot("you", window, cx); // self is ignored
+                assert!(!inbox.settings.bots.contains("you"));
+                inbox.toggle_bot("maya", window, cx);
+                assert!(inbox.settings.bots.contains("maya"));
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-bot-dm-1").is_some());
+            window.click("dm-1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("sender-bot-badge", 1usize)).is_some());
+            entity.update(cx, |inbox, cx| inbox.toggle_bot("maya", window, cx));
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-bot-dm-1").is_none());
+            assert!(window.try_find(("sender-bot-badge", 1usize)).is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn right_click_bot_menus_survive_sidebar_resort_and_skip_system_rows(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(1080.), px(640.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                if let Some(dm) = chats.iter_mut().find(|c| c.id == "dm-1") {
+                    dm.messages.push(crate::chat::Message {
+                        id: 99,
+                        author: "Keybase".into(),
+                        time: "10:15".into(),
+                        day: "Today".into(),
+                        timestamp: 9_999_999,
+                        body: "Message unavailable".into(),
+                        ..Default::default()
+                    });
+                }
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.username = Some("you".into());
+                inbox.selected = Some("dm-1".into());
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // 1. System "Keybase" error row does not offer a bot context menu.
+            window.right_click(("sender-name", 99usize), cx);
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_none());
+
+            // 2. Right-clicking a transcript sender name marks them as a bot.
+            window.right_click(("sender-name", 1usize), cx);
+            window.render_frame(cx);
+            assert!(window.find("popup-menu").visible());
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(entity.read(cx).settings.bots.contains("maya"));
+            assert!(window.try_find(("sender-bot-badge", 1usize)).is_some());
+            assert!(window.try_find("sidebar-bot-dm-1").is_some());
+            assert!(window.try_find("popup-menu").is_none());
+
+            // 3. Right-clicking a sidebar 1:1 DM row stays open and clickable even after a re-sort.
+            window.right_click("dm-1", cx);
+            window.render_frame(cx);
+            assert!(window.find("popup-menu").visible());
+            entity.update(cx, |inbox, cx| {
+                if let Some(other) = inbox.chats.iter_mut().find(|c| c.id == "dm-2") {
+                    other.activity = i64::MAX / 2;
+                }
+                inbox.sort_chats();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find("popup-menu").visible());
+            // Items: 0=Pin, 1=Quiet, 2=Separator, 3=Unmark @maya as bot.
+            window.within("popup-menu").click(3usize, cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!entity.read(cx).settings.bots.contains("maya"));
+            assert!(window.try_find("sidebar-bot-dm-1").is_none());
+            assert!(window.try_find("popup-menu").is_none());
+            // Focus returns to the inbox after dismissing the context menu.
+            assert!(entity.read(cx).focus.is_focused(window));
+
+            // 4. Right-clicking a Detail Pane member marks them as a bot.
+            window.click("toggle-details", cx);
+            window.render_frame(cx);
+            window.right_click(("detail-member", 0usize), cx);
+            window.render_frame(cx);
+            assert!(window.find("popup-menu").visible());
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(entity.read(cx).settings.bots.contains("maya"));
+            assert!(window.try_find("detail-bot-maya").is_some());
+            assert!(window.try_find("popup-menu").is_none());
         })
         .unwrap();
     }

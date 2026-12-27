@@ -274,6 +274,7 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) {
         self.picker = None;
+        self.context_menu = None;
         if self.panel_is(panel) {
             if matches!(panel, PanelKind::Find | PanelKind::SearchInbox) {
                 self.tool_input.read(cx).focus_handle(cx).focus(window, cx);

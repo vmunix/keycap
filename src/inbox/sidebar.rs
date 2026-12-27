@@ -317,7 +317,20 @@ impl Inbox {
         let quiet = self.settings.quiet.contains(&chat.id);
         let muted = chat.muted;
         let is_dm = chat.kind == ChatKind::Direct;
+        let single_dm_user = (is_dm
+            && !name.is_empty()
+            && !name.contains([',', '@', ' '])
+            && !self
+                .username
+                .as_deref()
+                .is_some_and(|me| me.eq_ignore_ascii_case(&name)))
+        .then(|| name.clone());
+        let is_bot_dm = single_dm_user
+            .as_deref()
+            .is_some_and(|u| self.settings.bots.contains(&u.to_ascii_lowercase()));
         let dm_initials = is_dm.then(|| super::history::initials(&name));
+        let menu_chat_id = id.clone();
+        let menu_dm_user = single_dm_user;
         div()
             .id(id.clone())
             .role(Role::Button)
@@ -367,7 +380,11 @@ impl Inbox {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(initials),
+                                .child(if is_bot_dm {
+                                    Icon::new(IconName::Bot).size(px(11.)).into_any_element()
+                                } else {
+                                    initials.into_any_element()
+                                }),
                         )
                     })
                     .child(
@@ -383,6 +400,13 @@ impl Inbox {
                             .when(muted, |el| el.text_color(theme.muted_foreground))
                             .child(name),
                     )
+                    .when(is_bot_dm, |row| {
+                        row.child(Inbox::bot_badge(
+                            Some(SharedString::from(format!("sidebar-bot-{}", chat.id)).into()),
+                            false,
+                            cx,
+                        ))
+                    })
                     .when(compact && muted, |row| {
                         row.child(
                             div()
@@ -457,6 +481,60 @@ impl Inbox {
                         }),
                 )
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let view = cx.weak_entity();
+                    let pin_id = menu_chat_id.clone();
+                    let quiet_id = menu_chat_id.clone();
+                    let dm_user = menu_dm_user.clone();
+                    s.open_context_menu(
+                        e.position,
+                        move |menu, _, _| {
+                            let pin_view = view.clone();
+                            let quiet_view = view.clone();
+                            let mut menu = menu
+                                .item(
+                                    PopupMenuItem::new(if pinned {
+                                        "Unpin conversation"
+                                    } else {
+                                        "Pin conversation"
+                                    })
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = pin_view
+                                                .update(cx, |s, cx| s.toggle_pin(&pin_id, cx));
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(if quiet {
+                                        "Remove from quiet feeds"
+                                    } else {
+                                        "Make quiet feed"
+                                    })
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = quiet_view
+                                                .update(cx, |s, cx| s.toggle_quiet(&quiet_id, cx));
+                                        },
+                                    ),
+                                );
+                            if let Some(user) = dm_user {
+                                menu = menu.separator().item(Inbox::bot_menu_item(
+                                    user,
+                                    is_bot_dm,
+                                    view.clone(),
+                                ));
+                            }
+                            menu
+                        },
+                        window,
+                        cx,
+                    );
+                }),
+            )
     }
 
     fn heading(name: &'static str, cx: &App) -> impl IntoElement + use<> {
@@ -581,9 +659,10 @@ impl Inbox {
         let share = self.settings.channel_share.clamp(0., 1.);
         let top_share = if channels_first { share } else { 1. - share };
         let pins_share = self.settings.pins_share.clamp(0.1, 0.8);
+        let min_pane = px(if self.settings.compact { 58. } else { 80. });
         let panel = |index, rows, fraction| {
             resizable_panel()
-                .size_range(px(60.)..Pixels::MAX)
+                .size_range(min_pane..Pixels::MAX)
                 .h(relative(fraction))
                 .child(pane(index, rows).size_full())
         };
@@ -822,21 +901,25 @@ impl Inbox {
                 },
             )
             .child(self.chat_lists(chats, active, cx))
-            .child(
-                div()
-                    .p_4()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(self.connection_label())
-                    .when(self.backend.is_some(), |bar| {
-                        bar.child(Button::new("refresh").small().label("Refresh").on_click(
-                            cx.listener(|inbox, _, window, cx| inbox.refresh(&Refresh, window, cx)),
-                        ))
-                    }),
-            )
+            .when(!self.settings.keybind_bar, |sidebar| {
+                sidebar.child(
+                    div()
+                        .p_4()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(self.connection_label())
+                        .when(self.backend.is_some(), |bar| {
+                            bar.child(Button::new("refresh").small().label("Refresh").on_click(
+                                cx.listener(|inbox, _, window, cx| {
+                                    inbox.refresh(&Refresh, window, cx)
+                                }),
+                            ))
+                        }),
+                )
+            })
     }
 }
 
@@ -979,7 +1062,13 @@ mod tests {
             cx.update_window(window.into(), |_, w, cx| {
                 w.render_frame(cx);
                 assert_eq!(w.find("sidebar").bounds().right(), px(expected));
-                assert!(w.find("find-message").bounds().right() <= px(width));
+                assert!(w.find("toggle-details").bounds().right() <= px(width));
+                if width < 880. {
+                    assert!(w.find("find-message").bounds().right() <= px(width));
+                } else {
+                    assert!(w.try_find("find-message").is_none());
+                    assert!(w.find("kb-find").visible());
+                }
             })
             .unwrap();
         }
@@ -1183,7 +1272,7 @@ mod tests {
             window.click("dm-2", cx);
             window.click("search", cx);
             window.input("forge", cx);
-            window.click("find-message", cx);
+            window.click("kb-find", cx);
             window.input("421", cx);
             window.click("pin-builds", cx);
             assert_eq!(window.find("thread").label(), Some("forge #api"));

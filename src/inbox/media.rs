@@ -636,7 +636,12 @@ impl Inbox {
                 && self.media.collapsed(&item)
             {
                 let label = link.preview_label();
-                view = view.child(card.child(self.preview_toggle(chat, item, label, true, cx)));
+                view = view.child(
+                    card.flex()
+                        .items_center()
+                        .justify_start()
+                        .child(self.preview_toggle(chat, item, label, true, cx)),
+                );
                 continue;
             }
             let state = self.media.state(&item, &self.settings);
@@ -685,11 +690,17 @@ impl Inbox {
                                                 .items_center()
                                                 .justify_between()
                                                 .gap_2()
-                                                .child(div().min_w_0().flex_1().child(
-                                                    self.preview_toggle(
-                                                        chat, item, label, false, cx,
-                                                    ),
-                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_start()
+                                                        .child(self.preview_toggle(
+                                                            chat, item, label, false, cx,
+                                                        )),
+                                                )
                                                 .child(
                                                     div()
                                                         .id("preview-status")
@@ -726,28 +737,33 @@ impl Inbox {
                                 ),
                         );
                     } else {
-                        view = view.child(
-                            card.max_w(px(520.))
-                                .bg(theme.sidebar)
-                                .rounded(theme.radius)
-                                .border_1()
-                                .border_color(theme.border)
-                                .px_3()
-                                .py_2()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(self.preview_toggle(chat, item, label, false, cx))
-                                .child(
-                                    div()
-                                        .id("preview-title")
-                                        .test_support()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .child(title.clone()),
-                                ),
-                        );
+                        view =
+                            view.child(
+                                card.max_w(px(520.))
+                                    .bg(theme.sidebar)
+                                    .rounded(theme.radius)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div().flex().items_center().justify_start().child(
+                                            self.preview_toggle(chat, item, label, false, cx),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("preview-title")
+                                            .test_support()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child(title.clone()),
+                                    ),
+                            );
                     }
                     continue;
                 }
@@ -1121,7 +1137,7 @@ mod tests {
                 assert!(inbox.video.as_ref().unwrap().is_playing(cx));
             });
             // Find keeps the thread visible, so video stays playing.
-            window.click("find-message", cx);
+            window.click("kb-find", cx);
             assert!(view.read(cx).video.as_ref().unwrap().is_playing(cx));
             // Opening a full-pane overlay pauses playback without discarding the decoder.
             window.click("settings", cx);

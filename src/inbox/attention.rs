@@ -32,14 +32,15 @@ impl Hit {
         quiet: bool,
         bots: &BTreeSet<String>,
     ) -> Option<Self> {
-        if (!msg.meta.text && !msg.meta.attachment) || msg.author.eq_ignore_ascii_case(me) {
+        let sender = super::history::username(&msg.author);
+        if (!msg.meta.text && !msg.meta.attachment) || sender.eq_ignore_ascii_case(me) {
             return None;
         }
         let reason = if msg.meta.reply_uid.as_deref() == Some(uid) {
             Reason::Reply
         } else if msg.meta.mentions.iter().any(|id| id == uid) {
             Reason::Mention
-        } else if quiet && !msg.meta.bot && !bots.contains(&msg.author.to_ascii_lowercase()) {
+        } else if quiet && !msg.meta.bot && !bots.contains(&sender.to_ascii_lowercase()) {
             Reason::Feed
         } else {
             return None;
@@ -111,7 +112,8 @@ impl Progress {
     fn exclude_bots(&mut self, bots: &BTreeSet<String>) -> bool {
         let before = self.pending.len();
         self.pending.retain(|_, hit| {
-            hit.reason != Reason::Feed || !bots.contains(&hit.author.to_ascii_lowercase())
+            hit.reason != Reason::Feed
+                || !bots.contains(&super::history::username(&hit.author).to_ascii_lowercase())
         });
         self.pending.len() != before
     }
@@ -411,19 +413,18 @@ impl Inbox {
         }
     }
 
-    pub(super) fn save_bots(&mut self, cx: &mut Context<Self>) {
-        let bots = self
-            .tool_input
-            .read(cx)
-            .value()
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .map(|s| s.trim_start_matches('@').to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+    fn apply_bots(&mut self, bots: std::collections::BTreeSet<String>, cx: &mut Context<Self>) {
         if self.settings.bots == bots {
             return;
         }
+        let removed_bot = self.settings.bots.iter().any(|b| !bots.contains(b));
         self.settings.bots = bots;
+        if removed_bot {
+            // Avoid firing desktop notifications for historical bot posts when unmarking.
+            for id in self.settings.quiet.clone() {
+                self.advance_notify_baseline(&id);
+            }
+        }
         self.persist_settings(cx);
         // Discard a walk using the old account list. Reclassify unread feed posts.
         self.attention.active = None;
@@ -437,6 +438,53 @@ impl Inbox {
         self.attention.save();
         self.scan_attention(cx);
     }
+
+    pub(super) fn toggle_bot(
+        &mut self,
+        username: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = username.trim().trim_start_matches('@').to_ascii_lowercase();
+        if key.is_empty()
+            || self
+                .username
+                .as_deref()
+                .is_some_and(|me| me.eq_ignore_ascii_case(&key))
+        {
+            return;
+        }
+        let prev = self.settings.bots.clone();
+        let mut bots = prev.clone();
+        if !bots.remove(&key) {
+            bots.insert(key);
+        }
+        self.apply_bots(bots, cx);
+        if self.panel_is(PanelKind::Feeds) && parse_bots(&self.tool_input.read(cx).value()) == prev
+        {
+            let value = self
+                .settings
+                .bots
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.tool_input
+                .update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+    }
+
+    pub(super) fn save_bots(&mut self, cx: &mut Context<Self>) {
+        let bots = parse_bots(&self.tool_input.read(cx).value());
+        self.apply_bots(bots, cx);
+    }
+}
+
+fn parse_bots(raw: &str) -> BTreeSet<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .map(|s| s.trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 impl Inbox {

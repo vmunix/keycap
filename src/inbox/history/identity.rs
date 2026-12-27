@@ -13,7 +13,7 @@ const PALETTE: [[(u32, u32); 2]; 8] = [
     [(0x785113, 0xffefce), (0xf2cd80, 0x45351b)],
 ];
 
-pub(super) fn username(author: &str) -> &str {
+pub(in crate::inbox) fn username(author: &str) -> &str {
     // A revoked-device warning belongs in the label, not the identity.
     author.split_whitespace().next().unwrap_or_default()
 }
