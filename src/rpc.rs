@@ -369,6 +369,13 @@ struct Valid {
     message_body: Body,
 }
 
+fn author_label(mut username: String, revoked_at: Option<IgnoredAny>) -> String {
+    if revoked_at.is_some() {
+        username.push_str(" (revoked device)");
+    }
+    username
+}
+
 #[derive(Deserialize)]
 struct Header {
     sender: Option<serde_bytes::ByteBuf>,
@@ -511,10 +518,8 @@ pub fn decode(request: &Request, bytes: &[u8]) -> Result<Page, &'static str> {
                                 _ => continue,
                             }
                         };
-                        let mut author = msg.sender_username;
-                        if msg.sender_device_revoked_at.is_some() {
-                            author.push_str(" (revoked device)");
-                        }
+                        let author =
+                            author_label(msg.sender_username, msg.sender_device_revoked_at);
                         let timestamp = msg.server_header.ctime;
                         let local = Timestamp::from_millisecond(timestamp)
                             .map_err(|_| INVALID)?

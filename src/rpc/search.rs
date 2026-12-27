@@ -174,6 +174,7 @@ struct RawUiValid {
     ctime: i64,
     #[serde(default)]
     sender_username: String,
+    sender_device_revoked_at: Option<IgnoredAny>,
     #[serde(default, with = "serde_bytes")]
     body_summary: Vec<u8>,
     #[serde(default)]
@@ -238,12 +239,13 @@ fn convert_hits(raw: RawInboxHit, zone: &TimeZone) -> Vec<SearchHit> {
         if body.trim().is_empty() {
             continue;
         }
-        let excerpt = crate::actions::excerpt(&valid.sender_username, &body);
+        let author = author_label(valid.sender_username, valid.sender_device_revoked_at);
+        let excerpt = crate::actions::excerpt(&author, &body);
         out.push(SearchHit {
             conv_id: conv_id.clone(),
             conv_name: conv_name.clone(),
             msg_id: valid.message_id,
-            author: valid.sender_username,
+            author,
             timestamp: valid.ctime,
             time: format_hit_time(valid.ctime, zone),
             excerpt,
@@ -479,6 +481,18 @@ mod tests {
                                     }
                                 }
                             }),
+                            json!({
+                                "hitMessage": {
+                                    "state": 1,
+                                    "valid": {
+                                        "messageID": 44,
+                                        "ctime": 1_700_000_002_000i64,
+                                        "senderUsername": "eli",
+                                        "senderDeviceRevokedAt": 1_700_000_003_000i64,
+                                        "bodySummary": "parser follow-up"
+                                    }
+                                }
+                            }),
                         ],
                     },
                 }],
@@ -522,12 +536,14 @@ mod tests {
         let SearchEvent::Hits(hits) = &events[1] else {
             panic!("expected streamed hits");
         };
-        assert_eq!(hits.len(), 1);
+        assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].conv_id, "dead");
         assert_eq!(hits[0].conv_name, "forge #api");
         assert_eq!(hits[0].msg_id, 42);
         assert_eq!(hits[0].author, "maya");
         assert!(hits[0].excerpt.contains("fixed the panic in parser"));
+        assert_eq!(hits[1].author, "eli (revoked device)");
+        assert_eq!(hits[1].excerpt, "eli (revoked device)  parser follow-up");
         assert_eq!(
             events[2],
             SearchEvent::Done {
