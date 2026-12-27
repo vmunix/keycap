@@ -414,7 +414,7 @@ impl Inbox {
             .px_3()
             .py_2()
             .max_w(px(460.))
-            .rounded_md()
+            .rounded(theme.radius)
             .bg(theme.muted)
             .border_1()
             .border_color(theme.border)
@@ -664,7 +664,7 @@ impl Inbox {
                         view = view.child(
                             card.max_w(px(520.))
                                 .bg(theme.sidebar)
-                                .rounded_lg()
+                                .rounded(theme.radius)
                                 .border_1()
                                 .border_color(theme.border)
                                 .px_2p5()
@@ -729,7 +729,7 @@ impl Inbox {
                         view = view.child(
                             card.max_w(px(520.))
                                 .bg(theme.sidebar)
-                                .rounded_lg()
+                                .rounded(theme.radius)
                                 .border_1()
                                 .border_color(theme.border)
                                 .px_3()

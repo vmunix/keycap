@@ -6,6 +6,7 @@ use gpui_kit::{
 use std::{fs, path::Path, rc::Rc};
 
 const BUILTIN_SETS: &[&str] = &[
+    include_str!("themes/console.json"),
     include_str!("themes/catppuccin.json"),
     include_str!("themes/tokyo-night.json"),
     include_str!("themes/gruvbox.json"),

@@ -108,6 +108,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dark_theme: String,
     pub compact: bool,
+    pub keybind_bar: bool,
     pub font_size: u8,
     pub enter_sends: bool,
     pub font_family: String,
@@ -149,6 +150,7 @@ impl Default for Settings {
             light_theme: String::new(),
             dark_theme: String::new(),
             compact: false,
+            keybind_bar: true,
             font_size: 14,
             enter_sends: true,
             font_family: String::new(),

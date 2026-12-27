@@ -552,7 +552,7 @@ fn snippet(
     };
     div()
         .mt_1()
-        .rounded_lg()
+        .rounded(theme.radius)
         .border_1()
         .border_color(theme.border)
         .overflow_hidden()

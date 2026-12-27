@@ -55,7 +55,7 @@ impl Inbox {
             .w_full()
             .px_2()
             .py_2()
-            .rounded_md()
+            .rounded(cx.theme().radius)
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
             .when(!searching, |row| {

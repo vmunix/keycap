@@ -537,7 +537,7 @@ impl Inbox {
                     .flex()
                     .items_start()
                     .gap(px(if compact { 8. } else { 12. }))
-                    .rounded_md()
+                    .rounded(theme.radius)
                     .px_1()
                     .mx(px(-4.))
                     .pt(px(if grouped {

@@ -788,7 +788,7 @@ impl Inbox {
                                     .aria_selected(is_selected)
                                     .h(px(96.))
                                     .px_2()
-                                    .rounded_md()
+                                    .rounded(cx.theme().radius)
                                     .when(is_selected, |row| row.bg(cx.theme().accent))
                                     .flex()
                                     .items_center()

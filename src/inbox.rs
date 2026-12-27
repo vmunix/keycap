@@ -534,6 +534,9 @@ impl Inbox {
                     .border_color(theme.border)
                     .child(title)
                     .gap_1()
+                    .when(!self.settings.keybind_bar, |row| {
+                        row.child(self.link_telemetry(cx))
+                    })
                     .when(
                         self.selected.as_ref() == Some(&chat.id) && self.timeline.next.is_some(),
                         |row| {
@@ -638,7 +641,7 @@ impl Inbox {
                                                     .bg(theme.popover)
                                                     .border_1()
                                                     .border_color(theme.border)
-                                                    .shadow_md()
+                                                    .when(theme.shadow, |el| el.shadow_md())
                                                     .child(
                                                         Button::new("latest")
                                                             .small()
@@ -667,6 +670,156 @@ impl Inbox {
                         row.child(self.detail_pane(chat, detail_overlay, cx))
                     }),
             )
+    }
+
+    fn link_telemetry(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let state = self.connection_state();
+        let dot = match state.tone {
+            updates::LinkTone::Online => theme.green,
+            updates::LinkTone::Syncing => theme.info,
+            updates::LinkTone::Offline => theme.warning,
+            updates::LinkTone::Error => theme.danger,
+            updates::LinkTone::Preview => theme.muted_foreground,
+        };
+        let can_refresh = self.backend.is_some();
+        let detail = state.detail;
+        div()
+            .id("link-telemetry")
+            .role(Role::Button)
+            .test_support()
+            .aria_label(state.label)
+            .flex_shrink_0()
+            .px_2()
+            .py_0p5()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .font_family(theme.mono_font_family.clone())
+            .text_size(px(11.))
+            .text_color(theme.muted_foreground)
+            .tooltip(move |window, cx| {
+                let text = if can_refresh {
+                    format!("{detail} · Click to refresh")
+                } else {
+                    detail.to_owned()
+                };
+                component::tooltip::Tooltip::new(text).build(window, cx)
+            })
+            .when(can_refresh, |el| {
+                el.cursor_pointer().hover(|s| s.bg(theme.muted)).on_click(
+                    cx.listener(|s, _, window, cx| s.refresh(&crate::Refresh, window, cx)),
+                )
+            })
+            .child(div().size(px(6.)).rounded(px(1.)).bg(dot))
+            .child(state.label)
+    }
+
+    fn keybind_bar(&self, viewport_width: Pixels, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let mac = cfg!(target_os = "macos");
+        let wide = viewport_width >= px(880.);
+        let attention_count = self.attention.count(&self.chats);
+        let needs_me_label = if attention_count > 99 {
+            "NEEDS ME (99+)".to_owned()
+        } else if attention_count > 0 {
+            format!("NEEDS ME ({attention_count})")
+        } else {
+            "NEEDS ME".to_owned()
+        };
+        let key_fg = Self::readable_accent(theme.primary, theme.is_dark());
+        let item = |id: &'static str,
+                    key: &'static str,
+                    label: String,
+                    on_click: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .test_support()
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded(theme.radius)
+                .hover(|s| s.bg(theme.muted))
+                .flex()
+                .items_center()
+                .gap_1()
+                .on_click(cx.listener(move |s, _, window, cx| on_click(s, window, cx)))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(key_fg)
+                        .child(key),
+                )
+                .child(div().text_color(theme.muted_foreground).child(label))
+        };
+        div()
+            .id("keybind-bar")
+            .test_support()
+            .h(px(26.))
+            .flex_shrink_0()
+            .px_3()
+            .bg(theme.status_bar)
+            .border_t_1()
+            .border_color(theme.status_bar_border)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_2()
+            .font_family(theme.mono_font_family.clone())
+            .text_size(px(11.))
+            .child(item(
+                "kb-switch",
+                if mac { "⌘K" } else { "^K" },
+                "SWITCH".into(),
+                |_, window, cx| window.dispatch_action(Box::new(crate::FindChat), cx),
+            ))
+            .child(item(
+                "kb-needs-me",
+                if mac { "⇧⌘I" } else { "^⇧I" },
+                needs_me_label,
+                |s, window, cx| s.show_panel(PanelKind::Attention, window, cx),
+            ))
+            .when(wide, |bar| {
+                bar.child(item(
+                    "kb-find",
+                    if mac { "⌘F" } else { "^F" },
+                    "FIND".into(),
+                    |s, window, cx| s.show_panel(PanelKind::Find, window, cx),
+                ))
+                .child(item(
+                    "kb-search",
+                    if mac { "⇧⌘F" } else { "^⇧F" },
+                    "SEARCH".into(),
+                    |s, window, cx| s.show_panel(PanelKind::SearchInbox, window, cx),
+                ))
+            })
+            .child(item(
+                "kb-details",
+                if mac { "⌘." } else { "^." },
+                "INSPECTOR".into(),
+                |s, window, cx| s.toggle_details(window, cx),
+            ))
+            .child(item(
+                "kb-commands",
+                if mac { "⇧⌘P" } else { "^⇧P" },
+                "COMMANDS".into(),
+                |s, window, cx| s.show_panel(PanelKind::Commands, window, cx),
+            ))
+            .child(item(
+                "kb-settings",
+                if mac { "⌘," } else { "^," },
+                "SETTINGS".into(),
+                |s, window, cx| s.show_panel(PanelKind::Settings, window, cx),
+            ))
+            .child(div().flex_1().min_w_0())
+            .child(self.link_telemetry(cx))
     }
 
     fn notice(&self, chat: Option<&Conversation>) -> Option<&'static str> {
@@ -828,7 +981,8 @@ impl Render for Inbox {
             .on_action(
                 cx.listener(|inbox, _: &PreviousChat, window, cx| inbox.step(true, window, cx)),
             );
-        let detail_overlay = window.viewport_size().width < px(960.);
+        let viewport_width = window.viewport_size().width;
+        let detail_overlay = viewport_width < px(960.);
         let content = match self.panel {
             Some(Panel::Attention) => view_panel.child(self.attention_panel(cx)),
             Some(Panel::SearchInbox { .. }) => view_panel.child(self.search_inbox_panel(cx)),
@@ -882,6 +1036,9 @@ impl Render for Inbox {
                 root.child(self.quit_notice(window, cx))
             })
             .child(view.min_h_0().flex_1())
+            .when(self.settings.keybind_bar, |root| {
+                root.child(self.keybind_bar(viewport_width, cx))
+            })
             .children(self.picker_view(cx));
         #[cfg(target_os = "macos")]
         let view =
@@ -1051,6 +1208,79 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(entity.read(cx).notice(None), Some("Loading inbox…"));
             assert!(window.try_find("refresh").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn console_theme_telemetry_and_keybind_bar(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.selected = Some("api".into());
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("link-telemetry").label(), Some("PREVIEW"));
+            assert!(window.try_find("keybind-bar").is_some());
+            // Clicking INSPECTOR in the keybind bar toggles the detail pane.
+            window.click("kb-details", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("detail-pane").is_some());
+            // Clicking SETTINGS opens Preferences and Code blocks remains visible above fold.
+            window.click("kb-settings", cx);
+            window.render_frame(cx);
+            assert!(window.find("Code blocks").visible());
+            // Selecting Console dark theme applies sharp instrument radii and flat shadows.
+            window.click("Dark", cx);
+            window.render_frame(cx);
+            let dark_picker = entity.read(cx).dark_theme_picker.as_ref().unwrap().clone();
+            dark_picker.update(cx, |_, cx| {
+                cx.emit(gpui_kit::component::select::SelectEvent::<
+                    gpui_kit::component::select::SearchableVec<String>,
+                >::Confirm(Some("Console".into())))
+            });
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let theme = gpui_kit::component::Theme::global(cx);
+            assert_eq!(theme.theme_name().as_ref(), "Console");
+            assert_eq!(theme.radius, px(2.));
+            assert_eq!(theme.radius_lg, px(3.));
+            assert!(!theme.shadow);
+            // Switching to Light + Console Light also applies sharp radii.
+            window.click("Light", cx);
+            window.render_frame(cx);
+            let light_picker = entity.read(cx).light_theme_picker.as_ref().unwrap().clone();
+            light_picker.update(cx, |_, cx| {
+                cx.emit(gpui_kit::component::select::SelectEvent::<
+                    gpui_kit::component::select::SearchableVec<String>,
+                >::Confirm(Some("Console Light".into())))
+            });
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let theme = gpui_kit::component::Theme::global(cx);
+            assert_eq!(theme.theme_name().as_ref(), "Console Light");
+            assert_eq!(theme.radius, px(2.));
+            assert_eq!(theme.radius_lg, px(3.));
+            assert!(!theme.shadow);
+            // Toggling Shortcut bar hides the footer cleanly and moves telemetry to thread header.
+            window.click("Shortcut bar", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("keybind-bar").is_none());
+            window.click("close-panel", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("link-telemetry").label(), Some("PREVIEW"));
         })
         .unwrap();
     }

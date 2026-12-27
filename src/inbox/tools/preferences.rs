@@ -205,8 +205,8 @@ impl Inbox {
         let theme = cx.theme();
         let heading = |label: &'static str| {
             div()
-                .mt_4()
-                .mb_2()
+                .mt_3()
+                .mb_1()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(label)
         };
@@ -353,8 +353,8 @@ impl Inbox {
         let appearance = div()
             .child(
                 div()
-                    .mt_4()
-                    .mb_2()
+                    .mt_3()
+                    .mb_1()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -491,9 +491,22 @@ impl Inbox {
                         .clamp(80, 120)
                 },
             ))
-            .child(line("Compact spacing", setting.compact, |s, v| {
-                s.compact = v
-            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(div().flex_1().min_w_0().child(line(
+                        "Compact spacing",
+                        setting.compact,
+                        |s, v| s.compact = v,
+                    )))
+                    .child(div().flex_1().min_w_0().child(line(
+                        "Shortcut bar",
+                        setting.keybind_bar,
+                        |s, v| s.keybind_bar = v,
+                    ))),
+            )
             .child(heading("Messages"))
             .child(
                 div()
@@ -619,7 +632,8 @@ impl Inbox {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .p_4()
+                    .px_4()
+                    .py_3()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(

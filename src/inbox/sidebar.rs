@@ -331,7 +331,7 @@ impl Inbox {
             .gap(px(if compact { 0. } else { 1. }))
             .px_3()
             .py(px(if compact { 2. } else { 6. }))
-            .rounded_lg()
+            .rounded(theme.radius)
             .when(active, |row| {
                 row.bg(theme.sidebar_accent).child(
                     div()

@@ -547,14 +547,14 @@ impl Inbox {
                 div()
                     .flex()
                     .flex_col()
-                    .rounded_xl()
+                    .rounded(theme.radius_lg)
                     .border_1()
                     .border_color(if focused { theme.ring } else { theme.border })
                     .bg(theme.sidebar)
                     .px_1()
                     .pt_0p5()
                     .pb_1p5()
-                    .shadow_xs()
+                    .when(theme.shadow, |el| el.shadow_xs())
                     .child(
                         self.with_completions(
                             div()

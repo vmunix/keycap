@@ -269,8 +269,8 @@ impl Inbox {
             .text_color(cx.theme().popover_foreground)
             .border_1()
             .border_color(cx.theme().border)
-            .rounded_lg()
-            .shadow_lg()
+            .rounded(cx.theme().radius_lg)
+            .when(cx.theme().shadow, |el| el.shadow_lg())
             .child(
                 div().flex_shrink_0().child(
                     Input::new(&p.input)

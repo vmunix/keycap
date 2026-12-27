@@ -307,7 +307,7 @@ impl Inbox {
                     .top_0()
                     .right_0()
                     .bottom_0()
-                    .shadow_lg()
+                    .when(theme.shadow, |el| el.shadow_lg())
             })
             .w(px(280.))
             .max_w_full()

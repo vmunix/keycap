@@ -18,6 +18,22 @@ struct Load {
     dirty: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LinkTone {
+    Online,
+    Syncing,
+    Offline,
+    Error,
+    Preview,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct ConnectionState {
+    pub label: &'static str,
+    pub detail: &'static str,
+    pub tone: LinkTone,
+}
+
 #[derive(Default)]
 pub(super) struct Updates {
     listener: Option<Pending>,
@@ -143,39 +159,107 @@ impl Inbox {
         self.reload(true, cx);
     }
 
-    pub(super) fn connection_label(&self) -> &'static str {
+    pub(super) fn connection_state(&self) -> ConnectionState {
         if matches!(self.status, Status::Preview) {
-            return "Offline preview · Sample chats";
+            return ConnectionState {
+                label: "PREVIEW",
+                detail: "Offline preview · Sample chats",
+                tone: LinkTone::Preview,
+            };
         }
         if matches!(self.status, Status::Starting) {
-            return "Starting service…";
+            return ConnectionState {
+                label: "STARTING",
+                detail: "Starting service…",
+                tone: LinkTone::Syncing,
+            };
         }
         if self.backend.is_none() {
-            return "Service unavailable";
+            return ConnectionState {
+                label: "DISCONNECTED",
+                detail: "Service unavailable",
+                tone: LinkTone::Error,
+            };
         }
         if self.updates.listener.is_none() {
-            if self.updates.listener_error == Some(crate::rpc::SERVICE_STOPPED) {
-                return crate::rpc::SERVICE_STOPPED;
-            }
-            return "Updates stopped";
+            let detail = if self.updates.listener_error == Some(crate::rpc::SERVICE_STOPPED) {
+                crate::rpc::SERVICE_STOPPED
+            } else {
+                "Updates stopped"
+            };
+            return ConnectionState {
+                label: "DISCONNECTED",
+                detail,
+                tone: LinkTone::Error,
+            };
         }
         if !self.updates.registered {
-            return "Connecting…";
+            return ConnectionState {
+                label: "SYNCING",
+                detail: "Connecting…",
+                tone: LinkTone::Syncing,
+            };
         }
         if self.updates.list_error.is_some() {
-            return "Inbox refresh failed";
+            return ConnectionState {
+                label: "DEGRADED",
+                detail: "Inbox refresh failed",
+                tone: LinkTone::Error,
+            };
+        }
+        if let Status::Failed(detail) = self.status {
+            return ConnectionState {
+                label: "DEGRADED",
+                detail,
+                tone: LinkTone::Error,
+            };
         }
         if self.inbox_offline {
-            return "Cached inbox";
+            return ConnectionState {
+                label: "OFFLINE",
+                detail: "Cached inbox",
+                tone: LinkTone::Offline,
+            };
+        }
+        if matches!(
+            self.status,
+            Status::Ready {
+                thread_offline: true
+            }
+        ) {
+            return ConnectionState {
+                label: "OFFLINE",
+                detail: "Cached thread",
+                tone: LinkTone::Offline,
+            };
         }
         if self
             .selected
             .as_ref()
             .is_some_and(|id| self.reads.failed.contains_key(id))
         {
-            return "Read sync failed";
+            return ConnectionState {
+                label: "DEGRADED",
+                detail: "Read sync failed",
+                tone: LinkTone::Error,
+            };
         }
-        "Live updates"
+        if matches!(self.status, Status::Loading) {
+            return ConnectionState {
+                label: "SYNCING",
+                detail: "Loading messages…",
+                tone: LinkTone::Syncing,
+            };
+        }
+        ConnectionState {
+            label: "ONLINE",
+            detail: "Live updates",
+            tone: LinkTone::Online,
+        }
+    }
+
+    pub(super) fn connection_label(&self) -> &'static str {
+        self.connection_state().detail
     }
 
     pub(super) fn reload(&mut self, thread: bool, cx: &mut Context<Self>) {
@@ -851,6 +935,86 @@ mod tests {
                 inbox.apply(Ok(Page::Inbox(unmuted_inbox, false)), false, cx);
                 inbox.notify_needs_me_hit("builds", 11, cx);
                 assert!(inbox.updates.notify_pending.is_empty());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn connection_state_unifies_label_tone_and_detail_across_states(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| Inbox::new(preview::conversations(), window, cx));
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        cx.update_window(handle.into(), |_, _, cx| {
+            view.update(cx, |inbox, cx| {
+                // Preview
+                let s = inbox.connection_state();
+                assert_eq!((s.label, s.tone), ("PREVIEW", super::LinkTone::Preview));
+                assert_eq!(inbox.connection_label(), s.detail);
+
+                // Starting
+                inbox.status = Status::Starting;
+                let s = inbox.connection_state();
+                assert_eq!((s.label, s.tone), ("STARTING", super::LinkTone::Syncing));
+
+                // Service unavailable
+                inbox.status = Status::Failed("Helper failed");
+                let s = inbox.connection_state();
+                assert_eq!((s.label, s.tone), ("DISCONNECTED", super::LinkTone::Error));
+                assert_eq!(s.detail, "Service unavailable");
+
+                // Backend attached, listener stopped
+                inbox.backend = Some(crate::backend::Backend("unused".into()));
+                inbox.status = Status::Ready {
+                    thread_offline: false,
+                };
+                let s = inbox.connection_state();
+                assert_eq!((s.label, s.tone), ("DISCONNECTED", super::LinkTone::Error));
+                assert_eq!(s.detail, "Updates stopped");
+
+                // Listener running, not yet registered
+                inbox.updates.listener = Some(crate::worker::Pending::start(
+                    cx,
+                    |_: async_channel::Sender<()>| async {},
+                    |_, cx| cx.spawn(async move |_, _| {}),
+                ));
+                let s = inbox.connection_state();
+                assert_eq!((s.label, s.tone), ("SYNCING", super::LinkTone::Syncing));
+                assert_eq!(s.detail, "Connecting…");
+
+                // Registered + failed thread load -> DEGRADED with exact error detail
+                inbox.updates.registered = true;
+                inbox.status = Status::Failed("Thread read failed");
+                let s = inbox.connection_state();
+                assert_eq!((s.label, s.tone), ("DEGRADED", super::LinkTone::Error));
+                assert_eq!(s.detail, "Thread read failed");
+
+                // Cached thread -> OFFLINE
+                inbox.status = Status::Ready {
+                    thread_offline: true,
+                };
+                let s = inbox.connection_state();
+                assert_eq!((s.label, s.tone), ("OFFLINE", super::LinkTone::Offline));
+                assert_eq!(s.detail, "Cached thread");
+
+                // Loading messages -> SYNCING
+                inbox.status = Status::Loading;
+                let s = inbox.connection_state();
+                assert_eq!((s.label, s.tone), ("SYNCING", super::LinkTone::Syncing));
+                assert_eq!(s.detail, "Loading messages…");
+
+                // Healthy live session -> ONLINE
+                inbox.status = Status::Ready {
+                    thread_offline: false,
+                };
+                let s = inbox.connection_state();
+                assert_eq!((s.label, s.tone), ("ONLINE", super::LinkTone::Online));
+                assert_eq!(s.detail, "Live updates");
             });
         })
         .unwrap();
