@@ -267,6 +267,62 @@ fn composer_completion_allows_navigation_and_literal_text(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn enter_completes_the_exact_mention_before_more_recent_prefixes(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.chats[0].participants.push(crate::chat::Participant {
+                username: "alex".into(),
+                full_name: None,
+            });
+            for (i, author) in [
+                "alex1",
+                "alex2",
+                "alex3",
+                "alex4",
+                "alexander",
+                "channel_bot",
+            ]
+            .iter()
+            .enumerate()
+            {
+                s.chats[0].messages.push(crate::chat::Message {
+                    id: 100 + i as u32,
+                    author: author.to_string(),
+                    ..Default::default()
+                });
+            }
+            s.drafts.get_mut("api").unwrap().replace("", w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.input("@Alex", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(("emoji-suggestion", 0usize)).label(), Some("@alex"));
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), "@alex ");
+        w.input("@channel", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("emoji-suggestion", 0usize)).label(),
+            Some("@channel")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn composer_completes_frequent_emoji_closed_shortcodes_mentions_and_channels(
     cx: &mut TestAppContext,
 ) {

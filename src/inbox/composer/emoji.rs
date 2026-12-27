@@ -171,16 +171,26 @@ fn mention_choices(inbox: &Inbox, chat_id: &str, query: &str) -> Vec<Choice> {
     } else {
         push_name("here", Some("Notify active members"));
         push_name("channel", Some("Notify all members"));
+        // A known member may have no messages in the loaded history.
+        if let Some(member) = chat
+            .participants
+            .iter()
+            .find(|p| p.username.eq_ignore_ascii_case(&q))
+        {
+            push_name(&member.username, None);
+        }
     }
     let mut matched: Vec<_> = seen
         .into_iter()
         .enumerate()
         .filter_map(|(order, (name, detail))| {
             let lower = name.to_ascii_lowercase();
-            let rank = if q.is_empty() || lower.starts_with(&q) {
+            let rank = if lower == q {
                 0
-            } else if lower.contains(&q) {
+            } else if lower.starts_with(&q) {
                 1
+            } else if lower.contains(&q) {
+                2
             } else {
                 return None;
             };
