@@ -167,7 +167,9 @@ pub const UNCONFIRMED: &str = "Delivery unconfirmed. Check the chat before sendi
 
 pub enum Change {
     Resync,
+    Synced,
     Inbox,
+    Read(String, u32),
     Thread(String),
     Posted(String),
     Reactions(String, Vec<String>),
@@ -176,8 +178,8 @@ pub enum Change {
 impl Change {
     pub fn affects(&self, id: &str) -> bool {
         match self {
-            Self::Resync => true,
-            Self::Inbox => false,
+            Self::Resync | Self::Synced => true,
+            Self::Inbox | Self::Read(..) => false,
             Self::Thread(thread) | Self::Posted(thread) | Self::Reactions(thread, _) => {
                 thread == id
             }

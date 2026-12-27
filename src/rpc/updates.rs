@@ -9,10 +9,19 @@ struct Event {
 }
 #[derive(Deserialize)]
 struct Activity {
+    #[serde(rename = "readMessage")]
+    read: Option<ReadMessage>,
     #[serde(rename = "incomingMessage")]
     incoming: Option<Incoming>,
     #[serde(rename = "reactionUpdate")]
     reactions: Option<ReactionUpdate>,
+}
+#[derive(Deserialize)]
+struct ReadMessage {
+    #[serde(rename = "convID", with = "serde_bytes")]
+    id: Vec<u8>,
+    #[serde(rename = "msgID")]
+    through: u32,
 }
 #[derive(Deserialize)]
 struct ReactionUpdate {
@@ -65,6 +74,9 @@ fn notification(frame: &[u8]) -> Result<Option<Change>, &'static str> {
                 rmp_serde::from_slice(frame).map_err(|_| INVALID)?;
             Some(match event.activity {
                 Some(Activity {
+                    read: Some(read), ..
+                }) => Change::Read(hex::encode(read.id), read.through),
+                Some(Activity {
                     reactions: Some(update),
                     ..
                 }) => Change::Reactions(hex::encode(update.id), update.user.names()),
@@ -87,9 +99,10 @@ fn notification(frame: &[u8]) -> Result<Option<Change>, &'static str> {
                 _ => Change::Resync,
             })
         }
-        "chat.1.NotifyChat.ChatInboxStale"
-        | "chat.1.NotifyChat.ChatThreadsStale"
-        | "chat.1.NotifyChat.ChatInboxSynced" => Some(Change::Resync),
+        "chat.1.NotifyChat.ChatInboxStale" | "chat.1.NotifyChat.ChatThreadsStale" => {
+            Some(Change::Resync)
+        }
+        "chat.1.NotifyChat.ChatInboxSynced" => Some(Change::Synced),
         "chat.1.NotifyChat.ChatJoinedConversation"
         | "chat.1.NotifyChat.ChatLeftConversation"
         | "chat.1.NotifyChat.ChatConvUpdate"
@@ -182,7 +195,7 @@ async fn subscribe(
     events: async_channel::Sender<Change>,
 ) -> Result<(), &'static str> {
     register(socket).await?;
-    events.send(Change::Resync).await.map_err(|_| TRANSPORT)?;
+    events.send(Change::Synced).await.map_err(|_| TRANSPORT)?;
     loop {
         let frame = read_frame(socket).await?;
         if let Some(change) = notification(&frame)? {
@@ -258,6 +271,18 @@ mod tests {
     }
 
     #[test]
+    fn read_activity_keeps_the_cursor_without_reloading_the_thread() {
+        let frame = json!([2,"chat.1.NotifyChat.NewChatActivity",[{"activity":{"readMessage":{
+            "convID":[171,205],"msgID":42
+        }}}]]);
+        let change = notification(&rmp_serde::to_vec(&frame).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!change.affects("abcd"));
+        assert!(matches!(change, Change::Read(id, 42) if id == "abcd"));
+    }
+
+    #[test]
     fn reaction_update_carries_account_ranking_for_the_affected_chat() {
         let frame = json!([2,"chat.1.NotifyChat.NewChatActivity",[{"activity":{"reactionUpdate":{
             "convID":[171,205],"userReacjis":{"topReacjis":[{"name":":joy:"}]}
@@ -300,6 +325,7 @@ mod tests {
                 json!([2, "chat.1.NotifyChat.ChatInboxStale", [{}]]),
                 json!([1, 1, null, null]),
                 json!([2, "chat.1.NotifyChat.ChatTypingUpdate", []]),
+                json!([2, "chat.1.NotifyChat.ChatInboxSynced", [{}]]),
                 json!([2, "chat.1.NotifyChat.ChatConvUpdate", [{"conv": null}]]),
                 json!([2,"chat.1.NotifyChat.NewChatActivity",[{"activity":{"incomingMessage":{"convID":[171,205],"message":{"text":"ignored"}}}}],{}]),
                 json!([2, "chat.1.NotifyChat.ChatJoinedConversation", [{}]]),
@@ -311,7 +337,8 @@ mod tests {
         let mut stream = Async::new(client).unwrap();
         assert_eq!(block_on(subscribe(&mut stream, tx)), Err(TRANSPORT));
         server.join().unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Change::Resync)));
+        assert!(matches!(rx.try_recv(), Ok(Change::Synced)));
+        assert!(matches!(rx.try_recv(), Ok(Change::Synced)));
         assert!(matches!(rx.try_recv(), Ok(Change::Inbox)));
         let changed = rx.try_recv().unwrap();
         assert!(changed.affects("abcd"));

@@ -1,14 +1,21 @@
 use super::*;
-use crate::worker::Pending;
+use crate::{chat::Change, worker::Pending};
 use std::time::Duration;
+
+// A forced unread targets the message immediately before this one.
+struct Unread {
+    latest: u32,
+    previous: u32,
+    accepted: bool,
+    resync: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Reads {
     dwell: Option<(u32, Task<()>)>,
     pending: HashMap<String, Pending>,
     accepted: HashMap<String, u32>,
-    // (target_read, old_latest) while awaiting server confirmation of forceUnread.
-    accepted_unread: HashMap<String, (u32, u32)>,
+    unread: HashMap<String, Unread>,
     pub failed: HashMap<String, u32>,
     // Suppress automatic mark-read for the current visit after manual Mark as unread.
     pub suppressed: Option<String>,
@@ -17,6 +24,37 @@ pub(super) struct Reads {
 impl Reads {
     pub fn cancel(&mut self) {
         self.dwell = None;
+    }
+
+    // A phone can read the same message again before the next inbox snapshot.
+    // Keep the overlay until an online load started after the echo returns.
+    pub(super) fn observe(&mut self, change: &Change) -> bool {
+        match change {
+            Change::Read(id, through) => {
+                if let Some(mark) = self.unread.get_mut(id)
+                    && *through == mark.latest - 1
+                {
+                    mark.resync = true;
+                    self.accepted.remove(id);
+                    return true;
+                }
+            }
+            Change::Synced => {
+                // Either connection may have missed both events. Prefer the
+                // synced cursor here. If Keybase still has the write queued,
+                // the unread dot can return when delivery completes.
+                let mut changed = false;
+                for mark in self.unread.values_mut() {
+                    if mark.accepted {
+                        mark.resync = true;
+                        changed = true;
+                    }
+                }
+                return changed;
+            }
+            _ => {}
+        }
+        false
     }
 
     // Keybase accepts a local read/unread before the inbox echoes the server cursor.
@@ -30,11 +68,15 @@ impl Reads {
                     chat.read = chat.read.max(seen);
                 }
             }
-            if let Some(&(target, old_latest)) = self.accepted_unread.get(&chat.id) {
-                if !offline && (chat.read <= target || chat.read > old_latest) {
-                    self.accepted_unread.remove(&chat.id);
-                } else {
-                    chat.read = chat.read.min(target);
+            if let Some(mark) = self.unread.get(&chat.id) {
+                if !offline
+                    && (mark.resync
+                        || (mark.accepted
+                            && (chat.read < mark.latest || chat.read > mark.previous)))
+                {
+                    self.unread.remove(&chat.id);
+                } else if mark.accepted {
+                    chat.read = chat.read.min(mark.latest - 1);
                 }
             }
             if self.failed.get(&chat.id).is_some_and(|&id| chat.read >= id) {
@@ -75,9 +117,9 @@ impl Inbox {
         // at old_latest. Wait until forceUnread is confirmed or a newer message arrives.
         if self
             .reads
-            .accepted_unread
+            .unread
             .get(id)
-            .is_some_and(|&(_, old_latest)| through <= old_latest)
+            .is_some_and(|mark| through <= mark.latest)
         {
             return None;
         }
@@ -159,9 +201,9 @@ impl Inbox {
             || self.reads.pending.contains_key(&id)
             || self
                 .reads
-                .accepted_unread
+                .unread
                 .get(&id)
-                .is_some_and(|&(_, old_latest)| latest <= old_latest)
+                .is_some_and(|mark| latest <= mark.latest)
         {
             return;
         }
@@ -191,8 +233,17 @@ impl Inbox {
         if read < latest || self.reads.pending.contains_key(&id) {
             return;
         }
-        let target = latest.saturating_sub(1);
-        self.push_read(id, target, true, cx);
+        // The listener can receive the echo before markAsReadLocal returns.
+        self.reads.unread.insert(
+            id.clone(),
+            Unread {
+                latest,
+                previous: read,
+                accepted: false,
+                resync: false,
+            },
+        );
+        self.push_read(id, latest - 1, true, cx);
     }
 
     fn push_read(&mut self, id: String, through: u32, force_unread: bool, cx: &mut Context<Self>) {
@@ -227,10 +278,21 @@ impl Inbox {
     ) {
         self.reads.pending.remove(&id);
         self.reads.failed.remove(&id);
+        if force_unread {
+            let Some(mark) = self.reads.unread.get_mut(&id) else {
+                // A post-echo snapshot already supplied the current cursor.
+                cx.notify();
+                return;
+            };
+            if accepted {
+                mark.accepted = true;
+            } else {
+                self.reads.unread.remove(&id);
+            }
+        }
         if let Some(chat) = self.chats.iter_mut().find(|c| c.id == id)
             && (force_unread || chat.read < through)
         {
-            let latest = chat.latest;
             if accepted {
                 chat.read = through;
                 self.attention.observe([&*chat], &self.settings);
@@ -240,9 +302,8 @@ impl Inbox {
                 }
                 if force_unread {
                     self.reads.accepted.remove(&id);
-                    self.reads.accepted_unread.insert(id, (through, latest));
                 } else {
-                    self.reads.accepted_unread.remove(&id);
+                    self.reads.unread.remove(&id);
                     self.reads.accepted.insert(id, through);
                 }
                 self.sort_chats();
@@ -262,7 +323,7 @@ impl Inbox {
 
 #[cfg(test)]
 mod tests {
-    use super::Reads;
+    use super::{Change, Reads};
     #[test]
     fn stale_inbox_cannot_resurrect_dots_or_hide_new_messages() {
         let mut reads = Reads::default();
@@ -376,6 +437,70 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn phone_read_can_overtake_the_unread_snapshot(cx: &mut gpui_kit::TestAppContext) {
+        use super::{Backend, Inbox, Status};
+        use gpui_kit::{AppContext, base::Root, px, size};
+        cx.update(crate::init);
+        cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut s = Inbox::new(crate::preview::conversations(), window, cx);
+                s.backend = Some(Backend("unused".into()));
+                s.selected = Some("api".into());
+                s.status = Status::Ready {
+                    thread_offline: false,
+                };
+                s.chats[0].read = 5;
+                for early in [false, true] {
+                    s.reads.accepted.insert("api".into(), 5);
+                    s.mark_chat_unread(cx);
+                    assert!(!s.reads.observe(&Change::Synced));
+                    if !early {
+                        s.finish_read("api".into(), 4, true, true, cx);
+                    }
+                    assert!(!s.reads.observe(&Change::Read("other".into(), 4)));
+                    assert!(!s.reads.observe(&Change::Read("api".into(), 5)));
+                    assert!(s.reads.observe(&Change::Read("api".into(), 4)));
+                    assert!(!s.reads.accepted.contains_key("api"));
+                    // Both notifications arrived, but only the final snapshot did.
+                    s.chats[0].read = 5;
+                    s.reads.reconcile(&mut s.chats, false);
+                    if early {
+                        s.finish_read("api".into(), 4, true, true, cx);
+                    }
+                    assert_eq!(s.chats[0].read, 5);
+                    assert!(!s.reads.unread.contains_key("api"));
+                }
+                // The original cursor may include invisible messages.
+                s.chats[0].read = 7;
+                s.mark_chat_unread(cx);
+                s.finish_read("api".into(), 4, true, true, cx);
+                assert!(!s.reads.observe(&Change::Resync));
+                s.chats[0].read = 7;
+                s.reads.reconcile(&mut s.chats, false);
+                assert_eq!(s.chats[0].read, 4);
+                // A pending read of a newer post must not weaken that protection.
+                s.chats[0].latest = 8;
+                s.mark_chat_read(cx);
+                assert!(s.reads.pending.contains_key("api"));
+                s.chats[0].read = 7;
+                s.reads.reconcile(&mut s.chats, false);
+                s.finish_read("api".into(), 8, false, false, cx);
+                assert_eq!(s.chats[0].read, 4);
+                // Reconnecting covers a gap in either event stream.
+                assert!(s.reads.observe(&Change::Synced));
+                s.chats[0].read = 5;
+                s.reads.reconcile(&mut s.chats, true);
+                assert_eq!(s.chats[0].read, 4);
+                s.chats[0].read = 5;
+                s.reads.reconcile(&mut s.chats, false);
+                assert_eq!(s.chats[0].read, 5);
+                s
+            });
+            Root::new(view, window, cx)
+        });
+    }
+
+    #[gpui_kit::test]
     fn mark_chat_unread_suppresses_dwell_until_manual_read_or_switch(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -415,8 +540,8 @@ mod tests {
                 s.chats[0].read = 5;
                 s.reads.reconcile(&mut s.chats, false);
                 assert_eq!(s.chats[0].read, 4);
-                assert!(s.reads.accepted_unread.contains_key("api"));
-                // Manual mark_chat_read waits until accepted_unread is confirmed to avoid
+                assert!(s.reads.unread.contains_key("api"));
+                // Manual mark_chat_read waits until unread is confirmed to avoid
                 // Keybase's ReadMsgid == MaxMsgid short-circuit.
                 s.mark_chat_read(cx);
                 assert!(!s.reads.pending.contains_key("api"));
@@ -425,13 +550,13 @@ mod tests {
                 s.chats[0].latest = 6;
                 s.reads.reconcile(&mut s.chats, false);
                 assert_eq!(s.chats[0].read, 6);
-                assert!(!s.reads.accepted_unread.contains_key("api"));
+                assert!(!s.reads.unread.contains_key("api"));
                 // Re-mark unread, confirm online, then manual mark_chat_read works.
                 s.mark_chat_unread(cx);
                 s.finish_read("api".into(), 5, true, true, cx);
                 s.chats[0].read = 5;
                 s.reads.reconcile(&mut s.chats, false);
-                assert!(!s.reads.accepted_unread.contains_key("api"));
+                assert!(!s.reads.unread.contains_key("api"));
                 s.mark_chat_read(cx);
                 assert!(s.reads.suppressed.is_none());
                 assert!(s.reads.pending.contains_key("api"));

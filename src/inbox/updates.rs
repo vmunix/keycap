@@ -102,6 +102,24 @@ impl Inbox {
         }
     }
 
+    fn on_change(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.updates.registered = true;
+        let selected = self.selected.as_ref().is_some_and(|id| change.affects(id));
+        if self.reads.observe(&change) {
+            // Start the next snapshot after the echo or reconnect.
+            self.updates.list = Load::default();
+        }
+        match change {
+            Change::Reactions(_, frequent) => {
+                self.updates.received_ranking = true;
+                self.frequent_reactions = frequent;
+            }
+            Change::Posted(_) => {}
+            _ => self.refresh_summaries(&change, cx),
+        }
+        self.reload(selected, cx);
+    }
+
     pub(super) fn connect(&mut self, cx: &mut Context<Self>) {
         // Start the first read after subscription so no change can fall between them.
         self.reads.failed.clear();
@@ -126,18 +144,7 @@ impl Inbox {
                     cx.spawn(async move |this, cx| {
                         while let Ok(change) = events.recv().await {
                             let _ = this.update(cx, |inbox, cx| {
-                                inbox.updates.registered = true;
-                                let selected =
-                                    inbox.selected.as_ref().is_some_and(|id| change.affects(id));
-                                match change {
-                                    Change::Reactions(_, frequent) => {
-                                        inbox.updates.received_ranking = true;
-                                        inbox.frequent_reactions = frequent;
-                                    }
-                                    Change::Posted(_) => {}
-                                    _ => inbox.refresh_summaries(&change, cx),
-                                }
-                                inbox.reload(selected, cx);
+                                inbox.on_change(change, cx);
                             });
                         }
                         let error = done_rx.recv().await.ok().and_then(Result::err);
@@ -689,6 +696,32 @@ mod tests {
             assert_eq!(window.find("thread").label(), Some("Notes to Self"));
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn unread_echo_supersedes_an_in_flight_inbox_load(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.backend = Some(super::Backend("unused".into()));
+                inbox.selected = Some("api".into());
+                inbox.chats[0].read = 5;
+                inbox.mark_chat_unread(cx);
+                inbox.reload(false, cx);
+                assert!(inbox.updates.list.active.is_some());
+                // Other updates coalesce behind the running request.
+                inbox.on_change(super::Change::Read("other".into(), 4), cx);
+                assert!(inbox.updates.list.dirty);
+                // Only a snapshot started after this echo may retire the overlay.
+                inbox.on_change(super::Change::Read("api".into(), 4), cx);
+                assert!(inbox.updates.list.active.is_some());
+                assert!(!inbox.updates.list.dirty);
+                assert!(inbox.updates.thread.active.is_none());
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
     }
 
     #[gpui_kit::test]
