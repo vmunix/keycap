@@ -5,6 +5,9 @@ use gpui_kit::{
 };
 use std::{fs, path::Path, rc::Rc};
 
+pub const DEFAULT_LIGHT: &str = "Console Light";
+pub const DEFAULT_DARK: &str = "Console";
+
 const BUILTIN_SETS: &[&str] = &[
     include_str!("themes/console.json"),
     include_str!("themes/catppuccin.json"),
@@ -29,20 +32,12 @@ impl ThemeCatalog {
     }
 
     fn build(
-        default_light: Rc<ThemeConfig>,
-        default_dark: Rc<ThemeConfig>,
+        fallback_light: Rc<ThemeConfig>,
+        fallback_dark: Rc<ThemeConfig>,
         user_dir: Option<&Path>,
     ) -> Self {
-        let mut default_light = default_light;
-        let mut default_dark = default_dark;
-        let mut themes = vec![default_light.clone(), default_dark.clone()];
-        let mut insert = |cfg: ThemeConfig| {
-            let rc = Rc::new(cfg);
-            if rc.mode == ThemeMode::Light && rc.name == default_light.name {
-                default_light = rc.clone();
-            } else if rc.mode == ThemeMode::Dark && rc.name == default_dark.name {
-                default_dark = rc.clone();
-            }
+        let mut themes: Vec<Rc<ThemeConfig>> = Vec::new();
+        let mut insert = |rc: Rc<ThemeConfig>| {
             if let Some(slot) = themes
                 .iter_mut()
                 .find(|t| t.mode == rc.mode && t.name == rc.name)
@@ -55,9 +50,12 @@ impl ThemeCatalog {
         for raw in BUILTIN_SETS {
             let set: ThemeSet = serde_json::from_str(raw).expect("valid built-in theme JSON");
             for theme in set.themes {
-                insert(theme);
+                insert(Rc::new(theme));
             }
         }
+        // Keep GPUI Kit's Default Light/Dark selectable alongside Keycap's built-ins.
+        insert(fallback_light.clone());
+        insert(fallback_dark.clone());
         let mut failed_files = Vec::new();
         if let Some(dir) = user_dir
             && dir.exists()
@@ -88,7 +86,7 @@ impl ThemeCatalog {
                             Ok(set) => {
                                 for theme in set.themes {
                                     if !theme.name.trim().is_empty() {
-                                        insert(theme);
+                                        insert(Rc::new(theme));
                                     }
                                 }
                             }
@@ -99,6 +97,16 @@ impl ThemeCatalog {
                 Err(err) => failed_files.push((dir.display().to_string(), err.to_string())),
             }
         }
+        let default_light = themes
+            .iter()
+            .find(|t| t.mode == ThemeMode::Light && t.name.as_ref() == DEFAULT_LIGHT)
+            .cloned()
+            .unwrap_or(fallback_light);
+        let default_dark = themes
+            .iter()
+            .find(|t| t.mode == ThemeMode::Dark && t.name.as_ref() == DEFAULT_DARK)
+            .cloned()
+            .unwrap_or(fallback_dark);
         Self {
             default_light,
             default_dark,
@@ -280,7 +288,7 @@ mod tests {
                     {"name": "Midnight Custom", "mode": "dark", "colors": {"background": "#101218"}},
                     {"name": "Catppuccin Mocha", "mode": "dark", "colors": {"background": "#111111"}},
                     {"name": "Nord", "mode": "light", "colors": {"background": "#f8f9fb"}},
-                    {"name": "Default Dark", "mode": "dark", "colors": {"background": "#141414"}}
+                    {"name": "Console", "mode": "dark", "colors": {"background": "#141414"}}
                 ]
             }"##,
         )
@@ -306,6 +314,14 @@ mod tests {
         );
         let catalog = ThemeCatalog::build(default_light, default_dark, Some(dir.path()));
         let dark_names = catalog.names_for(ThemeMode::Dark);
+        assert_eq!(dark_names.first().map(String::as_str), Some(DEFAULT_DARK));
+        assert_eq!(
+            catalog
+                .names_for(ThemeMode::Light)
+                .first()
+                .map(String::as_str),
+            Some(DEFAULT_LIGHT)
+        );
         assert!(dark_names.iter().any(|n| n == "Catppuccin Mocha"));
         assert!(dark_names.iter().any(|n| n == "Midnight Custom"));
         // Cross-mode same-name theme ("Nord" light) must not overwrite dark "Nord".
@@ -338,7 +354,7 @@ mod tests {
                 .iter()
                 .any(|n| n == "Catppuccin Latte")
         );
-        // User theme overrides built-in by name, including Default Dark.
+        // User theme overrides built-in by name, including the default Console theme.
         let mocha = catalog.resolve(ThemeMode::Dark, "Catppuccin Mocha");
         assert_eq!(mocha.colors.background.as_deref(), Some("#111111"));
         assert_eq!(
@@ -349,16 +365,24 @@ mod tests {
                 .as_deref(),
             Some("#141414")
         );
-        // Mode mismatch or unknown name falls back to mode default.
+        // Mode mismatch or unknown name falls back to mode default (Console).
         assert_eq!(
             catalog
                 .resolve(ThemeMode::Light, "Catppuccin Mocha")
                 .name
                 .as_ref(),
-            "Default Light"
+            DEFAULT_LIGHT
         );
         assert_eq!(
             catalog.resolve(ThemeMode::Dark, "Missing").name.as_ref(),
+            DEFAULT_DARK
+        );
+        // GPUI Kit's Default Light/Dark remain explicitly selectable.
+        assert_eq!(
+            catalog
+                .resolve(ThemeMode::Dark, "Default Dark")
+                .name
+                .as_ref(),
             "Default Dark"
         );
         // Malformed JSON and dangling symlinks are both reported cleanly without aborting load.
@@ -377,7 +401,7 @@ mod tests {
         let override_path = dir.path().join("override.json");
         fs::write(
             &override_path,
-            r##"{"name":"Override","themes":[{"name":"Default Dark","mode":"dark","colors":{"background":"#141414"}}]}"##,
+            r##"{"name":"Override","themes":[{"name":"Console","mode":"dark","colors":{"background":"#141414"}}]}"##,
         )
         .unwrap();
         fs::write(

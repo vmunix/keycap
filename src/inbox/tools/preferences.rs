@@ -751,7 +751,7 @@ mod tests {
             let light_picker = entity.read(cx).light_theme_picker.as_ref().unwrap().clone();
             light_picker.update(cx, |_, cx| {
                 cx.emit(SelectEvent::<SearchableVec<String>>::Confirm(Some(
-                    "Default Light".into(),
+                    crate::themes::DEFAULT_LIGHT.into(),
                 )))
             });
             let picker = entity.read(cx).font_picker.as_ref().unwrap().clone();
