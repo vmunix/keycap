@@ -74,6 +74,7 @@ pub struct Inbox {
     picker: Option<reactions::Picker>,
     frequent_reactions: Vec<String>,
     confirm_quit: bool,
+    #[cfg(target_os = "macos")]
     titlebar_drag: bool,
     samples: Vec<Sample>,
     list_scroll: [UniformListScrollHandle; 3],
@@ -176,6 +177,7 @@ impl Inbox {
             picker: None,
             frequent_reactions: Vec::new(),
             confirm_quit: false,
+            #[cfg(target_os = "macos")]
             titlebar_drag: false,
             samples: Vec::new(),
             list_scroll: Default::default(),
