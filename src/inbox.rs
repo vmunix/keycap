@@ -1452,6 +1452,44 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn sidebar_bot_changes_survive_saving_a_dirty_feed_editor(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(1040.), px(640.)), |w, cx| {
+            let view = cx.new(|cx| Inbox::new(preview::conversations(), w, cx));
+            entity = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            entity.update(cx, |s, cx| s.show_panel(super::PanelKind::Feeds, w, cx));
+            w.render_frame(cx);
+            w.click("bots", cx);
+            w.input("autobot", cx);
+            w.right_click("dm-1", cx);
+            w.within("popup-menu").click(3usize, cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            assert_eq!(entity.read(cx).settings.bots, ["maya".into()].into());
+            w.click("save-bots", cx);
+            assert_eq!(
+                entity.read(cx).settings.bots,
+                ["autobot".into(), "maya".into()].into()
+            );
+            entity.update(cx, |s, cx| {
+                s.tool_input
+                    .update(cx, |input, cx| input.set_value("@MAYA, other", w, cx));
+                s.toggle_bot("maya", w, cx);
+            });
+            assert_eq!(entity.read(cx).settings.bots, ["autobot".into()].into());
+            w.click("save-bots", cx);
+            assert_eq!(entity.read(cx).settings.bots, ["other".into()].into());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn right_click_bot_menus_survive_sidebar_resort_and_skip_system_rows(cx: &mut TestAppContext) {
         cx.update(init);
         let mut entity = None;

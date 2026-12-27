@@ -454,23 +454,25 @@ impl Inbox {
         {
             return;
         }
-        let prev = self.settings.bots.clone();
-        let mut bots = prev.clone();
-        if !bots.remove(&key) {
-            bots.insert(key);
+        let mut bots = self.settings.bots.clone();
+        let marking = !bots.remove(&key);
+        if marking {
+            bots.insert(key.clone());
         }
         self.apply_bots(bots, cx);
-        if self.panel_is(PanelKind::Feeds) && parse_bots(&self.tool_input.read(cx).value()) == prev
-        {
-            let value = self
-                .settings
-                .bots
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.tool_input
-                .update(cx, |input, cx| input.set_value(value, window, cx));
+        if self.panel_is(PanelKind::Feeds) {
+            // Apply only this menu action to the draft. Other edits still need Save.
+            let mut draft = parse_bots(&self.tool_input.read(cx).value());
+            let changed = if marking {
+                draft.insert(key)
+            } else {
+                draft.remove(&key)
+            };
+            if changed {
+                let value = draft.into_iter().collect::<Vec<_>>().join(", ");
+                self.tool_input
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+            }
         }
     }
 
