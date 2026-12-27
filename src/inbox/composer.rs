@@ -35,16 +35,6 @@ pub(super) struct Draft {
     last_len: usize,
 }
 
-fn hint(enter_sends: bool) -> &'static str {
-    if enter_sends {
-        "Enter to send · Shift+Enter for a new line"
-    } else if cfg!(target_os = "macos") {
-        "Message · ⌘Enter to send"
-    } else {
-        "Message · Ctrl+Enter to send"
-    }
-}
-
 impl Draft {
     pub(super) fn discard_files(&mut self) {
         self.files = Default::default();
@@ -164,9 +154,9 @@ impl Inbox {
         let draft = self.drafts.entry(id.to_owned()).or_insert_with(|| {
             let input = cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .auto_grow(2, 6)
+                    .auto_grow(1, 6)
                     .submit_on_enter(enter_sends)
-                    .placeholder(hint(enter_sends))
+                    .placeholder("Write a message…")
             });
             let id = id.to_owned();
             let chat = id.clone();
@@ -270,7 +260,6 @@ impl Inbox {
             draft.enter_sends = enter_sends;
             draft.input.update(cx, |input, cx| {
                 input.set_submit_on_enter(enter_sends, cx);
-                input.set_placeholder(hint(enter_sends), window, cx);
             });
         }
         draft
@@ -486,9 +475,8 @@ impl Inbox {
             .flex_col()
             .flex_shrink_0()
             .gap_2()
-            .px_4()
-            .pt_2()
-            .pb_3()
+            .px_3()
+            .py_1p5()
             .children(self.file_tray(chat, draft, cx))
             .when_some(draft.target.as_ref(), |view, target| {
                 view.child(self.action_panel(chat, draft, target, cx))
@@ -610,11 +598,9 @@ impl Inbox {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .min_w_0()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(send_hint),
+                                        super::metadata(cx).min_w_0().truncate().child(send_hint),
                                     )
                                     .child(button),
                             ),

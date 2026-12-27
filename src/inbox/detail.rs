@@ -323,11 +323,11 @@ impl Inbox {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_4()
-                    .py_3()
+                    .px_3()
+                    .py_1p5()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Details"))
+                    .child(super::panel_label(kind_label, cx).min_w_0().truncate())
                     .child(
                         Button::new("close-details")
                             .small()
@@ -342,22 +342,23 @@ impl Inbox {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_4()
+                    .p_3()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(name),
-                            )
-                            .child(div().text_xs().text_color(muted).child(kind_label))
+                            .when(overlay, |panel| {
+                                panel.child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .truncate()
+                                        .child(name),
+                                )
+                            })
                             .when(!headline.is_empty(), |box_div| {
                                 box_div.child(
                                     div()
@@ -369,7 +370,6 @@ impl Inbox {
                             })
                             .child(
                                 div()
-                                    .mt_2()
                                     .flex()
                                     .flex_wrap()
                                     .gap_1()
@@ -397,19 +397,13 @@ impl Inbox {
                     )
                     .child(
                         div()
-                            .pt_3()
+                            .pt_2()
                             .border_t_1()
                             .border_color(theme.border)
                             .flex()
                             .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child("Channel settings"),
-                            )
+                            .gap_2()
+                            .child(super::panel_label("Channel settings", cx))
                             .child(
                                 div()
                                     .flex()
@@ -486,19 +480,16 @@ impl Inbox {
                     )
                     .child(
                         div()
-                            .pt_3()
+                            .pt_2()
                             .border_t_1()
                             .border_color(theme.border)
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(format!("Members · {}", participants.len())),
-                            )
+                            .child(super::panel_label(
+                                &format!("Members · {}", participants.len()),
+                                cx,
+                            ))
                             .when(loading_members && participants.is_empty(), |el| {
                                 el.child(
                                     div().text_xs().text_color(muted).child("Loading members…"),

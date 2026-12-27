@@ -61,6 +61,20 @@ pub(super) fn on_visible(
     )
 }
 
+// Keep structural labels and metadata distinct from conversation text.
+fn metadata(cx: &App) -> Div {
+    div()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+}
+
+fn panel_label(label: &str, cx: &App) -> Div {
+    metadata(cx)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label.to_ascii_uppercase())
+}
+
 const WIDE_KEYBIND_BAR: Pixels = px(880.);
 
 struct ContextMenuPopup {
@@ -603,17 +617,19 @@ impl Inbox {
             .child(
                 div()
                     .truncate()
-                    .text_lg()
+                    .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(name),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(subtitle),
-            );
+            .when(!subtitle.is_empty(), |title| {
+                title.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(subtitle),
+                )
+            });
         div()
             .on_drop(cx.listener(move |s, files: &ExternalPaths, _, cx| {
                 s.stage_files(&drop_id, files.paths().to_vec(), cx)
@@ -627,8 +643,8 @@ impl Inbox {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_5()
-                    .py_3()
+                    .px_4()
+                    .py_1p5()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(title)
@@ -675,7 +691,7 @@ impl Inbox {
                             .ghost()
                             .small()
                             .selected(self.detail.open)
-                            .label("Details")
+                            .label("Inspector")
                             .tooltip(if cfg!(target_os = "macos") {
                                 "Channel details and settings  ⌘."
                             } else {
@@ -708,8 +724,8 @@ impl Inbox {
                             .when_some(self.notice(Some(chat)), |view, text| {
                                 view.child(
                                     div()
-                                        .px_5()
-                                        .pt_3()
+                                        .px_4()
+                                        .pt_2()
                                         .text_color(theme.muted_foreground)
                                         .child(text),
                                 )

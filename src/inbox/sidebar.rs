@@ -10,7 +10,7 @@ use gpui_kit::component::{
 use std::cmp::Reverse;
 
 enum Row {
-    Heading(&'static str),
+    Heading(&'static str, usize),
     Section(Group, usize),
     Chat(usize),
 }
@@ -343,7 +343,7 @@ impl Inbox {
             .flex_col()
             .gap(px(if compact { 0. } else { 1. }))
             .px_3()
-            .py(px(if compact { 2. } else { 6. }))
+            .py(px(if compact { 2. } else { 4. }))
             .rounded(theme.radius)
             .when(active, |row| {
                 row.bg(theme.sidebar_accent).child(
@@ -455,12 +455,7 @@ impl Inbox {
                         },
                     )
                     .when_some(last, |row, msg| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(msg.time.clone()),
-                        )
+                        row.child(metadata(cx).flex_shrink_0().child(msg.time.clone()))
                     })
                     .child(pin),
             )
@@ -469,6 +464,9 @@ impl Inbox {
                     div()
                         .text_xs()
                         .truncate()
+                        .when(last.is_none(), |el| {
+                            el.font_family(theme.mono_font_family.clone())
+                        })
                         .text_color(theme.muted_foreground)
                         .child({
                             let topic = last.map_or(&chat.topic, |msg| &msg.body);
@@ -537,18 +535,22 @@ impl Inbox {
             )
     }
 
-    fn heading(name: &'static str, cx: &App) -> impl IntoElement + use<> {
+    fn heading(name: &'static str, count: usize, cx: &App) -> impl IntoElement + use<> {
         div()
             .id(name)
+            .role(Role::Heading)
             .test_support()
+            .aria_label(format!("{name} · {count}"))
+            .w_full()
             .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
             .px_3()
-            .pt_2()
-            .pb_1()
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(cx.theme().muted_foreground)
-            .child(name)
+            .py_1()
+            .child(panel_label(name, cx).min_w_0().truncate())
+            .child(div().flex_1().h(px(1.)).bg(cx.theme().border))
+            .child(metadata(cx).child(count.to_string()))
     }
 
     fn chat_lists(&self, chats: Vec<usize>, active: Option<usize>, cx: &Context<Self>) -> Div {
@@ -581,7 +583,7 @@ impl Inbox {
                     continue;
                 }
             } else if combined {
-                rows.push(Row::Heading(section.heading()));
+                rows.push(Row::Heading(section.heading(), group.len()));
             }
             for &i in group {
                 if self.reveal_active && Some(i) == active {
@@ -600,6 +602,9 @@ impl Inbox {
             if !combined && let Some(Row::Chat(i)) = rows.first() {
                 container = container.child(Self::heading(
                     self.settings.section(&self.chats[*i]).heading(),
+                    rows.iter()
+                        .take_while(|row| matches!(row, Row::Chat(_)))
+                        .count(),
                     cx,
                 ));
             }
@@ -614,11 +619,11 @@ impl Inbox {
                             Row::Section(i, unread) => {
                                 inbox.section_heading(i, unread, cx).into_any_element()
                             }
-                            Row::Heading(name) => div()
+                            Row::Heading(name, count) => div()
                                 .size_full()
                                 .flex()
                                 .items_end()
-                                .child(Self::heading(name, cx))
+                                .child(Self::heading(name, count, cx))
                                 .into_any_element(),
                             Row::Chat(i) => inbox
                                 .row(&inbox.chats[i], Some(i) == active, cx)
@@ -784,6 +789,7 @@ impl Inbox {
         let search = Input::new(&self.search)
             .id("search")
             .aria_label("Filter conversations by name")
+            .small()
             .prefix(Icon::new(IconName::Search).small())
             .cleanable(true);
         div()
@@ -793,20 +799,14 @@ impl Inbox {
             .flex()
             .flex_col()
             .bg(theme.sidebar)
-            .when(mac_inset, |sidebar| {
-                sidebar.child(
-                    self.titlebar_drag(div().id("sidebar-titlebar").h(px(32.)).flex_shrink_0(), cx),
-                )
-            })
             .child(
                 div()
-                    .px_4()
-                    .when(!mac_inset, |el| el.pt_4())
-                    .when(mac_inset, |el| el.pt_1())
-                    .pb_2()
+                    .px_3()
+                    .pt_1p5()
+                    .pb_1()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex()
@@ -818,6 +818,7 @@ impl Inbox {
                                 self.titlebar_drag(
                                     div()
                                         .id("sidebar-brand")
+                                        .when(mac_inset, |el| el.pl(px(70.)))
                                         .flex_1()
                                         .min_w_0()
                                         .flex()
@@ -826,7 +827,9 @@ impl Inbox {
                                     cx,
                                 )
                                 .child(logo)
-                                .child(div().truncate().child("Keycap")),
+                                .when(!mac_inset || !compact, |row| {
+                                    row.child(div().truncate().child("Keycap"))
+                                }),
                             )
                             .child(
                                 Button::new("commands")
@@ -1200,6 +1203,12 @@ mod tests {
             window.render_frame(cx);
             assert!(window.find("Pinned").visible());
             assert!(window.find("Conversations").visible());
+            assert_eq!(window.find("Pinned").label(), Some("Pinned · 1"));
+            assert_eq!(window.find("Pinned").role(), Some(gpui_kit::Role::Heading));
+            assert_eq!(
+                window.find("Conversations").label(),
+                Some("Conversations · 499")
+            );
             assert_eq!(
                 window.find("Pinned").bounds().bottom(),
                 window.find("chat-100").bounds().top()
@@ -1302,6 +1311,10 @@ mod tests {
             assert_eq!(window.find("dm-2").selected(), Some(false));
             assert_eq!(window.find("thread").label(), Some("forge #api"));
             assert!(window.find("Pinned").visible());
+            assert_eq!(
+                window.find("Direct messages").label(),
+                Some("Direct messages · 1")
+            );
             assert!(window.find("dm-2").bounds().top() < window.find("api").bounds().top());
             window.press("ctrl-shift-tab", cx);
             assert_eq!(window.find("dm-2").selected(), Some(true));
@@ -1312,6 +1325,7 @@ mod tests {
             window.click("search", cx);
             window.input("BUILDS forge", cx);
             assert!(window.try_find("Direct messages").is_none());
+            assert_eq!(window.find("Channels").label(), Some("Channels · 1"));
             assert_eq!(window.find("thread").label(), Some("forge #builds"));
         })
         .unwrap();

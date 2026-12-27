@@ -56,7 +56,8 @@ impl Inbox {
             .px_2()
             .py_2()
             .rounded(cx.theme().radius)
-            .text_sm()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .when(!searching, |row| {
                 row.cursor_pointer()
@@ -71,7 +72,7 @@ impl Inbox {
                     }))
             })
             .child(if collapsed { "▸" } else { "▾" })
-            .child(div().flex_1().truncate().child(name))
+            .child(div().flex_1().truncate().child(name.to_uppercase()))
             .when(unread > 0, |row| {
                 row.child(
                     div()

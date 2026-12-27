@@ -42,7 +42,7 @@ You can turn this off in Preferences. External link previews are opt-in.
 | Find a chat | ⌘K | Ctrl+K |
 | Find a message | ⌘F | Ctrl+F |
 | Search all chats | ⌘Shift+F | Ctrl+Shift+F |
-| Conversation details | ⌘. | Ctrl+. |
+| Conversation inspector | ⌘. | Ctrl+. |
 | Find next / previous | ⌘G / ⌘Shift+G | Ctrl+G / Ctrl+Shift+G |
 | Needs me | ⌘Shift+I | Ctrl+Shift+I |
 | Next unread chat | Alt+Shift+↓ | Alt+Shift+↓ |

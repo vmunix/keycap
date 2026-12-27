@@ -367,7 +367,7 @@ impl Inbox {
             );
         let grouped = !day && !unread && prev.is_some_and(|m| msg.grouped_with(m));
         let compact = self.settings.compact;
-        let size = px(if compact { 24. } else { 32. });
+        let size = px(if compact { 24. } else { 28. });
         let mut gutter = div().w(size).flex_shrink_0().into_any_element();
         let mut body = div().min_w_0().flex_1();
         if !gallery {
@@ -440,13 +440,8 @@ impl Inbox {
                             cx,
                         ))
                     })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(msg.time.clone()),
-                    ),
+                    .child(div().flex_1())
+                    .child(super::metadata(cx).flex_shrink_0().child(msg.time.clone())),
             );
         }
         if let Some(quote) = &msg.meta.quote {
@@ -511,7 +506,7 @@ impl Inbox {
             )
             .test_support()
             .w_full()
-            .px(px(if compact { 12. } else { 20. }))
+            .px(px(if compact { 12. } else { 16. }))
             .text_size(self.settings.message_size())
             .when(day, |v| {
                 let rule = || div().flex_1().h(px(1.)).bg(theme.border);
@@ -520,13 +515,9 @@ impl Inbox {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .mt_3()
-                        .mb_1()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted_foreground)
+                        .mt_2()
                         .child(rule())
-                        .child(msg.day.clone())
+                        .child(super::panel_label(&msg.day, cx))
                         .child(rule()),
                 )
             })
@@ -578,15 +569,16 @@ impl Inbox {
                     } else if compact {
                         4.
                     } else {
-                        8.
+                        6.
                     }))
-                    .pb(px(if compact { 1. } else { 3. }))
+                    .pb(px(if compact { 1. } else { 2. }))
                     .when(is_hit && in_find, |r| r.bg(theme.accent))
                     .child(gutter)
                     .child(body)
-                    .when(!gallery, |row| {
-                        row.child(self.message_actions(chat, msg, cx))
-                    });
+                    // Keep timestamps aligned even when a row has no action menu.
+                    .child(div().w_5().flex_shrink_0().when(!gallery, |slot| {
+                        slot.child(self.message_actions(chat, msg, cx))
+                    }));
                 if is_hit && !in_find && self.flash_active {
                     row.with_animation(
                         ("jump-flash", seq),

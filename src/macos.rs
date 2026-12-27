@@ -50,7 +50,7 @@ pub(super) fn install_menus(cx: &mut App) {
         ]),
         Menu::new("View").items([
             MenuItem::action("Command Palette…", Commands),
-            MenuItem::action("Conversation Details", ToggleDetails),
+            MenuItem::action("Conversation Inspector", ToggleDetails),
             MenuItem::action("Refresh", Refresh),
         ]),
         Menu::new("Go").items([

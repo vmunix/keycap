@@ -203,13 +203,7 @@ impl Inbox {
 
     pub(in crate::inbox) fn preferences(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let heading = |label: &'static str| {
-            div()
-                .mt_3()
-                .mb_1()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(label)
-        };
+        let heading = |label: &'static str| crate::inbox::panel_label(label, cx).mt_3().mb_1();
         let option = |label: &'static str,
                       checked: bool,
                       enabled: bool,
@@ -633,7 +627,7 @@ impl Inbox {
                     .items_center()
                     .justify_between()
                     .px_4()
-                    .py_3()
+                    .py_1p5()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
@@ -642,7 +636,7 @@ impl Inbox {
                                 .id("preferences-header")
                                 .flex_1()
                                 .min_w_0()
-                                .text_lg()
+                                .text_base()
                                 .font_weight(FontWeight::SEMIBOLD),
                             cx,
                         )

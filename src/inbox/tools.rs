@@ -116,7 +116,7 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Switch, "Switch conversation"),
     (Command::Search, "Find a message"),
     (Command::SearchInbox, "Search across all conversations"),
-    (Command::Details, "Toggle conversation details"),
+    (Command::Details, "Toggle conversation inspector"),
     (Command::Latest, "Jump to latest message"),
     (Command::Unread, "Jump to first unread"),
     (Command::MarkRead, "Mark conversation as read"),
