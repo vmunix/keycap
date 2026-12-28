@@ -21,9 +21,10 @@ pub struct Meta {
 }
 
 pub fn excerpt(author: &str, body: &str) -> String {
+    format!("{author}  {}", excerpt_body(body))
+}
+
+pub fn excerpt_body(body: &str) -> String {
     let line: String = body.chars().take(100).collect();
-    format!(
-        "{author}  {}",
-        line.split_whitespace().collect::<Vec<_>>().join(" ")
-    )
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }

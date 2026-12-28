@@ -7,6 +7,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+type AttentionItem = (std::cmp::Reverse<i64>, String, u32, String);
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum Reason {
     Reply,
@@ -49,7 +51,7 @@ impl Hit {
             reason,
             author: msg.author.clone(),
             time: msg.timestamp,
-            summary: crate::actions::excerpt(&msg.author, &msg.body),
+            summary: crate::actions::excerpt_body(&msg.body),
         })
     }
 }
@@ -621,6 +623,7 @@ impl Inbox {
                 offset: 0.,
             },
         );
+        self.timeline.cursor = None;
         self.select(id.clone(), window, cx);
         if !needs_reload {
             if let Some(i) = loaded {
@@ -640,7 +643,7 @@ impl Inbox {
         cx.notify();
     }
 
-    pub(super) fn attention_items(&self) -> Vec<(std::cmp::Reverse<i64>, String, u32, String)> {
+    pub(super) fn attention_items(&self) -> Vec<AttentionItem> {
         let mut items = Vec::new();
         for chat in &self.chats {
             if chat.muted {
@@ -661,22 +664,11 @@ impl Inbox {
         items
     }
 
-    fn attention_selected_index(
-        &self,
-        items: &[(std::cmp::Reverse<i64>, String, u32, String)],
-    ) -> Option<usize> {
-        if items.is_empty() {
-            return None;
-        }
-        self.attention
-            .selected
-            .as_ref()
-            .and_then(|(id, msg)| {
-                items
-                    .iter()
-                    .position(|(_, cid, k, _)| cid == id && k == msg)
-            })
-            .or(Some(0))
+    fn attention_selected_index(&self, items: &[AttentionItem]) -> Option<usize> {
+        let (id, msg) = self.attention.selected.as_ref()?;
+        items
+            .iter()
+            .position(|(_, cid, k, _)| cid == id && k == msg)
     }
 
     pub(super) fn attention_key(
@@ -710,47 +702,252 @@ impl Inbox {
                 true
             }
             "d" => {
-                let next = items
-                    .get(current + 1)
-                    .or_else(|| current.checked_sub(1).and_then(|i| items.get(i)))
-                    .map(|(_, cid, k, _)| (cid.clone(), *k));
                 let (_, id, msg, _) = &items[current];
-                if let Some(p) = self.attention.index.get_mut(id) {
-                    p.done(*msg);
-                    self.attention.save();
-                    self.attention.selected = next;
-                    cx.notify();
-                }
+                self.dismiss_attention(&items, id, *msg, cx);
                 true
             }
             _ => false,
         }
     }
 
-    pub(super) fn attention_panel(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let state = &self.attention;
-        let items = self.attention_items();
-        let selected = self.attention_selected_index(&items);
-        let muted = cx.theme().muted_foreground;
-        let mut body = div()
-            .flex_1()
-            .min_h_0()
+    fn dismiss_attention(
+        &mut self,
+        items: &[AttentionItem],
+        id: &str,
+        key: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(current) = self.attention_selected_index(items)
+            && items[current].1 == id
+            && items[current].2 == key
+        {
+            self.attention.selected = items
+                .get(current + 1)
+                .or_else(|| current.checked_sub(1).and_then(|i| items.get(i)))
+                .map(|(_, cid, k, _)| (cid.clone(), *k));
+        }
+        if let Some(progress) = self.attention.index.get_mut(id) {
+            progress.done(key);
+            self.attention.save();
+            cx.notify();
+        }
+    }
+
+    fn attention_row(
+        &self,
+        id: &str,
+        key: u32,
+        name: &str,
+        selected: bool,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let hit = self.attention.index.get(id)?.pending.get(&key)?;
+        let theme = cx.theme();
+        let (reason, detail, color) = match hit.reason {
+            Reason::Mention => ("MENTION", "Mention", theme.info),
+            Reason::Reply => ("REPLY", "Reply to you", theme.green),
+            Reason::Feed => ("FEED", "Person in a quiet feed", theme.muted_foreground),
+        };
+        let time = jiff::Timestamp::from_millisecond(hit.time)
+            .map(|t| {
+                if matches!(self.status, Status::Preview) {
+                    t.strftime("%H:%M").to_string()
+                } else {
+                    let zone = jiff::tz::TimeZone::system();
+                    let local = t.to_zoned_datetime(zone.clone());
+                    let today = jiff::Timestamp::now().to_zoned_datetime(zone).date();
+                    if local.date() == today {
+                        local.strftime("%H:%M").to_string()
+                    } else {
+                        local.strftime("%b %d · %H:%M").to_string()
+                    }
+                }
+            })
+            .unwrap_or_default();
+        let (title, team) = match name.split_once(" #") {
+            Some((team, channel)) => (format!("#{channel}"), Some(team.to_owned())),
+            None => (name.to_owned(), None),
+        };
+        // Refresh keeps the author for bot filtering while the preview is unavailable.
+        let show_author = !hit.summary.is_empty()
+            && !hit.author.is_empty()
+            && !name.eq_ignore_ascii_case(&hit.author);
+        let preview = if hit.summary.is_empty() {
+            format!("Message #{key}")
+        } else {
+            hit.summary.clone()
+        };
+        let hint = if show_author {
+            format!("{detail} · {name} · {} · {time}", hit.author)
+        } else {
+            format!("{detail} · {name} · {time}")
+        };
+        let label = format!("{hint} · {preview}");
+        let open = id.to_owned();
+        let done = id.to_owned();
+        let heading = div()
             .flex()
-            .flex_col()
-            .p_4()
+            .items_center()
             .gap_2()
-            .child(div().text_sm().text_color(muted).child(
-                "Unread mentions, replies and messages from people in quiet feeds. ↑/↓ select, Enter opens, d marks done without marking read.",
-            ));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .when_some(team, |row, team| {
+                        row.child(
+                            div()
+                                .max_w(relative(0.40))
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(team),
+                        )
+                    }),
+            )
+            .child(metadata(cx).flex_shrink_0().child(time));
+        let excerpt = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .when(show_author, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(relative(0.35))
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(hit.author.clone()),
+                )
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.muted_foreground)
+                    .child(preview),
+            );
+        let content = div()
+            .id(SharedString::from(format!("open-{id}-{key}")))
+            .test_support()
+            .role(Role::Button)
+            .aria_selected(selected)
+            .aria_label(label)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .tooltip(move |window, cx| {
+                component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+            })
+            .on_click(cx.listener(move |s, _, w, cx| s.show_hit(open.clone(), key, w, cx)))
+            .child(
+                metadata(cx)
+                    .w(rems(3.75))
+                    .flex_shrink_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Self::readable_accent(color, theme.is_dark()))
+                    .child(reason),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(heading)
+                    .child(excerpt),
+            );
+        Some(
+            div()
+                .w_full()
+                .h(rems(if self.settings.compact { 2.875 } else { 3.375 }))
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl_3()
+                .pr_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .when(selected, |row| {
+                    row.bg(theme.list_active).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0p5()
+                            .bottom_0p5()
+                            .w(px(2.))
+                            .bg(theme.primary),
+                    )
+                })
+                .when(!selected, |row| row.hover(|s| s.bg(theme.list_hover)))
+                .child(content)
+                .child(
+                    Button::new(SharedString::from(format!("done-{id}-{key}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Check)
+                        .accessibility_label("Done")
+                        .tooltip("Done · D · Dismiss without marking the chat read")
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.dismiss_attention(&s.attention_items(), &done, key, cx);
+                            s.focus.focus(w, cx);
+                        })),
+                ),
+        )
+    }
+
+    pub(super) fn attention_panel(
+        &mut self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let items = self.attention_items();
+        // Bind the highlighted row by identity before a newer item can arrive.
+        let selected = self.attention_selected_index(&items).or_else(|| {
+            let (_, id, key, _) = items.first()?;
+            self.attention.selected = Some((id.clone(), *key));
+            self.attention
+                .scroll
+                .scroll_to_item(0, ScrollStrategy::Nearest);
+            Some(0)
+        });
+        let state = &self.attention;
+        let muted = cx.theme().muted_foreground;
+        let mut body = div().flex_1().min_h_0().flex().flex_col().when(
+            !self.settings.keybind_bar && !items.is_empty() && self.focus.is_focused(window),
+            |body| {
+                body.child(
+                    metadata(cx)
+                        .px_3()
+                        .py_1()
+                        .child("↑↓ Move   Enter Open   D Done"),
+                )
+            },
+        );
         if state.read_only || state.save_failed {
             body = body.child(
                 div()
+                    .px_3()
+                    .py_1()
                     .text_color(cx.theme().danger)
                     .child("Could not save Needs me. Changes are temporary."),
             );
         }
         let status = if matches!(self.status, Status::Preview) {
-            Some("Sample activity")
+            items.is_empty().then_some("All caught up")
         } else if self.chats.is_empty() {
             self.notice(None)
         } else if self.inbox_offline {
@@ -771,7 +968,7 @@ impl Inbox {
             None
         };
         if let Some(text) = status {
-            body = body.child(div().text_sm().text_color(muted).child(text));
+            body = body.child(div().px_3().py_2().text_sm().text_color(muted).child(text));
         }
         let header = self.panel_rail(
             "attention-header",
@@ -794,95 +991,12 @@ impl Inbox {
                             .iter()
                             .enumerate()
                             .filter_map(|(offset, (_, id, key, name))| {
-                                let row_index = start + offset;
-                                let hit = s.attention.index.get(id)?.pending.get(key)?;
-                                let reason = match hit.reason {
-                                    Reason::Mention => "Mention",
-                                    Reason::Reply => "Reply to you",
-                                    Reason::Feed => "Person in a quiet feed",
-                                };
-                                let id = id.clone();
-                                let open = id.clone();
-                                let key = *key;
-                                let preview = if hit.summary.is_empty() {
-                                    format!("Message #{key}")
-                                } else {
-                                    hit.summary.clone()
-                                };
-                                let time = if matches!(s.status, Status::Preview) {
-                                    "Today".to_owned()
-                                } else {
-                                    jiff::Timestamp::from_millisecond(hit.time)
-                                        .map(|t| {
-                                            t.to_zoned_datetime(jiff::tz::TimeZone::system())
-                                                .strftime("%b %d · %H:%M")
-                                                .to_string()
-                                        })
-                                        .unwrap_or_default()
-                                };
-                                let is_selected = selected == Some(row_index);
-                                Some(
-                                    div()
-                                        .id(("attention-item", row_index))
-                                        .test_support()
-                                        .aria_selected(is_selected)
-                                        .h(px(96.))
-                                        .px_2()
-                                        .rounded(cx.theme().radius)
-                                        .when(is_selected, |row| row.bg(cx.theme().accent))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .border_b_1()
-                                        .border_color(cx.theme().border)
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(muted)
-                                                        .truncate()
-                                                        .child(format!("{reason} · {time}")),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .child(name.clone()),
-                                                )
-                                                .child(div().truncate().child(preview)),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "open-{id}-{key}"
-                                            )))
-                                            .small()
-                                            .label("View")
-                                            .on_click(cx.listener(move |s, _, w, cx| {
-                                                s.show_hit(open.clone(), key, w, cx)
-                                            })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "done-{id}-{key}"
-                                            )))
-                                            .ghost()
-                                            .small()
-                                            .label("Done")
-                                            .on_click(cx.listener(move |s, _, w, cx| {
-                                                if let Some(p) = s.attention.index.get_mut(&id) {
-                                                    p.done(key);
-                                                    s.attention.save();
-                                                    s.focus.focus(w, cx);
-                                                    cx.notify();
-                                                }
-                                            })),
-                                        ),
+                                s.attention_row(
+                                    id,
+                                    *key,
+                                    name,
+                                    selected == Some(start + offset),
+                                    cx,
                                 )
                             })
                             .collect::<Vec<_>>()

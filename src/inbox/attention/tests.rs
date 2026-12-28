@@ -197,6 +197,8 @@ fn view_and_done_are_independent(cx: &mut TestAppContext) {
     let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
         let inbox = cx.new(|cx| {
             let mut s = Inbox::new(preview::conversations(), window, cx);
+            s.chats[0].read = 2;
+            s.chats[1].read = 0;
             s.preview_attention();
             s
         });
@@ -207,14 +209,102 @@ fn view_and_done_are_independent(cx: &mut TestAppContext) {
     cx.update_window(window.into(), |_, w, cx| {
         w.render_frame(cx);
         w.click("kb-needs-me", cx);
+        assert!(
+            w.find("open-api-5")
+                .label()
+                .unwrap()
+                .contains("Reply to you")
+        );
+        assert_eq!(
+            w.find("open-dm-1-1")
+                .label()
+                .unwrap()
+                .matches("maya")
+                .count(),
+            1
+        );
+        assert!(w.find("open-api-5").bounds().size.height <= px(54.));
+        entity.update(cx, |inbox, cx| {
+            inbox.selected = Some("api".into());
+            inbox.status = crate::inbox::Status::Ready {
+                thread_offline: false,
+            };
+            inbox.timeline.cursor = Some(3);
+            inbox.history.reset(inbox.chats[0].messages.len());
+            let hit = inbox
+                .attention
+                .index
+                .get_mut("api")
+                .unwrap()
+                .pending
+                .get_mut(&5)
+                .unwrap();
+            assert_eq!(hit.author, "maya");
+            hit.summary.clear();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let row = w.find("open-api-5");
+        let label = row.label().unwrap();
+        assert!(label.ends_with("Message #5"));
+        assert!(!label.contains("maya"));
         w.click("open-api-5", cx);
         assert_eq!(entity.read(cx).find_hit, Some(5));
+        assert!(entity.read(cx).timeline.cursor.is_none());
         assert_eq!(w.find("thread").label(), Some("forge #api"));
         w.click("kb-needs-me", cx);
         w.click("done-api-5", cx);
         assert!(w.try_find("open-api-5").is_none());
         assert!(w.find("open-dm-1-1").visible());
-        assert_eq!(entity.read(cx).chats[0].read, 100);
+        assert_eq!(entity.read(cx).chats[0].read, 2);
+        assert_eq!(w.find("open-dm-1-1").selected(), Some(true));
+        assert!(w.try_find("D").is_some());
+        w.press("d", cx);
+        w.render_frame(cx);
+        assert_eq!(entity.read(cx).chats[1].read, 0);
+        assert!(w.try_find("D").is_none());
+        assert!(w.try_find("open-dm-1-1").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn compact_rows_keep_done_separate_at_large_scale(cx: &mut TestAppContext) {
+    cx.update(init);
+    let window = cx.open_window(size(px(720.), px(440.)), |window, cx| {
+        let inbox = cx.new(|cx| {
+            let mut chats = preview::conversations();
+            chats[0].name = "forge.longteam #build-results-and-deployment-notifications".into();
+            chats[0].messages[4].body = "x".repeat(200);
+            let mut s = Inbox::new(chats, window, cx);
+            s.settings.compact = true;
+            s.settings.quiet.insert("builds".into());
+            s.preview_attention();
+            s
+        });
+        Root::new(inbox, window, cx)
+    });
+    cx.update_window(window.into(), |_, w, cx| {
+        gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(19.2));
+        w.render_frame(cx);
+        w.click("kb-needs-me", cx);
+        let open = w.find("open-api-5").bounds();
+        let done = w.find("done-api-5").bounds();
+        assert!(open.size.height <= px(56.));
+        assert!(open.right() <= done.left() && done.right() <= px(720.));
+        assert_eq!(w.find("open-builds-3").bounds().right(), open.right());
+        assert!(
+            w.find("open-builds-3")
+                .label()
+                .unwrap()
+                .contains("Person in a quiet feed")
+        );
+        w.click("done-builds-3", cx);
+        assert_eq!(w.find("open-api-5").selected(), Some(true));
+        w.press("down", cx);
+        w.click("done-dm-1-1", cx);
+        assert_eq!(w.find("open-builds-1").selected(), Some(true));
+        gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(16.));
     })
     .unwrap();
 }
@@ -391,7 +481,6 @@ fn keyboard_triage_steps_dismisses_and_views(cx: &mut TestAppContext) {
             let mut inbox = Inbox::new(preview::conversations(), window, cx);
             inbox.attention_account(vec![1], cx);
             inbox.chats[0].read = 2;
-            inbox.preview_attention();
             inbox
         });
         entity = Some(view.clone());
@@ -400,7 +489,7 @@ fn keyboard_triage_steps_dismisses_and_views(cx: &mut TestAppContext) {
     let view = entity.unwrap();
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 2);
+        assert_eq!(view.read(cx).attention.count(&view.read(cx).chats), 0);
         window.press(
             if cfg!(target_os = "macos") {
                 "cmd-shift-i"
@@ -410,6 +499,12 @@ fn keyboard_triage_steps_dismisses_and_views(cx: &mut TestAppContext) {
             cx,
         );
         assert!(view.read(cx).panel_is(crate::inbox::PanelKind::Attention));
+        assert!(view.read(cx).attention.selected.is_none());
+        view.update(cx, |inbox, cx| {
+            inbox.preview_attention();
+            cx.notify();
+        });
+        window.render_frame(cx);
         let first = view.read(cx).attention.selected.clone().unwrap();
         window.press("down", cx);
         let second = view.read(cx).attention.selected.clone().unwrap();

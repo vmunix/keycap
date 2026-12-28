@@ -1232,9 +1232,14 @@ impl Inbox {
                     |s, w, cx| s.close_panel(w, cx),
                 )),
             Some(PanelKind::Attention) => middle
-                .child(hint("↑↓", "MOVE"))
-                .child(hint("⏎", "OPEN"))
-                .child(hint("D", "DONE"))
+                .when(
+                    attention_count > 0 && self.focus.is_focused(window),
+                    |bar| {
+                        bar.child(hint("↑↓", "MOVE"))
+                            .child(hint("⏎", "OPEN"))
+                            .child(hint("D", "DONE"))
+                    },
+                )
                 .child(item(
                     "kb-close-panel",
                     "ESC",

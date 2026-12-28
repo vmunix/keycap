@@ -639,8 +639,8 @@ pub async fn summaries(path: &Path, id: &str, ids: &[u32]) -> Result<Vec<Summary
                 };
                 results.push(Summary::Text {
                     id,
-                    author: msg.sender_username.clone(),
-                    excerpt: crate::actions::excerpt(&msg.sender_username, &body),
+                    author: msg.sender_username,
+                    excerpt: crate::actions::excerpt_body(&body),
                 });
             }
             2 => {
@@ -729,7 +729,7 @@ mod tests {
                 Summary::Text {
                     id: 5,
                     author: "sam".into(),
-                    excerpt: "sam  hello".into()
+                    excerpt: "hello".into()
                 },
                 Summary::Deleted(105),
             ]
