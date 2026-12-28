@@ -203,11 +203,17 @@ pub(super) struct Attention {
     failed: BTreeSet<String>,
     read_only: bool,
     save_failed: bool,
-    pub selected: Option<(String, u32)>,
+    selected: Option<(String, u32)>,
+    selected_row: usize,
     scroll: UniformListScrollHandle,
 }
 
 impl Attention {
+    pub(super) fn reset_selection(&mut self) {
+        self.selected = None;
+        self.selected_row = 0;
+    }
+
     pub(super) fn observe<'a>(
         &mut self,
         chats: impl IntoIterator<Item = &'a Conversation>,
@@ -917,13 +923,16 @@ impl Inbox {
         let items = self.attention_items();
         // Bind the highlighted row by identity before a newer item can arrive.
         let selected = self.attention_selected_index(&items).or_else(|| {
-            let (_, id, key, _) = items.first()?;
+            // A read on another device can remove the selection during triage.
+            let row = self.attention.selected_row.min(items.len().checked_sub(1)?);
+            let (_, id, key, _) = &items[row];
             self.attention.selected = Some((id.clone(), *key));
             self.attention
                 .scroll
-                .scroll_to_item(0, ScrollStrategy::Nearest);
-            Some(0)
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+            Some(row)
         });
+        self.attention.selected_row = selected.unwrap_or_default();
         let state = &self.attention;
         let muted = cx.theme().muted_foreground;
         let mut body = div().flex_1().min_h_0().flex().flex_col().when(

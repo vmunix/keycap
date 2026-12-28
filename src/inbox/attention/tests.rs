@@ -310,6 +310,44 @@ fn compact_rows_keep_done_separate_at_large_scale(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn external_read_keeps_triage_near_the_selected_row(cx: &mut TestAppContext) {
+    cx.update(init);
+    let mut entity = None;
+    let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+        let inbox = cx.new(|cx| {
+            let mut s = Inbox::new(preview::conversations(), window, cx);
+            s.settings.quiet.insert("builds".into());
+            s.preview_attention();
+            s
+        });
+        entity = Some(inbox.clone());
+        Root::new(inbox, window, cx)
+    });
+    let entity = entity.unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("kb-needs-me", cx);
+        w.press("down", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("open-dm-1-1").selected(), Some(true));
+        entity.update(cx, |s, cx| {
+            s.attention
+                .index
+                .get_mut("dm-1")
+                .unwrap()
+                .observe(1, 1, false);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("open-builds-3").selected(), Some(true));
+        w.press("escape", cx);
+        w.click("kb-needs-me", cx);
+        assert_eq!(w.find("open-api-5").selected(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn slow_identity_uses_the_latest_read_position(cx: &mut TestAppContext) {
     cx.update(init);
     cx.open_window(size(px(800.), px(620.)), |window, cx| {

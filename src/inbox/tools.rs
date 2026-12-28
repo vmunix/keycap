@@ -344,7 +344,7 @@ impl Inbox {
             self.open_preferences_pickers(window, cx);
             self.focus.focus(window, cx)
         } else if panel == PanelKind::Attention {
-            self.attention.selected = None;
+            self.attention.reset_selection();
             self.focus.focus(window, cx);
             self.load_summaries(cx);
         } else if panel == PanelKind::Feeds {
