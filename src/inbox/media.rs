@@ -603,17 +603,12 @@ impl Inbox {
         &self,
         chat: &Conversation,
         item: &'a Item,
-    ) -> Option<&'a Preview> {
-        match &item.target {
-            Target::Link(link)
-                if chat.kind == ChatKind::Channel
-                    && link.is_github()
-                    && !item.auto(Some(&chat.id), &self.settings) =>
-            {
-                Some(link)
-            }
-            _ => None,
-        }
+    ) -> Option<(&'a str, &'a str)> {
+        let Target::Link(Preview::GitHub(api)) = &item.target else {
+            return None;
+        };
+        (chat.kind == ChatKind::Channel && !item.auto(Some(&chat.id), &self.settings))
+            .then(|| Preview::github_reference(api))
     }
 
     pub(super) fn media_row(
@@ -1186,15 +1181,14 @@ mod tests {
     #[gpui_kit::test]
     fn disabled_github_cards_offer_each_link_in_message_actions_only(cx: &mut TestAppContext) {
         cx.update(init);
+        let repo = "org/long-repository-name-that-cannot-fit-next-to-the-issue-number";
         let mut entity = None;
         let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
             let view = cx.new(|cx| {
                 let mut chats = preview::conversations();
                 let messages = &mut chats[0].messages;
                 messages.truncate(2);
-                messages[0].body =
-                    "https://github.com/acme/dev/pull/7 https://github.com/acme/dev/issues/8"
-                        .into();
+                messages[0].body = format!("https://github.com/{repo}/pull/12345 and #12346");
                 messages[1].body = "https://github.com/acme/dev/pull/7".into();
                 let mut inbox = Inbox::new(chats, window, cx);
                 inbox.backend = Some(Backend("unused".into()));
@@ -1203,6 +1197,10 @@ mod tests {
                     thread_offline: false,
                 };
                 inbox.settings.github = true;
+                inbox.settings.repository = repo.into();
+                inbox.settings.sidebar_width_rem = 19.25;
+                inbox.detail.members_loaded.insert("api".into());
+                inbox.detail.open = true;
                 inbox
                     .settings
                     .update_channel("api", |c| c.github = Some(false));
@@ -1221,17 +1219,27 @@ mod tests {
             assert!(w.try_find("Enable GitHub").is_none());
             w.within(("message", 1usize)).click("message-actions", cx);
             w.render_frame(cx);
-            for (index, number) in [(0usize, 7), (1, 8)] {
-                let label = format!("Preview once · GitHub · acme/dev#{number}");
-                assert_eq!(
-                    w.find(("preview-once", index)).label(),
-                    Some(label.as_str())
-                );
+            // At the docking threshold only the repository may truncate.
+            let left = w.find("sidebar").bounds().right();
+            let right = w.find("detail-pane").bounds().left();
+            assert_eq!(right - left, w.rem_size() * 22.);
+            for (index, number) in [(0usize, 12345), (1, 12346)] {
+                let label = format!("Preview once · GitHub · {repo}#{number}");
+                let id = ("preview-once", index);
+                let button = w.find(id);
+                assert_eq!(button.label(), Some(label.as_str()));
+                let bounds = button.bounds();
+                let suffix = w.within(id).find("preview-number").bounds();
+                assert!(left <= bounds.left() && bounds.right() <= right);
+                assert!(suffix.right() <= bounds.right() && suffix.size.width > px(0.));
             }
             assert_eq!(view.read(cx).media.loading(), 0);
             // Exercise the real click without contacting GitHub.
             view.update(cx, |s, cx| {
-                let mut pending = Item::for_message(&s.chats[0].messages[0], "").remove(0);
+                let mut items = Item::for_message(&s.chats[0].messages[0], repo);
+                // A previously collapsed card should reopen on an explicit request.
+                s.media.toggle_preview(&items[1]);
+                let mut pending = items.remove(0);
                 for id in (10..).take(super::MAX_MEDIA_LOADS) {
                     pending.message = id;
                     let task = cx.background_spawn(std::future::pending());

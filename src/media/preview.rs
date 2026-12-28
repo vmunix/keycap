@@ -78,14 +78,17 @@ impl Preview {
         }
     }
 
+    pub fn github_reference(api: &Url) -> (&str, &str) {
+        api.path()
+            .trim_start_matches("/repos/")
+            .rsplit_once("/issues/")
+            .expect("canonical GitHub issue endpoint")
+    }
+
     pub fn preview_label(&self) -> String {
         match self {
             Self::GitHub(api) => {
-                let (repo, number) = api
-                    .path()
-                    .trim_start_matches("/repos/")
-                    .rsplit_once("/issues/")
-                    .expect("canonical GitHub issue endpoint");
+                let (repo, number) = Self::github_reference(api);
                 format!("GitHub · {repo}#{number}")
             }
             Self::Linear { issue, .. } => format!("Linear · {issue}"),
