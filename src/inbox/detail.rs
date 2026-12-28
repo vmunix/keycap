@@ -4,6 +4,8 @@ use crate::{chat::ChatKind, worker::Pending};
 use gpui_kit::base::Selectable;
 use std::collections::HashSet;
 
+pub(super) const WIDTH: Pixels = px(280.);
+
 pub(super) struct Detail {
     pub open: bool,
     pub repo_input: Entity<InputState>,
@@ -309,7 +311,7 @@ impl Inbox {
                     .bottom_0()
                     .when(theme.shadow, |el| el.shadow_lg())
             })
-            .w(px(280.))
+            .w(WIDTH)
             .max_w_full()
             .flex_shrink_0()
             .h_full()
@@ -633,6 +635,61 @@ mod tests {
     use super::Inbox;
     use crate::{init, preview};
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn inspector_docks_when_the_sidebar_leaves_room_for_the_composer(cx: &mut TestAppContext) {
+        cx.update(init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[0].messages.last_mut().unwrap().body =
+                    format!("https://example.org/{}", "x".repeat(160));
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.backend = Some(crate::backend::Backend("unused".into()));
+                inbox.selected = Some("api".into());
+                inbox.settings.font_size = 22;
+                inbox.settings.sidebar_width_rem = 18.5;
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("toggle-details", cx);
+            w.render_frame(cx);
+            assert!(w.find("send").bounds().right() <= w.find("detail-pane").bounds().left());
+            let edge = w.find("sidebar").bounds().right();
+            w.drag(
+                gpui_kit::point(edge, px(180.)),
+                gpui_kit::point(px(440.), px(180.)),
+                cx,
+            );
+            w.render_frame(cx);
+            assert!(w.find("composer").bounds().right() > w.find("detail-pane").bounds().left());
+        })
+        .unwrap();
+        for (width, docked) in [(980., false), (720., false), (1100., true)] {
+            cx.simulate_window_resize(window.into(), size(px(width), px(620.)));
+            cx.update_window(window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                let pane = w.find("detail-pane").bounds();
+                let composer = w.find("composer").bounds();
+                assert_eq!(
+                    composer.right() <= pane.left(),
+                    docked,
+                    "{width}: {composer:?} {pane:?}"
+                );
+            })
+            .unwrap();
+        }
+        cx.update_window(window.into(), |_, w, cx| {
+            // At the same width, a larger UI needs the overlay again.
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(17.6));
+            w.render_frame(cx);
+            assert!(w.find("composer").bounds().right() > w.find("detail-pane").bounds().left());
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn detail_pane_manages_per_channel_overrides_and_members(cx: &mut TestAppContext) {

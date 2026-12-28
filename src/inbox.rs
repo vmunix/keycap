@@ -743,7 +743,7 @@ impl Inbox {
                                             && !self.history.is_following_tail(),
                                         |pane| {
                                             let pill_right = if detail_overlay && self.detail.open {
-                                                px(296.)
+                                                detail::WIDTH + px(16.)
                                             } else {
                                                 px(20.)
                                             };
@@ -990,7 +990,7 @@ impl Render for Inbox {
         }
         let (chats, active) = self.visible(cx);
         let active = chats.get(active).copied();
-        let split = self.split_inbox(chats, active, window, cx);
+        let (split, sidebar_width) = self.split_inbox(chats, active, window, cx);
         let view_panel = component::resizable::resizable_panel();
         self.reveal_active = false;
         let theme = cx.theme();
@@ -1114,7 +1114,9 @@ impl Render for Inbox {
                 cx.listener(|inbox, _: &PreviousChat, window, cx| inbox.step(true, window, cx)),
             );
         let viewport_width = window.viewport_size().width;
-        let detail_overlay = viewport_width < px(960.);
+        // Keep at least 22 rem for messages and the composer when docking Inspector.
+        let detail_overlay =
+            viewport_width - sidebar_width - detail::WIDTH < window.rem_size() * 22.;
         let show_header_find = !self.settings.keybind_bar || viewport_width < WIDE_KEYBIND_BAR;
         let content = match self.panel {
             Some(Panel::Attention) => view_panel.child(self.attention_panel(cx)),

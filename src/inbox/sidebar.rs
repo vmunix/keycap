@@ -128,7 +128,7 @@ impl Inbox {
         active: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> ResizablePanelGroup {
+    ) -> (ResizablePanelGroup, Pixels) {
         let rem = window.rem_size();
         let min = rem * 14.;
         let max = (window.viewport_size().width - px(420.)).clamp(min, rem * 32.);
@@ -141,7 +141,7 @@ impl Inbox {
             cx,
             |_, _| Default::default(),
         );
-        h_resizable("inbox-split")
+        let split = h_resizable("inbox-split")
             .with_state(&state)
             .with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
                 let engaged = handle.state() != gpui_kit::base::ResizeHandleState::Idle;
@@ -177,7 +177,8 @@ impl Inbox {
                         });
                     }
                 }
-            })
+            });
+        (split, width)
     }
 
     fn organize(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
