@@ -321,18 +321,11 @@ impl Inbox {
             .border_color(theme.border)
             .bg(theme.background)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.border)
+                super::top_rail(cx)
                     .child(super::panel_label(kind_label, cx).min_w_0().truncate())
                     .child(
                         Button::new("close-details")
-                            .small()
+                            .xsmall()
                             .ghost()
                             .label("Close")
                             .on_click(cx.listener(|s, _, w, cx| s.close_details(w, cx))),

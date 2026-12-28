@@ -53,9 +53,8 @@ impl Inbox {
             .items_center()
             .gap_2()
             .w_full()
-            .px_2()
+            .px_3()
             .py_2()
-            .rounded(cx.theme().radius)
             .font_family(cx.theme().mono_font_family.clone())
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
@@ -150,24 +149,13 @@ impl Inbox {
 
     pub(super) fn section_editor(&self, cx: &Context<Self>) -> impl IntoElement {
         let (editing, confirm_dissolve) = self.section_state();
-        let mut panel = div()
+        let mut body = div()
             .flex_1()
-            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .p_4()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        self.titlebar_drag(div().id("sections-header").flex_1().min_w_0(), cx)
-                            .child("Personal sections"),
-                    )
-                    .child(self.close_button(cx)),
-            )
             .child(
                 div()
                     .id("section-names")
@@ -251,45 +239,73 @@ impl Inbox {
                         )
                     }),
             );
+        let shell = div().flex_1().min_w_0().flex().flex_col().child(
+            super::top_rail(cx)
+                .child(
+                    self.titlebar_drag(
+                        div()
+                            .id("sections-header")
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0(),
+                        cx,
+                    )
+                    .child(super::panel_label("Personal sections", cx)),
+                )
+                .child(self.close_button(cx)),
+        );
         let Some(i) = editing else {
-            return panel.child(div().text_sm().text_color(cx.theme().muted_foreground)
-                .child("Choose a unique name up to 40 characters. Sections can include both channels and DMs. Only you see them."));
+            return shell.child(body.child(div().text_sm().text_color(cx.theme().muted_foreground)
+                .child("Choose a unique name up to 40 characters. Sections can include both channels and DMs. Only you see them.")));
         };
-        panel = panel.child(
+        body = body.child(
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child("Filter chats in the sidebar. Pinned chats stay at the top until unpinned."),
         );
-        self.members(panel, Some(i), cx)
+        shell.child(self.members(body, Some(i), cx))
     }
 
     pub(super) fn feed_editor(&self, cx: &Context<Self>) -> impl IntoElement {
-        let panel = div()
+        let body = div()
             .flex_1()
-            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .p_4()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        self.titlebar_drag(div().id("feeds-header").flex_1().min_w_0(), cx)
-                            .child("Quiet feeds"),
-                    )
-                    .child(self.close_button(cx)),
-            )
             .child(div().text_sm().text_color(cx.theme().muted_foreground)
                 .child("Quiet chats stay out of recent activity, unread counts and desktop alerts in Keycap. Pins and personal sections still apply. Filter chats in the sidebar."))
             .child(div().text_xs().child("Extra bot accounts · Needs me ignores their routine posts"))
             .child(div().flex().items_center().gap_2()
                 .child(div().flex_1().min_w_0().child(Input::new(&self.tool_input).id("bots").aria_label("Automated usernames")))
                 .child(Button::new("save-bots").small().label("Save").on_click(cx.listener(|s,_,_,cx|s.save_bots(cx)))));
-        self.members(panel, None, cx)
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                super::top_rail(cx)
+                    .child(
+                        self.titlebar_drag(
+                            div()
+                                .id("feeds-header")
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0(),
+                            cx,
+                        )
+                        .child(super::panel_label("Quiet feeds", cx)),
+                    )
+                    .child(self.close_button(cx)),
+            )
+            .child(self.members(body, None, cx))
     }
 
     pub(super) fn toggle_quiet(&mut self, id: &str, cx: &mut Context<Self>) {

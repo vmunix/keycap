@@ -31,6 +31,10 @@ pub(super) struct Target {
 }
 
 impl Target {
+    pub fn is_message(&self, id: u32) -> bool {
+        self.id == id
+    }
+
     pub fn request(&self, id: &str, body: String) -> Option<Request> {
         let action = match self.mode {
             Mode::Reply => Action::Reply(self.id, body),

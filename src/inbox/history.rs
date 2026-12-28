@@ -368,7 +368,25 @@ impl Inbox {
         let grouped = !day && !unread && prev.is_some_and(|m| msg.grouped_with(m));
         let compact = self.settings.compact;
         let size = px(if compact { 24. } else { 28. });
-        let mut gutter = div().w(size).flex_shrink_0().into_any_element();
+        let mut gutter = if grouped {
+            div()
+                .w(size)
+                .flex_shrink_0()
+                .pt(px(2.))
+                .overflow_hidden()
+                .flex()
+                .justify_end()
+                .opacity(0.)
+                .group_hover("message-row", |s| s.opacity(1.))
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(if compact { 8. } else { 9. }))
+                .whitespace_nowrap()
+                .text_color(theme.muted_foreground)
+                .child(msg.time.clone())
+                .into_any_element()
+        } else {
+            div().w(size).flex_shrink_0().into_any_element()
+        };
         let mut body = div().min_w_0().flex_1();
         if !gallery {
             body = body.children(self.reaction_highlight(chat, msg, cx));
@@ -386,12 +404,13 @@ impl Inbox {
                 .w(size)
                 .flex_shrink_0()
                 .h(size)
-                .rounded_md()
+                .rounded(theme.radius)
                 .bg(rgb(tint))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(if compact { 11. } else { 13. }))
+                .font_family(theme.mono_font_family.clone())
+                .text_size(px(if compact { 10. } else { 12. }))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(ink));
             gutter = self.sender_badge(badge, name, identity::initials(name), ink, cx);
@@ -540,13 +559,17 @@ impl Inbox {
                             div()
                                 .px_2()
                                 .py_0p5()
-                                .rounded_full()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(theme.info.opacity(0.45))
                                 .bg(theme.info.opacity(0.14))
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(10.))
                                 .text_color(text_color)
                                 .child(if chat.read < last.id {
-                                    "Unread"
+                                    "UNREAD"
                                 } else {
-                                    "New since last visit"
+                                    "NEW SINCE LAST VISIT"
                                 }),
                         )
                         .child(rule()),
@@ -557,7 +580,13 @@ impl Inbox {
                 let in_find = self.panel_is(PanelKind::Find);
                 let flash_color = theme.primary;
                 let seq = self.highlight_seq;
+                let is_target = self
+                    .drafts
+                    .get(&chat.id)
+                    .and_then(|d| d.target.as_ref())
+                    .is_some_and(|t| t.is_message(msg.id));
                 let row = div()
+                    .group("message-row")
                     .flex()
                     .items_start()
                     .gap(px(if compact { 8. } else { 12. }))
@@ -573,12 +602,24 @@ impl Inbox {
                     }))
                     .pb(px(if compact { 1. } else { 2. }))
                     .when(is_hit && in_find, |r| r.bg(theme.accent))
+                    .when(!(is_hit && in_find), |r| {
+                        r.hover(|s| s.bg(theme.list_hover.opacity(0.45)))
+                    })
                     .child(gutter)
                     .child(body)
                     // Keep timestamps aligned even when a row has no action menu.
-                    .child(div().w_5().flex_shrink_0().when(!gallery, |slot| {
-                        slot.child(self.message_actions(chat, msg, cx))
-                    }));
+                    .child(
+                        div()
+                            .w_5()
+                            .flex_shrink_0()
+                            .when(!is_target, |slot| {
+                                slot.opacity(0.35)
+                                    .group_hover("message-row", |s| s.opacity(1.))
+                            })
+                            .when(!gallery, |slot| {
+                                slot.child(self.message_actions(chat, msg, cx))
+                            }),
+                    );
                 if is_hit && !in_find && self.flash_active {
                     row.with_animation(
                         ("jump-flash", seq),

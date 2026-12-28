@@ -206,11 +206,11 @@ fn view_and_done_are_independent(cx: &mut TestAppContext) {
     let entity = entity.unwrap();
     cx.update_window(window.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click("needs-me", cx);
+        w.click("kb-needs-me", cx);
         w.click("open-api-5", cx);
         assert_eq!(entity.read(cx).find_hit, Some(5));
         assert_eq!(w.find("thread").label(), Some("forge #api"));
-        w.click("needs-me", cx);
+        w.click("kb-needs-me", cx);
         w.click("done-api-5", cx);
         assert!(w.try_find("open-api-5").is_none());
         assert!(w.find("open-dm-1-1").visible());

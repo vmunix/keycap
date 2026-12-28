@@ -364,7 +364,7 @@ impl Inbox {
 
     pub(super) fn close_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         Button::new("close-panel")
-            .small()
+            .xsmall()
             .ghost()
             .label("Close")
             .on_click(cx.listener(|s, _, w, cx| s.close_panel(w, cx)))
@@ -535,8 +535,7 @@ impl Inbox {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Commands")
+                            .child(super::panel_label("Commands", cx))
                             .child(self.close_button(cx)),
                     )
                     .child(
@@ -574,10 +573,9 @@ impl Inbox {
                                             div()
                                                 .absolute()
                                                 .left_0()
-                                                .top_1p5()
-                                                .bottom_1p5()
-                                                .w(px(2.5))
-                                                .rounded_full()
+                                                .top_0p5()
+                                                .bottom_0p5()
+                                                .w(px(2.))
                                                 .bg(cx.theme().primary),
                                         )
                                     })
@@ -590,7 +588,7 @@ impl Inbox {
                                                 .flex_shrink_0()
                                                 .px_1p5()
                                                 .py_0p5()
-                                                .rounded_sm()
+                                                .rounded(cx.theme().radius)
                                                 .bg(cx.theme().muted)
                                                 .border_1()
                                                 .border_color(cx.theme().border)
@@ -1152,62 +1150,67 @@ impl Inbox {
             .min_w_0()
             .flex()
             .flex_col()
-            .p_4()
-            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
+                super::top_rail(cx)
                     .child(
                         self.titlebar_drag(
                             div()
                                 .id("search-inbox-header")
+                                .h_full()
+                                .flex()
+                                .items_center()
                                 .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::BOLD),
+                                .min_w_0(),
                             cx,
                         )
-                        .child("Search all chats"),
+                        .child(super::panel_label("Search all chats", cx)),
                     )
                     .child(self.close_button(cx)),
             )
             .child(
-                div().text_xs().text_color(muted).child(
-                    "Search message history across conversations. Filters: from:user, to:user, before:date, after:date. ↑/↓ select, Enter jumps.",
-                ),
-            )
-            .child(
-                Input::new(&self.tool_input)
-                    .id("search-inbox-query")
-                    .aria_label("Search all chats"),
-            )
-            .when(!status.is_empty(), |panel| {
-                panel.child(
-                    div()
-                        .id("search-inbox-status")
-                        .role(Role::Status)
-                        .test_support()
-                        .aria_label(status.clone())
-                        .text_xs()
-                        .text_color(if is_error { theme.danger } else { muted })
-                        .child(status),
-                )
-            })
-            .child(
                 div()
-                    .id("search-inbox-results")
                     .flex_1()
                     .min_h_0()
-                    .track_scroll(scroll)
-                    .overflow_y_scroll()
-                    .children(hits.iter().enumerate().map(|(i, hit)| {
-                        let conv_label = self
-                            .chat(&hit.conv_id)
-                            .map(|c| c.display_name(self.username.as_deref()))
-                            .unwrap_or_else(|| hit.conv_name.clone());
-                        let conv_id = hit.conv_id.clone();
-                        let msg_id = hit.msg_id;
+                    .flex()
+                    .flex_col()
+                    .p_4()
+                    .gap_2()
+                    .child(
+                        div().text_xs().text_color(muted).child(
+                            "Search message history across conversations. Filters: from:user, to:user, before:date, after:date. ↑/↓ select, Enter jumps.",
+                        ),
+                    )
+                    .child(
+                        Input::new(&self.tool_input)
+                            .id("search-inbox-query")
+                            .aria_label("Search all chats"),
+                    )
+                    .when(!status.is_empty(), |panel| {
+                        panel.child(
+                            div()
+                                .id("search-inbox-status")
+                                .role(Role::Status)
+                                .test_support()
+                                .aria_label(status.clone())
+                                .text_xs()
+                                .text_color(if is_error { theme.danger } else { muted })
+                                .child(status),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("search-inbox-results")
+                            .flex_1()
+                            .min_h_0()
+                            .track_scroll(scroll)
+                            .overflow_y_scroll()
+                            .children(hits.iter().enumerate().map(|(i, hit)| {
+                                let conv_label = self
+                                    .chat(&hit.conv_id)
+                                    .map(|c| c.display_name(self.username.as_deref()))
+                                    .unwrap_or_else(|| hit.conv_name.clone());
+                                let conv_id = hit.conv_id.clone();
+                                let msg_id = hit.msg_id;
                         div()
                             .id(("search-hit", i))
                             .role(Role::Button)
@@ -1263,6 +1266,7 @@ impl Inbox {
                                 .child("Type a word or phrase to search across all conversations."),
                         )
                     }),
+                ),
             )
     }
 }
@@ -1350,7 +1354,7 @@ mod tests {
             assert!(entity.read(cx).panel_is(PanelKind::Find));
             window.press("escape", cx);
             assert!(entity.read(cx).panel.is_none());
-            window.click("settings", cx);
+            window.click("kb-settings", cx);
             assert!(entity.read(cx).panel_is(PanelKind::Settings));
             assert_eq!(
                 window.find("Compact spacing").label(),

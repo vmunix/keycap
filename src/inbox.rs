@@ -75,7 +75,45 @@ fn panel_label(label: &str, cx: &App) -> Div {
         .child(label.to_ascii_uppercase())
 }
 
-const WIDE_KEYBIND_BAR: Pixels = px(880.);
+const WIDE_KEYBIND_BAR_REMS: f32 = 55.;
+pub(super) const TOP_RAIL_HEIGHT: Pixels = px(36.);
+
+pub(super) fn top_rail(cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .h(TOP_RAIL_HEIGHT)
+        .flex_shrink_0()
+        .px_3()
+        .bg(theme.title_bar)
+        .border_b_1()
+        .border_color(theme.title_bar_border)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+}
+
+pub(super) fn status_chip(text: impl Into<SharedString>, color: Option<Hsla>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let fg = color
+        .map(|c| Inbox::readable_accent(c, theme.is_dark()))
+        .unwrap_or(theme.muted_foreground);
+    let border = color.map(|c| c.opacity(0.4)).unwrap_or(theme.border);
+    div()
+        .flex_shrink_0()
+        .px_1p5()
+        .py(px(1.))
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(border)
+        .bg(theme.muted)
+        .font_family(theme.mono_font_family.clone())
+        .text_size(px(10.))
+        .line_height(px(12.))
+        .text_color(fg)
+        .child(text.into())
+}
 
 struct ContextMenuPopup {
     popup: Entity<component::menu::PopupMenu>,
@@ -593,15 +631,13 @@ impl Inbox {
         let theme = cx.theme();
         let drop_id = chat.id.clone();
         let name = chat.display_name(self.username.as_deref());
-        let subtitle = if matches!(
+        let offline = matches!(
             self.status,
             Status::Ready {
                 thread_offline: true
             }
-        ) && self.selected.as_ref() == Some(&chat.id)
-        {
-            format!("Cached · {}", chat.topic)
-        } else if !chat.headline.is_empty() && chat.headline != chat.topic {
+        ) && self.selected.as_ref() == Some(&chat.id);
+        let subtitle = if !chat.headline.is_empty() && chat.headline != chat.topic {
             if chat.topic.is_empty() {
                 chat.headline.clone()
             } else {
@@ -610,183 +646,235 @@ impl Inbox {
         } else {
             chat.topic.clone()
         };
-        let title = self
-            .titlebar_drag(div().id("thread").flex_1().min_w_0().mr_2(), cx)
-            .test_support()
-            .aria_label(name.clone())
-            .child(
-                div()
-                    .truncate()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .when(!subtitle.is_empty(), |title| {
-                title.child(
+        let is_channel = chat.kind == crate::chat::ChatKind::Channel;
+        let heading = {
+            let mut row = div()
+                .flex()
+                .items_baseline()
+                .gap_1p5()
+                .min_w_0()
+                .overflow_hidden();
+            if is_channel && let Some((team, channel)) = name.split_once(" #") {
+                row = row
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(relative(0.65))
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("#{channel}")),
+                    )
+                    .child(metadata(cx).min_w_0().truncate().child(team.to_owned()));
+            } else {
+                row = row.child(
                     div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name.clone()),
+                );
+            }
+            row.when(!subtitle.is_empty(), |row| {
+                row.child(metadata(cx).flex_shrink_0().child("·")).child(
+                    div()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .truncate()
-                        .child(subtitle),
+                        .child(subtitle.clone()),
                 )
-            });
+            })
+        };
+        let title_hint = if subtitle.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} · {subtitle}")
+        };
+        let title = self
+            .titlebar_drag(
+                div()
+                    .id("thread")
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .mr_1(),
+                cx,
+            )
+            .test_support()
+            .aria_label(name)
+            .tooltip(move |window, cx| {
+                component::tooltip::Tooltip::new(title_hint.clone()).build(window, cx)
+            })
+            .child(heading);
+        let quiet = self.settings.quiet.contains(&chat.id);
+        let channel_repo = self.settings.repository_for(&chat.id);
+        let show_repo_chip = is_channel
+            && !channel_repo.is_empty()
+            && !show_header_find
+            && !(self.detail.open && !detail_overlay);
         div()
             .on_drop(cx.listener(move |s, files: &ExternalPaths, _, cx| {
                 s.stage_files(&drop_id, files.paths().to_vec(), cx)
             }))
+            .relative()
             .flex_1()
             .min_w_0()
+            .h_full()
             .flex()
-            .flex_col()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(title)
-                    .gap_1()
-                    .when(!self.settings.keybind_bar, |row| {
-                        row.child(self.link_telemetry(cx))
-                    })
-                    .when(
-                        self.selected.as_ref() == Some(&chat.id) && self.timeline.next.is_some(),
-                        |row| {
-                            row.child(
-                                Button::new("older")
-                                    .ghost()
-                                    .small()
-                                    .label(if self.timeline.loading_older {
-                                        "Loading…"
-                                    } else if self.timeline.older_error {
-                                        "Retry older"
-                                    } else {
-                                        "Older"
-                                    })
-                                    .on_click(cx.listener(|inbox, _, _, cx| inbox.older(cx))),
-                            )
-                        },
-                    )
-                    .when(show_header_find, |row| {
-                        row.child(
-                            Button::new("find-message")
-                                .ghost()
-                                .small()
-                                .label(if cfg!(target_os = "macos") {
-                                    "Find  ⌘F"
-                                } else {
-                                    "Find  Ctrl+F"
-                                })
-                                .tooltip("Find messages in this chat")
-                                .on_click(cx.listener(|inbox, _, window, cx| {
-                                    inbox.show_panel(PanelKind::Find, window, cx)
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("toggle-details")
-                            .ghost()
-                            .small()
-                            .selected(self.detail.open)
-                            .label("Inspector")
-                            .tooltip(if cfg!(target_os = "macos") {
-                                "Channel details and settings  ⌘."
-                            } else {
-                                "Channel details and settings  Ctrl+."
-                            })
-                            .on_click(
-                                cx.listener(|inbox, _, window, cx| {
-                                    inbox.toggle_details(window, cx)
-                                }),
-                            ),
-                    ),
-            )
-            .when(
-                self.panel_is(PanelKind::Find) && self.showing_thread(cx),
-                |v| v.child(self.find_bar(chat, cx)),
-            )
-            .child(
-                div()
-                    .relative()
                     .flex_1()
-                    .min_h_0()
+                    .min_w_0()
+                    .h_full()
                     .flex()
+                    .flex_col()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .when_some(self.notice(Some(chat)), |view, text| {
-                                view.child(
-                                    div()
-                                        .px_4()
-                                        .pt_2()
-                                        .text_color(theme.muted_foreground)
-                                        .child(text),
+                        top_rail(cx)
+                            .child(title)
+                            .when(offline, |row| {
+                                row.child(status_chip("CACHED", Some(theme.warning), cx))
+                            })
+                            .when(chat.muted, |row| row.child(status_chip("MUTED", None, cx)))
+                            .when(quiet, |row| row.child(status_chip("QUIET", None, cx)))
+                            .when(show_repo_chip, |row| {
+                                row.child(
+                                    status_chip(channel_repo.to_owned(), None, cx)
+                                        .max_w(px(140.))
+                                        .truncate(),
+                                )
+                            })
+                            .when(!self.settings.keybind_bar, |row| {
+                                row.child(self.link_telemetry(cx))
+                            })
+                            .when(
+                                self.selected.as_ref() == Some(&chat.id)
+                                    && self.timeline.next.is_some(),
+                                |row| {
+                                    row.child(
+                                        Button::new("older")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if self.timeline.loading_older {
+                                                "Loading…"
+                                            } else if self.timeline.older_error {
+                                                "Retry older"
+                                            } else {
+                                                "Older"
+                                            })
+                                            .on_click(
+                                                cx.listener(|inbox, _, _, cx| inbox.older(cx)),
+                                            ),
+                                    )
+                                },
+                            )
+                            .when(show_header_find, |row| {
+                                row.child(
+                                    Button::new("find-message")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if cfg!(target_os = "macos") {
+                                            "Find  ⌘F"
+                                        } else {
+                                            "Find  Ctrl+F"
+                                        })
+                                        .tooltip("Find messages in this chat")
+                                        .on_click(cx.listener(|inbox, _, window, cx| {
+                                            inbox.show_panel(PanelKind::Find, window, cx)
+                                        })),
                                 )
                             })
                             .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(self.message_list(chat, cx))
-                                    .when(
-                                        self.selected.as_ref() == Some(&chat.id)
-                                            && !self.history.is_following_tail(),
-                                        |pane| {
-                                            let pill_right = if detail_overlay && self.detail.open {
-                                                detail::WIDTH + px(16.)
-                                            } else {
-                                                px(20.)
-                                            };
-                                            pane.child(
-                                                div()
-                                                    .occlude()
-                                                    .absolute()
-                                                    .right(pill_right)
-                                                    .bottom_3()
-                                                    .overflow_hidden()
-                                                    .rounded_full()
-                                                    .bg(theme.popover)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .when(theme.shadow, |el| el.shadow_md())
-                                                    .child(
-                                                        Button::new("latest")
-                                                            .small()
-                                                            .ghost()
-                                                            .rounded(px(9999.))
-                                                            .label("↓ Latest")
-                                                            .accessibility_label("Jump to latest")
-                                                            .tooltip("Jump to latest")
-                                                            .on_click(cx.listener(
-                                                                |s, _, _, cx| s.jump_latest(cx),
-                                                            )),
-                                                    ),
-                                            )
-                                        },
-                                    ),
-                            )
-                            .when(self.selected.as_ref() == Some(&chat.id), |view| {
-                                view.children(
-                                    self.drafts
-                                        .get(&chat.id)
-                                        .map(|draft| self.composer(chat, draft, window, cx)),
-                                )
-                            }),
+                                Button::new("toggle-details")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.detail.open)
+                                    .label("Inspector")
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        "Channel details and settings  ⌘."
+                                    } else {
+                                        "Channel details and settings  Ctrl+."
+                                    })
+                                    .on_click(cx.listener(|inbox, _, window, cx| {
+                                        inbox.toggle_details(window, cx)
+                                    })),
+                            ),
                     )
-                    .when(self.detail.open, |row| {
-                        row.child(self.detail_pane(chat, detail_overlay, cx))
+                    .when(
+                        self.panel_is(PanelKind::Find) && self.showing_thread(cx),
+                        |v| v.child(self.find_bar(chat, cx)),
+                    )
+                    .when_some(self.notice(Some(chat)), |view, text| {
+                        view.child(
+                            div()
+                                .px_4()
+                                .pt_2()
+                                .text_color(theme.muted_foreground)
+                                .child(text),
+                        )
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.message_list(chat, cx))
+                            .when(
+                                self.selected.as_ref() == Some(&chat.id)
+                                    && !self.history.is_following_tail(),
+                                |pane| {
+                                    let pill_right = if detail_overlay && self.detail.open {
+                                        detail::WIDTH + px(16.)
+                                    } else {
+                                        px(20.)
+                                    };
+                                    pane.child(
+                                        div()
+                                            .occlude()
+                                            .absolute()
+                                            .right(pill_right)
+                                            .bottom_3()
+                                            .overflow_hidden()
+                                            .rounded(theme.radius)
+                                            .bg(theme.popover)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .when(theme.shadow, |el| el.shadow_md())
+                                            .child(
+                                                Button::new("latest")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .rounded(theme.radius)
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .label("↓ LATEST")
+                                                    .accessibility_label("Jump to latest")
+                                                    .tooltip("Jump to latest")
+                                                    .on_click(
+                                                        cx.listener(|s, _, _, cx| {
+                                                            s.jump_latest(cx)
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                },
+                            ),
+                    )
+                    .when(self.selected.as_ref() == Some(&chat.id), |view| {
+                        view.children(
+                            self.drafts
+                                .get(&chat.id)
+                                .map(|draft| self.composer(chat, draft, window, cx)),
+                        )
                     }),
             )
+            .when(self.detail.open, |row| {
+                row.child(self.detail_pane(chat, detail_overlay, cx))
+            })
     }
 
     fn link_telemetry(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -851,10 +939,16 @@ impl Inbox {
             .child(div().line_height(px(11.)).child(display))
     }
 
-    fn keybind_bar(&self, viewport_width: Pixels, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn keybind_bar(
+        &self,
+        viewport_width: Pixels,
+        rem: Pixels,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let mac = cfg!(target_os = "macos");
-        let wide = viewport_width >= WIDE_KEYBIND_BAR;
+        let wide = viewport_width >= rem * WIDE_KEYBIND_BAR_REMS;
+        let extra_wide = viewport_width >= rem * 64.;
         let attention_count = self.attention.count(&self.chats);
         let needs_me_label = if attention_count > 99 {
             "NEEDS ME (99+)".to_owned()
@@ -864,9 +958,43 @@ impl Inbox {
             "NEEDS ME".to_owned()
         };
         let key_fg = Self::readable_accent(theme.primary, theme.is_dark());
+        let mode_tab =
+            |id: &'static str,
+             label: String,
+             active: bool,
+             shortcut: &'static str,
+             on_click: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                let hint = format!("{label} · {shortcut}");
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .aria_selected(active)
+                    .test_support()
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(theme.radius)
+                    .when(active, |el| {
+                        el.bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |el| {
+                        el.text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.muted).text_color(theme.foreground))
+                    })
+                    .tooltip(move |window, cx| {
+                        component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |s, _, window, cx| on_click(s, window, cx)))
+                    .child(label)
+            };
         let item = |id: &'static str,
                     key: &'static str,
                     label: String,
+                    active: bool,
                     on_click: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             div()
                 .id(id)
@@ -878,6 +1006,7 @@ impl Inbox {
                 .px_1p5()
                 .py_0p5()
                 .rounded(theme.radius)
+                .when(active, |el| el.bg(theme.accent))
                 .hover(|s| s.bg(theme.muted))
                 .flex()
                 .items_center()
@@ -889,68 +1018,180 @@ impl Inbox {
                         .text_color(key_fg)
                         .child(key),
                 )
+                .child(
+                    div()
+                        .text_color(if active {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(label),
+                )
+        };
+        let hint = |key: &'static str, label: &'static str| {
+            div()
+                .flex_shrink_0()
+                .px_1()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(key_fg)
+                        .child(key),
+                )
                 .child(div().text_color(theme.muted_foreground).child(label))
         };
-        div()
+        let sep = || div().w(px(1.)).h(px(12.)).flex_shrink_0().bg(theme.border);
+        let panel_kind = self.panel.as_ref().map(Panel::kind);
+        let in_chat = matches!(panel_kind, None | Some(PanelKind::Find));
+        let active_target = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.drafts.get(id))
+            .is_some_and(|d| d.target.is_some());
+        let loading_media = self.media.loading();
+
+        let mut bar = div()
             .id("keybind-bar")
             .test_support()
             .h(px(26.))
             .flex_shrink_0()
-            .px_3()
+            .px_2p5()
             .bg(theme.status_bar)
             .border_t_1()
             .border_color(theme.status_bar_border)
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1p5()
             .font_family(theme.mono_font_family.clone())
             .text_size(px(11.))
-            .child(item(
-                "kb-switch",
-                if mac { "⌘K" } else { "^K" },
-                "SWITCH".into(),
-                |_, window, cx| window.dispatch_action(Box::new(crate::FindChat), cx),
+            .child(mode_tab(
+                "kb-chat",
+                "CHAT".into(),
+                in_chat,
+                "Esc",
+                |s, window, cx| s.close_panel(window, cx),
             ))
-            .child(item(
+            .child(mode_tab(
                 "kb-needs-me",
-                if mac { "⇧⌘I" } else { "^⇧I" },
                 needs_me_label,
+                panel_kind == Some(PanelKind::Attention),
+                if mac { "⇧⌘I" } else { "^⇧I" },
                 |s, window, cx| s.show_panel(PanelKind::Attention, window, cx),
             ))
             .when(wide, |bar| {
-                bar.child(item(
-                    "kb-find",
-                    if mac { "⌘F" } else { "^F" },
-                    "FIND".into(),
-                    |s, window, cx| s.show_panel(PanelKind::Find, window, cx),
-                ))
-                .child(item(
+                bar.child(mode_tab(
                     "kb-search",
-                    if mac { "⇧⌘F" } else { "^⇧F" },
                     "SEARCH".into(),
+                    panel_kind == Some(PanelKind::SearchInbox),
+                    if mac { "⇧⌘F" } else { "^⇧F" },
                     |s, window, cx| s.show_panel(PanelKind::SearchInbox, window, cx),
                 ))
             })
-            .child(item(
-                "kb-details",
-                if mac { "⌘." } else { "^." },
-                "INSPECTOR".into(),
-                |s, window, cx| s.toggle_details(window, cx),
-            ))
-            .child(item(
-                "kb-commands",
-                if mac { "⇧⌘P" } else { "^⇧P" },
-                "COMMANDS".into(),
-                |s, window, cx| s.show_panel(PanelKind::Commands, window, cx),
-            ))
-            .child(item(
+            .child(mode_tab(
                 "kb-settings",
+                "PREFS".into(),
+                panel_kind == Some(PanelKind::Settings),
                 if mac { "⌘," } else { "^," },
-                "SETTINGS".into(),
                 |s, window, cx| s.show_panel(PanelKind::Settings, window, cx),
             ))
-            .child(div().flex_1().min_w_0())
+            .child(sep());
+
+        bar =
+            match panel_kind {
+                Some(PanelKind::Find) => bar
+                    .child(hint("⏎", "NEXT"))
+                    .child(hint("⇧⏎", "PREV"))
+                    .child(item(
+                        "kb-close-find",
+                        "ESC",
+                        "CLOSE".into(),
+                        false,
+                        |s, w, cx| s.close_panel(w, cx),
+                    )),
+                Some(PanelKind::Attention) => bar
+                    .child(hint("↑↓", "MOVE"))
+                    .child(hint("⏎", "OPEN"))
+                    .child(hint("D", "DONE"))
+                    .child(item(
+                        "kb-close-panel",
+                        "ESC",
+                        "CHAT".into(),
+                        false,
+                        |s, w, cx| s.close_panel(w, cx),
+                    )),
+                Some(PanelKind::SearchInbox) => bar
+                    .child(hint("↑↓", "MOVE"))
+                    .child(hint("⏎", "JUMP"))
+                    .child(item(
+                        "kb-close-panel",
+                        "ESC",
+                        "CHAT".into(),
+                        false,
+                        |s, w, cx| s.close_panel(w, cx),
+                    )),
+                Some(PanelKind::Commands) => bar
+                    .child(hint("↑↓", "MOVE"))
+                    .child(hint("⏎", "RUN"))
+                    .child(item(
+                        "kb-close-panel",
+                        "ESC",
+                        "CLOSE".into(),
+                        false,
+                        |s, w, cx| s.close_panel(w, cx),
+                    )),
+                Some(PanelKind::Settings | PanelKind::Feeds | PanelKind::Sections) => bar.child(
+                    item("kb-close-panel", "ESC", "CHAT".into(), false, |s, w, cx| {
+                        s.close_panel(w, cx)
+                    }),
+                ),
+                None => bar
+                    .child(item(
+                        "kb-switch",
+                        if mac { "⌘K" } else { "^K" },
+                        "SWITCH".into(),
+                        false,
+                        |_, window, cx| window.dispatch_action(Box::new(crate::FindChat), cx),
+                    ))
+                    .when(wide, |bar| {
+                        bar.child(item(
+                            "kb-find",
+                            if mac { "⌘F" } else { "^F" },
+                            "FIND".into(),
+                            false,
+                            |s, window, cx| s.show_panel(PanelKind::Find, window, cx),
+                        ))
+                    })
+                    .child(item(
+                        "kb-details",
+                        if mac { "⌘." } else { "^." },
+                        "INSPECTOR".into(),
+                        self.detail.open,
+                        |s, window, cx| s.toggle_details(window, cx),
+                    ))
+                    .child(item(
+                        "kb-commands",
+                        if mac { "⇧⌘P" } else { "^⇧P" },
+                        "COMMANDS".into(),
+                        false,
+                        |s, window, cx| s.show_panel(PanelKind::Commands, window, cx),
+                    ))
+                    .when(active_target && extra_wide, |bar| {
+                        bar.child(hint("ESC", "CANCEL"))
+                    }),
+            };
+
+        bar.child(div().flex_1().min_w_0())
+            .when(loading_media > 0, |bar| {
+                bar.child(status_chip(
+                    format!("MEDIA {loading_media}/{}", media::MAX_MEDIA_LOADS),
+                    Some(theme.info),
+                    cx,
+                ))
+            })
             .child(self.link_telemetry(cx))
     }
 
@@ -1114,10 +1355,11 @@ impl Render for Inbox {
                 cx.listener(|inbox, _: &PreviousChat, window, cx| inbox.step(true, window, cx)),
             );
         let viewport_width = window.viewport_size().width;
+        let rem = window.rem_size();
         // Keep at least 22 rem for messages and the composer when docking Inspector.
-        let detail_overlay =
-            viewport_width - sidebar_width - detail::WIDTH < window.rem_size() * 22.;
-        let show_header_find = !self.settings.keybind_bar || viewport_width < WIDE_KEYBIND_BAR;
+        let detail_overlay = viewport_width - sidebar_width - detail::WIDTH < rem * 22.;
+        let show_header_find =
+            !self.settings.keybind_bar || viewport_width < rem * WIDE_KEYBIND_BAR_REMS;
         let content = match self.panel {
             Some(Panel::Attention) => view_panel.child(self.attention_panel(cx)),
             Some(Panel::SearchInbox { .. }) => view_panel.child(self.search_inbox_panel(cx)),
@@ -1137,12 +1379,7 @@ impl Render for Inbox {
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .when(cfg!(target_os = "macos"), |el| {
-                            el.child(self.titlebar_drag(
-                                div().id("empty-titlebar").h(px(36.)).flex_shrink_0(),
-                                cx,
-                            ))
-                        })
+                        .child(self.titlebar_drag(top_rail(cx).id("empty-titlebar"), cx))
                         .child(
                             div()
                                 .flex_1()
@@ -1176,7 +1413,7 @@ impl Render for Inbox {
             })
             .child(view.min_h_0().flex_1())
             .when(self.settings.keybind_bar, |root| {
-                root.child(self.keybind_bar(viewport_width, cx))
+                root.child(self.keybind_bar(viewport_width, rem, cx))
             })
             .children(self.picker_view(cx))
             .when_some(self.context_menu.as_ref(), |root, menu| {
@@ -1393,11 +1630,29 @@ mod tests {
                 Some("PREVIEW: Offline preview · Sample chats")
             );
             assert!(window.try_find("keybind-bar").is_some());
+            // Sidebar omits controls that live in the bottom mode/keybind rail.
+            assert!(window.try_find("commands").is_none());
+            assert!(window.try_find("settings").is_none());
+            assert!(window.try_find("needs-me").is_none());
+            assert!(window.try_find("kb-chat").is_some());
+            // Context-sensitive hints adapt when entering Find or Needs me.
+            window.click("kb-find", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("kb-close-find").is_some());
+            window.click("kb-close-find", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("kb-close-find").is_none());
+            window.click("kb-needs-me", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("kb-close-panel").is_some());
+            window.click("kb-chat", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("thread").is_some());
             // Clicking INSPECTOR in the keybind bar toggles the detail pane.
             window.click("kb-details", cx);
             window.render_frame(cx);
             assert!(window.try_find("detail-pane").is_some());
-            // Clicking SETTINGS opens Preferences and Code blocks remains visible above fold.
+            // Clicking PREFS opens Preferences and Code blocks remains visible above fold.
             window.click("kb-settings", cx);
             window.render_frame(cx);
             assert!(window.find("Code blocks").visible());
@@ -1437,10 +1692,13 @@ mod tests {
             assert_eq!(theme.radius, px(2.));
             assert_eq!(theme.radius_lg, px(3.));
             assert!(!theme.shadow);
-            // Toggling Shortcut bar hides the footer cleanly and moves telemetry to thread header.
+            // Toggling Shortcut bar hides the footer cleanly, restores sidebar controls, and moves telemetry to thread header.
             window.click("Shortcut bar", cx);
             window.render_frame(cx);
             assert!(window.try_find("keybind-bar").is_none());
+            assert!(window.try_find("commands").is_some());
+            assert!(window.try_find("settings").is_some());
+            assert!(window.try_find("needs-me").is_some());
             window.click("close-panel", cx);
             window.render_frame(cx);
             assert_eq!(
@@ -1594,6 +1852,63 @@ mod tests {
             assert!(entity.read(cx).settings.bots.contains("maya"));
             assert!(window.try_find("detail-bot-maya").is_some());
             assert!(window.try_find("popup-menu").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn instrument_chrome_fits_narrow_and_scaled_viewports(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(880.), px(520.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[0].name = "super-long-organization-name #extremely-long-channel-title".into();
+                chats[0].topic = "A very long channel topic that must truncate cleanly".into();
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.selected = Some("api".into());
+                inbox.settings.repository = "organization/very-long-repository-name".into();
+                inbox.detail.open = true;
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        // Check 100% scale at 880px and 120% scale at 880px and 720px.
+        for (width, scale) in [(880., 16.), (880., 19.2), (720., 19.2)] {
+            cx.simulate_window_resize(window.into(), size(px(width), px(440.)));
+            cx.update_window(window.into(), |_, w, cx| {
+                gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(scale));
+                w.render_frame(cx);
+                let telemetry = w.find("link-telemetry").bounds();
+                assert!(
+                    telemetry.right() <= px(width),
+                    "telemetry clipped at {width}px (rem={scale}): {telemetry:?}"
+                );
+                let bar = w.find("keybind-bar").bounds();
+                assert!(telemetry.right() <= bar.right());
+                let details_btn = w.find("toggle-details").bounds();
+                assert!(details_btn.right() <= px(width));
+                let thread = w.find("thread").bounds();
+                assert_eq!(thread.size.height, super::TOP_RAIL_HEIGHT - px(1.));
+            })
+            .unwrap();
+        }
+        // Docked Inspector shares the same top rail baseline at wide width.
+        cx.simulate_window_resize(window.into(), size(px(1100.), px(620.)));
+        cx.update_window(window.into(), |_, w, cx| {
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(16.));
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("detail-pane").bounds().top(),
+                w.find("sidebar").bounds().top()
+            );
+            assert_eq!(
+                w.find("thread").bounds().bottom(),
+                w.find("sidebar-brand").bounds().bottom()
+            );
+            let _ = &entity;
         })
         .unwrap();
     }

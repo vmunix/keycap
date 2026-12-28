@@ -319,7 +319,7 @@ mod tests {
 
             assert!(window.try_find("format").is_none());
             for enabled in [false, true] {
-                window.click("settings", cx);
+                window.click("kb-settings", cx);
                 window.click("Code blocks", cx);
                 window.click("close-panel", cx);
                 assert_eq!(window.try_find("copy").is_some(), enabled);

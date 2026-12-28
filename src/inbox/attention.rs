@@ -732,36 +732,18 @@ impl Inbox {
         let items = self.attention_items();
         let selected = self.attention_selected_index(&items);
         let muted = cx.theme().muted_foreground;
-        let mut panel = div()
+        let mut body = div()
             .flex_1()
-            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .p_4()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        self.titlebar_drag(
-                            div()
-                                .id("attention-header")
-                                .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::BOLD),
-                            cx,
-                        )
-                        .child(format!("Needs me · {}", items.len())),
-                    )
-                    .child(self.close_button(cx)),
-            )
             .child(div().text_sm().text_color(muted).child(
                 "Unread mentions, replies and messages from people in quiet feeds. ↑/↓ select, Enter opens, d marks done without marking read.",
             ));
         if state.read_only || state.save_failed {
-            panel = panel.child(
+            body = body.child(
                 div()
                     .text_color(cx.theme().danger)
                     .child("Could not save Needs me. Changes are temporary."),
@@ -789,94 +771,118 @@ impl Inbox {
             None
         };
         if let Some(text) = status {
-            panel = panel.child(div().text_sm().text_color(muted).child(text));
+            body = body.child(div().text_sm().text_color(muted).child(text));
         }
+        let header = super::top_rail(cx)
+            .child(
+                self.titlebar_drag(
+                    div()
+                        .id("attention-header")
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0(),
+                    cx,
+                )
+                .child(super::panel_label(
+                    &format!("Needs me · {}", items.len()),
+                    cx,
+                )),
+            )
+            .child(self.close_button(cx));
+        let shell = div().flex_1().min_w_0().flex().flex_col().child(header);
         if items.is_empty() {
-            return panel;
+            return shell.child(body);
         }
-        panel.child(
-            uniform_list(
-                "attention-list",
-                items.len(),
-                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
-                    let start = range.start;
-                    items[range]
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(offset, (_, id, key, name))| {
-                            let row_index = start + offset;
-                            let hit = s.attention.index.get(id)?.pending.get(key)?;
-                            let reason = match hit.reason {
-                                Reason::Mention => "Mention",
-                                Reason::Reply => "Reply to you",
-                                Reason::Feed => "Person in a quiet feed",
-                            };
-                            let id = id.clone();
-                            let open = id.clone();
-                            let key = *key;
-                            let preview = if hit.summary.is_empty() {
-                                format!("Message #{key}")
-                            } else {
-                                hit.summary.clone()
-                            };
-                            let time = if matches!(s.status, Status::Preview) {
-                                "Today".to_owned()
-                            } else {
-                                jiff::Timestamp::from_millisecond(hit.time)
-                                    .map(|t| {
-                                        t.to_zoned_datetime(jiff::tz::TimeZone::system())
-                                            .strftime("%b %d · %H:%M")
-                                            .to_string()
-                                    })
-                                    .unwrap_or_default()
-                            };
-                            let is_selected = selected == Some(row_index);
-                            Some(
-                                div()
-                                    .id(("attention-item", row_index))
-                                    .test_support()
-                                    .aria_selected(is_selected)
-                                    .h(px(96.))
-                                    .px_2()
-                                    .rounded(cx.theme().radius)
-                                    .when(is_selected, |row| row.bg(cx.theme().accent))
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .border_b_1()
-                                    .border_color(cx.theme().border)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .truncate()
-                                                    .child(format!("{reason} · {time}")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(name.clone()),
-                                            )
-                                            .child(div().truncate().child(preview)),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("open-{id}-{key}")))
+        shell.child(
+            body.child(
+                uniform_list(
+                    "attention-list",
+                    items.len(),
+                    cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                        let start = range.start;
+                        items[range]
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(offset, (_, id, key, name))| {
+                                let row_index = start + offset;
+                                let hit = s.attention.index.get(id)?.pending.get(key)?;
+                                let reason = match hit.reason {
+                                    Reason::Mention => "Mention",
+                                    Reason::Reply => "Reply to you",
+                                    Reason::Feed => "Person in a quiet feed",
+                                };
+                                let id = id.clone();
+                                let open = id.clone();
+                                let key = *key;
+                                let preview = if hit.summary.is_empty() {
+                                    format!("Message #{key}")
+                                } else {
+                                    hit.summary.clone()
+                                };
+                                let time = if matches!(s.status, Status::Preview) {
+                                    "Today".to_owned()
+                                } else {
+                                    jiff::Timestamp::from_millisecond(hit.time)
+                                        .map(|t| {
+                                            t.to_zoned_datetime(jiff::tz::TimeZone::system())
+                                                .strftime("%b %d · %H:%M")
+                                                .to_string()
+                                        })
+                                        .unwrap_or_default()
+                                };
+                                let is_selected = selected == Some(row_index);
+                                Some(
+                                    div()
+                                        .id(("attention-item", row_index))
+                                        .test_support()
+                                        .aria_selected(is_selected)
+                                        .h(px(96.))
+                                        .px_2()
+                                        .rounded(cx.theme().radius)
+                                        .when(is_selected, |row| row.bg(cx.theme().accent))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .border_b_1()
+                                        .border_color(cx.theme().border)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .truncate()
+                                                        .child(format!("{reason} · {time}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(name.clone()),
+                                                )
+                                                .child(div().truncate().child(preview)),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "open-{id}-{key}"
+                                            )))
                                             .small()
                                             .label("View")
                                             .on_click(cx.listener(move |s, _, w, cx| {
                                                 s.show_hit(open.clone(), key, w, cx)
                                             })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("done-{id}-{key}")))
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "done-{id}-{key}"
+                                            )))
                                             .ghost()
                                             .small()
                                             .label("Done")
@@ -888,15 +894,16 @@ impl Inbox {
                                                     cx.notify();
                                                 }
                                             })),
-                                    ),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(&state.scroll)
-            .flex_1()
-            .min_h_0(),
+                                        ),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&state.scroll)
+                .flex_1()
+                .min_h_0(),
+            ),
         )
     }
 }

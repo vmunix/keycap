@@ -149,10 +149,10 @@ impl Inbox {
                     div()
                         .flex_none()
                         .h_full()
-                        .w(px(if engaged { 3. } else { 1. }))
+                        .w(px(if engaged { 2. } else { 1. }))
                         .ml(px(if engaged { -1. } else { 0. }))
                         .bg(if engaged {
-                            cx.theme().muted_foreground
+                            cx.theme().primary
                         } else {
                             cx.theme().sidebar_border
                         })
@@ -280,32 +280,39 @@ impl Inbox {
         let name = chat.display_name(self.username.as_deref());
         let pinned = self.settings.pins.contains(&id);
         let target = id.clone();
-        let pin = Button::new(SharedString::from(format!("pin-{id}")))
-            .ghost()
-            .xsmall()
-            .compact()
-            .tab_stop(false)
-            .icon(
-                Icon::new(if pinned {
-                    IconName::StarFill
-                } else {
-                    IconName::Star
-                })
-                .text_color(if pinned {
-                    theme.warning
-                } else {
-                    theme.muted_foreground
-                }),
-            )
-            .tooltip(if pinned {
-                "Unpin conversation"
-            } else {
-                "Pin conversation"
+        let pin = div()
+            .flex_shrink_0()
+            .when(!pinned, |el| {
+                el.opacity(0.).group_hover("sidebar-row", |s| s.opacity(1.))
             })
-            .on_click(cx.listener(move |s, _, _, cx| {
-                cx.stop_propagation();
-                s.toggle_pin(&target, cx);
-            }));
+            .child(
+                Button::new(SharedString::from(format!("pin-{id}")))
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .tab_stop(false)
+                    .icon(
+                        Icon::new(if pinned {
+                            IconName::StarFill
+                        } else {
+                            IconName::Star
+                        })
+                        .text_color(if pinned {
+                            theme.warning
+                        } else {
+                            theme.muted_foreground
+                        }),
+                    )
+                    .tooltip(if pinned {
+                        "Unpin conversation"
+                    } else {
+                        "Pin conversation"
+                    })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.stop_propagation();
+                        s.toggle_pin(&target, cx);
+                    })),
+            );
         let last = chat
             .messages
             .last()
@@ -377,6 +384,7 @@ impl Inbox {
         let menu_dm_user = single_dm_user;
         div()
             .id(id.clone())
+            .group("sidebar-row")
             .role(Role::Button)
             .aria_label(name)
             .aria_selected(active)
@@ -388,16 +396,14 @@ impl Inbox {
             .gap(px(if compact { 0. } else { 1. }))
             .px_3()
             .py(px(if compact { 2. } else { 4. }))
-            .rounded(theme.radius)
             .when(active, |row| {
                 row.bg(theme.sidebar_accent).child(
                     div()
                         .absolute()
                         .left_0()
-                        .top_2()
-                        .bottom_2()
-                        .w(px(3.))
-                        .rounded_full()
+                        .top_0p5()
+                        .bottom_0p5()
+                        .w(px(2.))
                         .bg(theme.primary),
                 )
             })
@@ -409,16 +415,23 @@ impl Inbox {
                     .items_center()
                     .gap_2()
                     .when(self.settings.signals_unread(chat), |row| {
-                        row.child(div().size_2().flex_shrink_0().rounded_full().bg(theme.info))
+                        row.child(
+                            div()
+                                .size(px(6.))
+                                .flex_shrink_0()
+                                .rounded(theme.radius)
+                                .bg(theme.info),
+                        )
                     })
                     .when_some(dm_initials, |row, initials| {
                         row.child(
                             div()
                                 .size(px(18.))
                                 .flex_shrink_0()
-                                .rounded_full()
+                                .rounded(theme.radius)
                                 .bg(theme.muted)
                                 .text_color(theme.muted_foreground)
+                                .font_family(theme.mono_font_family.clone())
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .flex()
@@ -455,8 +468,11 @@ impl Inbox {
                                 .test_support()
                                 .flex_shrink_0()
                                 .px_1p5()
-                                .rounded_full()
-                                .text_xs()
+                                .py(px(1.))
+                                .rounded(theme.radius)
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(10.))
+                                .line_height(px(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .bg(theme.primary)
                                 .text_color(theme.primary_foreground)
@@ -586,7 +602,7 @@ impl Inbox {
     }
 
     fn chat_lists(&self, chats: Vec<usize>, active: Option<usize>, cx: &Context<Self>) -> Div {
-        let lists = div().flex_1().min_h_0().flex().flex_col().px_2();
+        let lists = div().flex_1().min_h_0().flex().flex_col();
         let combined = self.settings.grouping == Grouping::Combined;
         let mut panes: [Vec<Row>; 3] = Default::default();
         // Filtering preserves the section order established by Settings::arrange.
@@ -716,7 +732,7 @@ impl Inbox {
         let mut split =
             v_resizable(id).with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
                 let engaged = handle.state() != gpui_kit::base::ResizeHandleState::Idle;
-                let color = cx.theme().muted_foreground;
+                let theme = cx.theme();
                 Some(
                     div()
                         .flex_none()
@@ -724,21 +740,21 @@ impl Inbox {
                         .justify_center()
                         .w_full()
                         .h(px(1.))
-                        .bg(color.opacity(if engaged { 0.8 } else { 0.45 }))
+                        .bg(if engaged {
+                            theme.primary
+                        } else {
+                            theme.sidebar_border
+                        })
                         .child(
                             div()
                                 .id("sidebar-grip")
                                 .test_support()
                                 .flex_none()
-                                .mt(px(-2.))
+                                .mt(px(-1.5))
                                 .w(px(if engaged { 52. } else { 36. }))
-                                .h(px(5.))
-                                .rounded_full()
-                                .bg(if engaged {
-                                    cx.theme().foreground
-                                } else {
-                                    color
-                                }),
+                                .h(px(4.))
+                                .rounded(theme.radius)
+                                .bg(if engaged { theme.primary } else { theme.border }),
                         )
                         .into_any_element(),
                 )
@@ -817,7 +833,7 @@ impl Inbox {
         static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
             std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, crate::ICON.to_vec()))
         });
-        let logo = img(LOGO.clone()).size_6().rounded_md();
+        let logo = img(LOGO.clone()).size_5().rounded(theme.radius);
         let search = Input::new(&self.search)
             .id("search")
             .aria_label("Filter conversations by name")
@@ -832,97 +848,100 @@ impl Inbox {
             .flex_col()
             .bg(theme.sidebar)
             .child(
-                div()
-                    .px_3()
-                    .pt_1p5()
-                    .pb_1()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
+                top_rail(cx)
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .child(
-                                self.titlebar_drag(
-                                    div()
-                                        .id("sidebar-brand")
-                                        .when(mac_inset, |el| el.pl(px(70.)))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2(),
-                                    cx,
-                                )
-                                .child(logo)
-                                .when(!mac_inset || !compact, |row| {
-                                    row.child(div().truncate().child("Keycap"))
-                                }),
-                            )
-                            .child(
-                                Button::new("commands")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::SquareTerminal)
-                                    .accessibility_label("Commands")
-                                    .tooltip(if cfg!(target_os = "macos") {
-                                        "Commands · ⇧⌘P"
-                                    } else {
-                                        "Commands · Ctrl+Shift+P"
-                                    })
-                                    .on_click(cx.listener(|inbox, _, window, cx| {
-                                        inbox.show_panel(PanelKind::Commands, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("settings")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Settings)
-                                    .accessibility_label("Preferences")
-                                    .tooltip(if cfg!(target_os = "macos") {
-                                        "Preferences · ⌘,"
-                                    } else {
-                                        "Preferences · Ctrl+,"
-                                    })
-                                    .on_click(cx.listener(|inbox, _, window, cx| {
-                                        inbox.show_panel(PanelKind::Settings, window, cx)
-                                    })),
-                            ),
+                        self.titlebar_drag(
+                            div()
+                                .id("sidebar-brand")
+                                .h_full()
+                                .when(mac_inset, |el| el.pl(px(64.)))
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD),
+                            cx,
+                        )
+                        .test_support()
+                        .child(logo)
+                        .when(!mac_inset || !compact, |row| {
+                            row.child(div().truncate().child("Keycap"))
+                        }),
                     )
-                    .child(search),
+                    .when(!self.settings.keybind_bar, |rail| {
+                        rail.child(
+                            Button::new("commands")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::SquareTerminal)
+                                .accessibility_label("Commands")
+                                .tooltip(if cfg!(target_os = "macos") {
+                                    "Commands · ⇧⌘P"
+                                } else {
+                                    "Commands · Ctrl+Shift+P"
+                                })
+                                .on_click(cx.listener(|inbox, _, window, cx| {
+                                    inbox.show_panel(PanelKind::Commands, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("settings")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Settings)
+                                .accessibility_label("Preferences")
+                                .tooltip(if cfg!(target_os = "macos") {
+                                    "Preferences · ⌘,"
+                                } else {
+                                    "Preferences · Ctrl+,"
+                                })
+                                .on_click(cx.listener(|inbox, _, window, cx| {
+                                    inbox.show_panel(PanelKind::Settings, window, cx)
+                                })),
+                        )
+                    }),
             )
             .child(
                 div()
+                    .px_2()
+                    .py_1p5()
                     .flex()
                     .items_center()
-                    .px_3()
-                    .pb_1()
-                    .justify_between()
-                    .child(
-                        Button::new("needs-me")
-                            .tab_stop(false)
-                            .small()
-                            .compact()
-                            .ghost()
-                            .label(match count {
-                                0 => "Needs me".to_owned(),
-                                1..=99 => format!("Needs me · {count}"),
-                                _ => "Needs me · 99+".to_owned(),
-                            })
-                            .tooltip("Mentions, replies and people in quiet feeds")
-                            .on_click(
-                                cx.listener(|s, _, w, cx| {
-                                    s.show_panel(PanelKind::Attention, w, cx)
-                                }),
-                            ),
-                    )
-                    .child(self.organize(compact, cx)),
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().child(search))
+                    .when(self.settings.keybind_bar, |row| {
+                        row.child(self.organize(true, cx))
+                    }),
             )
+            .when(!self.settings.keybind_bar, |sidebar| {
+                sidebar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .pb_1()
+                        .justify_between()
+                        .child(
+                            Button::new("needs-me")
+                                .tab_stop(false)
+                                .small()
+                                .compact()
+                                .ghost()
+                                .label(match count {
+                                    0 => "Needs me".to_owned(),
+                                    1..=99 => format!("Needs me · {count}"),
+                                    _ => "Needs me · 99+".to_owned(),
+                                })
+                                .tooltip("Mentions, replies and people in quiet feeds")
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    s.show_panel(PanelKind::Attention, w, cx)
+                                })),
+                        )
+                        .child(self.organize(compact, cx)),
+                )
+            })
             .when(
                 self.settings.read_only || self.settings_error == Some(crate::settings::SAVE_ERROR),
                 |v| {
@@ -1043,7 +1062,7 @@ mod tests {
                     .unwrap();
             assert_eq!(saved.sidebar_width_rem * 16., 344.);
             assert_eq!(saved.channel_share, 0.5);
-            w.click("settings", cx);
+            w.click("kb-settings", cx);
             assert_eq!(edge(w), px(344.));
             w.click("scale-up", cx);
             w.render_frame(cx);
@@ -1057,11 +1076,10 @@ mod tests {
             w.render_frame(cx);
             assert_eq!(edge(w), px(224.));
             let organize = w.find("organize").bounds();
-            let needs = w.find("needs-me").bounds();
-            assert_eq!(needs.top(), organize.top());
+            let search = w.find("search").bounds();
             assert!(
-                needs.right() <= organize.left() && organize.right() <= edge(w),
-                "{needs:?} {organize:?}"
+                search.right() <= organize.left() && organize.right() <= edge(w),
+                "{search:?} {organize:?}"
             );
             w.click("organize", cx);
             assert!(w.find("popup-menu").visible());

@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use std::{collections::HashMap, fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
 
-const MAX_MEDIA_LOADS: usize = 5;
+pub(super) const MAX_MEDIA_LOADS: usize = 5;
 
 pub(super) enum FileOp {
     Active { downloading: bool, _task: Task<()> },
@@ -697,7 +697,7 @@ impl Inbox {
                                 .when_else(repeated, |el| el.py_1(), |el| el.py_2())
                                 .flex()
                                 .gap_2p5()
-                                .child(div().w(px(3.)).flex_shrink_0().rounded_full().bg(accent))
+                                .child(div().w(px(2.)).flex_shrink_0().bg(accent))
                                 .child(
                                     div()
                                         .flex_1()
@@ -729,21 +729,25 @@ impl Inbox {
                                                         .flex_shrink_0()
                                                         .px_1p5()
                                                         .py_0p5()
-                                                        .rounded_full()
-                                                        .bg(accent.opacity(0.16))
+                                                        .rounded(theme.radius)
+                                                        .border_1()
+                                                        .border_color(accent.opacity(0.35))
+                                                        .bg(accent.opacity(0.14))
+                                                        .font_family(theme.mono_font_family.clone())
                                                         .text_color(badge_fg)
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(px(10.))
+                                                        .line_height(px(12.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
                                                         .flex()
                                                         .items_center()
                                                         .gap_1()
                                                         .child(
                                                             div()
-                                                                .size(px(6.))
-                                                                .rounded_full()
+                                                                .size(px(5.))
+                                                                .rounded(theme.radius)
                                                                 .bg(accent),
                                                         )
-                                                        .child(badge),
+                                                        .child(badge.to_ascii_uppercase()),
                                                 ),
                                         )
                                         .when(!repeated, |column| {
@@ -1329,7 +1333,7 @@ mod tests {
             window.click("kb-find", cx);
             assert!(view.read(cx).video.as_ref().unwrap().is_playing(cx));
             // Opening a full-pane overlay pauses playback without discarding the decoder.
-            window.click("settings", cx);
+            window.click("kb-settings", cx);
             assert!(
                 view.read(cx)
                     .video

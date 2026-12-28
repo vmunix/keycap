@@ -470,110 +470,154 @@ impl Inbox {
             })
             .disabled(!self.can_send(&id, draft))
             .on_click(cx.listener(move |inbox, _, window, cx| inbox.send(&id, window, cx)));
+        let mut banners: Vec<AnyElement> = Vec::new();
+        if let Some(tray) = self.file_tray(chat, draft, cx) {
+            banners.push(tray.into_any_element());
+        }
+        if let Some(target) = draft.target.as_ref() {
+            banners.push(
+                self.action_panel(chat, draft, target, cx)
+                    .into_any_element(),
+            );
+        }
+        if draft.slash && !draft.editing() && draft.files.empty() {
+            banners.push(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Keybase runs slash commands. Add a leading space to send this as text.")
+                    .into_any_element(),
+            );
+        }
+        if let Some(reason) = draft
+            .action_failure
+            .or_else(|| self.reactions.failed(&chat.id))
+        {
+            let id = chat.id.clone();
+            let notice = if reason == UNCONFIRMED {
+                "Action unconfirmed. Check the chat before trying again.".to_owned()
+            } else {
+                format!("Message action failed. {reason}")
+            };
+            banners.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(theme.danger)
+                            .child(notice),
+                    )
+                    .child(
+                        Button::new("dismiss-action-error")
+                            .small()
+                            .ghost()
+                            .label("Dismiss")
+                            .on_click(cx.listener(move |inbox, _, _, cx| {
+                                if let Some(draft) = inbox.drafts.get_mut(&id) {
+                                    draft.action_failure = None;
+                                }
+                                inbox.reactions.clear_failure(&id);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(reason) = draft.failure {
+            banners.push(
+                div()
+                    .text_sm()
+                    .text_color(theme.danger)
+                    .child(reason)
+                    .into_any_element(),
+            );
+        }
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap_2()
-            .px_3()
-            .py_1p5()
-            .children(self.file_tray(chat, draft, cx))
-            .when_some(draft.target.as_ref(), |view, target| {
-                view.child(self.action_panel(chat, draft, target, cx))
-            })
-            .when(
-                draft.slash && !draft.editing() && draft.files.empty(),
-                |view| {
-                    view.child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "Keybase runs slash commands. Add a leading space to send this as text.",
-                    ))
-                },
-            )
-            .when_some(
-                draft
-                    .action_failure
-                    .or_else(|| self.reactions.failed(&chat.id)),
-                |view, reason| {
-                    let id = chat.id.clone();
-                    let notice = if reason == UNCONFIRMED {
-                        "Action unconfirmed. Check the chat before trying again.".to_owned()
-                    } else {
-                        format!("Message action failed. {reason}")
-                    };
-                    view.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .text_color(theme.danger)
-                                    .child(notice),
-                            )
-                            .child(
-                                Button::new("dismiss-action-error")
-                                    .small()
-                                    .ghost()
-                                    .label("Dismiss")
-                                    .on_click(cx.listener(move |inbox, _, _, cx| {
-                                        if let Some(draft) = inbox.drafts.get_mut(&id) {
-                                            draft.action_failure = None;
-                                        }
-                                        inbox.reactions.clear_failure(&id);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                },
-            )
-            .when_some(draft.failure, |view, reason| {
-                view.child(div().text_sm().text_color(theme.danger).child(reason))
+            .border_t_1()
+            .border_color(if focused { theme.ring } else { theme.border })
+            .bg(theme.sidebar)
+            .when(!banners.is_empty(), |view| {
+                view.child(
+                    div()
+                        .px_3()
+                        .pt_1p5()
+                        .pb_1()
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.6))
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .children(banners),
+                )
             })
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(if focused { theme.ring } else { theme.border })
-                    .bg(theme.sidebar)
-                    .px_1()
-                    .pt_0p5()
+                    .px_2()
+                    .pt_1()
                     .pb_1p5()
-                    .when(theme.shadow, |el| el.shadow_xs())
                     .child(
-                        self.with_completions(
-                            div()
-                                .id("composer")
-                                .test_support()
-                                .min_w_0()
-                                .capture_action(cx.listener(
-                                    move |s, _: &gpui_kit::component::input::MoveUp, window, cx| {
-                                        if s.edit_last_own(&edit_chat, window, cx) {
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                .child(
-                                    Textarea::new(&draft.input)
-                                        .appearance(false)
-                                        .aria_label("Message")
-                                        .readonly(draft.readonly())
-                                        .on_paste(move |item, _, cx| {
-                                            let Some(files) = files::pasted(item) else {
-                                                return false;
-                                            };
-                                            let _ = view.update(cx, |s, cx| {
-                                                s.stage(&paste_chat, files, cx)
-                                            });
-                                            true
-                                        }),
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .pl_1()
+                                    .pt(px(5.))
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if focused {
+                                        super::Inbox::readable_accent(theme.primary, theme.is_dark())
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(">"),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    self.with_completions(
+                                        div()
+                                            .id("composer")
+                                            .test_support()
+                                            .min_w_0()
+                                            .capture_action(cx.listener(
+                                                move |s, _: &gpui_kit::component::input::MoveUp, window, cx| {
+                                                    if s.edit_last_own(&edit_chat, window, cx) {
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
+                                            .child(
+                                                Textarea::new(&draft.input)
+                                                    .appearance(false)
+                                                    .aria_label("Message")
+                                                    .readonly(draft.readonly())
+                                                    .on_paste(move |item, _, cx| {
+                                                        let Some(files) = files::pasted(item) else {
+                                                            return false;
+                                                        };
+                                                        let _ = view.update(cx, |s, cx| {
+                                                            s.stage(&paste_chat, files, cx)
+                                                        });
+                                                        true
+                                                    }),
+                                            ),
+                                        draft,
+                                        cx,
+                                    ),
                                 ),
-                            draft,
-                            cx,
-                        ),
+                            ),
                     )
                     .child(
                         div()
@@ -581,10 +625,8 @@ impl Inbox {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .px_2()
-                            .pt_1p5()
-                            .border_t_1()
-                            .border_color(theme.border.opacity(0.6))
+                            .px_1()
+                            .pt_0p5()
                             .child(
                                 div()
                                     .flex()

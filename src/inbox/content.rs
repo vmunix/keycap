@@ -545,11 +545,13 @@ fn snippet(
             .highlights(ranges)
             .into_any_element()
     };
-    let label = if language.is_empty() {
-        "code".to_owned()
+    let lines = source.lines().count().max(1);
+    let lang = if language.is_empty() {
+        "CODE".to_owned()
     } else {
-        language
+        language.to_ascii_uppercase()
     };
+    let label = format!("{lang} · {lines}L");
     div()
         .mt_1()
         .rounded(theme.radius)
