@@ -69,7 +69,6 @@ pub(super) enum Intent {
     Auto,
     Once,
     Always,
-    UseGithubCli,
     Stop,
 }
 
@@ -536,10 +535,6 @@ impl Inbox {
             card.allow_for(chat, &mut self.settings);
             self.save_settings(cx);
         }
-        if matches!(intent, Intent::UseGithubCli) {
-            self.settings.github_cli = true;
-            self.save_settings(cx);
-        }
         let github_cli = self.settings.github_cli;
         let key = CacheKey::new(chat, &item, &self.settings, !automatic);
         let chat = chat.to_owned();
@@ -654,6 +649,12 @@ impl Inbox {
                         .then(|| parse_issue_card(title))
                         .flatten();
                     if let Some((reference, status, subject)) = structured {
+                        let repeated = link.is_github()
+                            && msg.body.lines().any(|line| {
+                                line.trim_end().strip_suffix(subject).is_some_and(|prefix| {
+                                    prefix.is_empty() || prefix.ends_with(": ")
+                                })
+                            });
                         let accent = issue_status_color(status, theme);
                         let badge_fg = Inbox::readable_accent(accent, theme.is_dark());
                         let state_label = format_status_label(status);
@@ -673,7 +674,7 @@ impl Inbox {
                                 .border_1()
                                 .border_color(theme.border)
                                 .px_2p5()
-                                .py_2()
+                                .when_else(repeated, |el| el.py_1(), |el| el.py_2())
                                 .flex()
                                 .gap_2p5()
                                 .child(div().w(px(3.)).flex_shrink_0().rounded_full().bg(accent))
@@ -725,15 +726,17 @@ impl Inbox {
                                                         .child(badge),
                                                 ),
                                         )
-                                        .child(
-                                            div()
-                                                .id("preview-title")
-                                                .test_support()
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .child(subject.to_owned()),
-                                        ),
+                                        .when(!repeated, |column| {
+                                            column.child(
+                                                div()
+                                                    .id("preview-title")
+                                                    .test_support()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .child(subject.to_owned()),
+                                            )
+                                        }),
                                 ),
                         );
                     } else {
@@ -767,7 +770,12 @@ impl Inbox {
                     }
                     continue;
                 }
-                line = line.child(div().min_w_0().truncate().child(link.host().to_owned()));
+                let source = if link.is_github() && matches!(state, Some(State::Failed(_))) {
+                    link.preview_label()
+                } else {
+                    link.host().to_owned()
+                };
+                line = line.child(div().min_w_0().truncate().child(source));
             }
             let button = |label: &'static str, intent: Intent| {
                 let key = item.clone();
@@ -845,7 +853,7 @@ impl Inbox {
                 }
                 other => {
                     if let Some(State::Failed(error)) = other {
-                        line = line.child(*error);
+                        line = line.child(div().id("preview-error").test_support().child(*error));
                     }
                     line = match &item.target {
                         Target::File(_) if item.video() => {
@@ -856,29 +864,26 @@ impl Inbox {
                         }
                         Target::File(_) => line.child(button("Load image", Intent::Once)),
                         Target::Link(card) => {
-                            let failed = matches!(other, Some(State::Failed(_)));
-                            let row = line
-                                .child(
-                                    button(
-                                        if failed { "Retry" } else { "Load once" },
-                                        Intent::Once,
-                                    )
+                            let action = if let Some(State::Failed(error)) = other
+                                && card.is_github()
+                            {
+                                let label = card.preview_label();
+                                let mut hint = format!("{label} · {error}");
+                                if !self.settings.github_cli {
+                                    hint.push_str("\nFor private repositories, see Use GitHub CLI login in Preferences.");
+                                }
+                                button("Retry", Intent::Once)
+                                    .accessibility_label(format!("Retry {label} · {error}"))
+                                    .tooltip(hint)
+                            } else {
+                                let failed = matches!(other, Some(State::Failed(_)));
+                                button(if failed { "Retry" } else { "Load once" }, Intent::Once)
                                     .tooltip(format!(
                                         "Fetch this preview from {} without changing preferences",
                                         card.host()
-                                    )),
-                                )
-                                .when(
-                                    failed && card.is_github() && !self.settings.github_cli,
-                                    |row| {
-                                        row.child(
-                                            button("Use GitHub CLI login", Intent::UseGithubCli)
-                                                .tooltip(
-                                                    "Use gh for GitHub previews across all chats",
-                                                ),
-                                        )
-                                    },
-                                );
+                                    ))
+                            };
+                            let row = line.child(action);
                             if item.auto(Some(&chat.id), &self.settings) {
                                 row
                             } else {
@@ -1071,6 +1076,57 @@ mod tests {
             assert!(w.within(first).find("Load once").visible());
             assert!(w.within(first).find("Enable GitHub").visible());
             assert_eq!(view.read(cx).media.loading(), 0);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn github_bot_posts_keep_status_and_retry_without_repeating_title_or_login(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                let messages = &mut chats[0].messages;
+                messages.truncate(2);
+                messages[0].body =
+                    "Approved: Fix navigation\nhttps://github.com/acme/dev/pull/7".into();
+                messages[1].body = "https://github.com/acme/dev/pull/8".into();
+                let first = Item::for_message(&messages[0], "").remove(0);
+                let second = Item::for_message(&messages[1], "").remove(0);
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.backend = Some(Backend("unused".into()));
+                inbox.selected = Some("api".into());
+                inbox.history.reset(2);
+                inbox.sync_media(cx);
+                inbox.media.set(
+                    super::CacheKey::Once(first),
+                    State::Ready(Card::Title("PR #7 · open · Fix navigation".into())),
+                    cx,
+                );
+                inbox.media.set(
+                    super::CacheKey::Once(second),
+                    State::Failed("Private or missing repository or item"),
+                    cx,
+                );
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let first = ("message", 1usize);
+            assert!(w.within(first).find("preview-status").visible());
+            assert!(w.within(first).try_find("preview-title").is_none());
+            let second = ("message", 2usize);
+            assert_eq!(
+                w.within(second).find("Retry").label(),
+                Some("Retry GitHub · acme/dev#8 · Private or missing repository or item")
+            );
+            assert!(w.within(second).find("preview-error").visible());
+            assert!(w.within(second).find("Enable GitHub").visible());
+            assert!(w.try_find("Use GitHub CLI login").is_none());
         })
         .unwrap();
     }
