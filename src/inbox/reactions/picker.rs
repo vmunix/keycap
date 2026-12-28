@@ -447,9 +447,7 @@ impl Inbox {
                     }
                     let above =
                         matches!(origin, Origin::Composer) || bounds.center().y > height / 2.;
-                    let (from, to) = if matches!(origin, Origin::Composer) {
-                        (Anchor::BottomRight, Anchor::TopRight)
-                    } else if above {
+                    let (from, to) = if above {
                         (Anchor::BottomLeft, Anchor::TopLeft)
                     } else {
                         (Anchor::TopLeft, Anchor::BottomLeft)

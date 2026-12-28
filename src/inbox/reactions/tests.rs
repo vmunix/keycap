@@ -137,7 +137,10 @@ fn composer_picker_replaces_selection_and_restores_focus(cx: &mut TestAppContext
                 input.set_selected_range("👋 ".len().."👋 hello".len(), cx);
             });
         w.click("insert-emoji", cx);
-        assert!(w.find("emoji-picker").bounds().bottom() <= w.find("composer").bounds().top());
+        let picker = w.find("emoji-picker").bounds();
+        assert_eq!(picker.left(), w.find("insert-emoji").bounds().left());
+        assert!(picker.left() >= w.find("sidebar").bounds().right());
+        assert!(picker.bottom() <= w.find("composer").bounds().top());
         assert!(w.try_find("reaction-highlight").is_none());
         w.input("thanks", cx);
     })
