@@ -665,7 +665,7 @@ impl Inbox {
         }
     }
 
-    fn hit_index(&self, chat: &Conversation) -> Option<usize> {
+    pub(super) fn hit_index(&self, chat: &Conversation) -> Option<usize> {
         let id = self.find_hit?;
         // Hits follow the thread's ascending message IDs.
         self.find_hits()
@@ -1331,6 +1331,17 @@ mod tests {
             // The first message is older than every match. Shift+Enter picks the nearest newer hit.
             w.click_at("timeline-minimap", gpui_kit::point(px(5.), px(6.)), cx);
             assert_eq!(entity.read(cx).find_hit, Some(1));
+            entity.update(cx, |inbox, cx| {
+                inbox.selected = Some("api".into());
+                let page = crate::chat::ThreadPage {
+                    messages: preview::conversations().remove(0).messages,
+                    newest: 5,
+                    events: 5,
+                    next: None,
+                    offline: false,
+                };
+                inbox.accept_history(page, cx);
+            });
             w.press("shift-enter", cx);
         })
         .unwrap();

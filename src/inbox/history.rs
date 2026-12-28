@@ -192,6 +192,10 @@ impl Inbox {
         let id = self.selected.as_ref().expect("selected thread");
         let index = self.chats.iter().position(|c| &c.id == id).unwrap();
         let chat = &self.chats[index];
+        // Keep jumps between matches across refreshes while dropping edited-out hits.
+        let find_anchor = self
+            .find_hit
+            .filter(|_| self.panel_is(PanelKind::Find) && self.hit_index(chat).is_none());
         let first = chat.messages.is_empty();
         let anchor = if first {
             self.timeline.positions.get(id).copied()
@@ -299,7 +303,10 @@ impl Inbox {
                 thread_offline: page.offline,
             };
         }
+        let find_anchor =
+            find_anchor.filter(|id| chat.messages.binary_search_by_key(id, |m| m.id).is_ok());
         self.update_hits(cx);
+        self.find_hit = self.find_hit.or(find_anchor);
         if let Some(id) = self.timeline.highlight.take()
             && self.panel.is_none()
         {
@@ -359,6 +366,8 @@ impl Inbox {
         if matches!(self.status, Status::Preview) {
             self.preview_scroll.scroll_to_item(next);
         }
+        // Otherwise tail-following overrides the reveal on the next layout.
+        self.history.pause_following_tail();
         self.history.scroll_to_reveal_item(row);
         cx.notify();
         true
@@ -976,6 +985,31 @@ mod tests {
             next: (first > 1).then(|| first.to_be_bytes().to_vec()),
             offline: false,
         }
+    }
+
+    #[gpui_kit::test]
+    fn cursor_reveals_messages_above_the_tail(cx: &mut TestAppContext) {
+        cx.update(init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.selected = Some("api".into());
+                inbox.chats[0].messages.clear();
+                inbox.reset_history(cx);
+                inbox.accept_history(page(1..=100), cx);
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find(("message", 100usize)).visible());
+            w.press("j", cx);
+            w.render_frame(cx);
+            assert!(w.find(("message", 1usize)).visible());
+            assert!(w.find("cursor-rail").visible());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
