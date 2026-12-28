@@ -830,11 +830,7 @@ impl Inbox {
         let count = self.attention.count(&self.chats);
         let theme = cx.theme();
         let mac_inset = cfg!(target_os = "macos") && !self.confirm_quit && !window.is_fullscreen();
-        static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
-            std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, crate::ICON.to_vec()))
-        });
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
-        let logo = img(LOGO.clone()).size_5().rounded(theme.radius);
         let search = Input::new(&self.search)
             .id("search")
             .aria_label("Filter conversations by name")
@@ -854,23 +850,14 @@ impl Inbox {
                     .child(
                         self.titlebar_drag(
                             div()
-                                .id("sidebar-brand")
+                                .id("sidebar-drag")
                                 .h_full()
                                 .when(mac_inset, |el| el.pl(px(64.)))
                                 .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD),
+                                .min_w_0(),
                             cx,
                         )
-                        .test_support()
-                        .child(logo)
-                        .when(!mac_inset || !compact, |row| {
-                            row.child(div().truncate().child("Keycap"))
-                        }),
+                        .test_support(),
                     )
                     .when(!self.settings.keybind_bar, |rail| {
                         rail.child(

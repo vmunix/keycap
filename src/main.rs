@@ -41,6 +41,7 @@ actions!(
     ]
 );
 
+#[cfg(all(target_os = "macos", not(keycap_bundled)))]
 const ICON: &[u8] = include_bytes!("../packaging/keycap.png");
 const APP_ID: &str = "app.keycap.chat";
 

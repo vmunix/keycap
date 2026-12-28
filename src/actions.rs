@@ -24,7 +24,18 @@ pub fn excerpt(author: &str, body: &str) -> String {
     format!("{author}  {}", excerpt_body(body))
 }
 
-pub fn excerpt_body(body: &str) -> String {
+fn excerpt_body(body: &str) -> String {
     let line: String = body.chars().take(100).collect();
     line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// Keep a bounded, memory-only preview for the wrapped hover text.
+pub fn attention_preview(body: &str) -> String {
+    let mut chars = body.chars();
+    let line: String = chars.by_ref().take(480).collect();
+    let mut text = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
 }
