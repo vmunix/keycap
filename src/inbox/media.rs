@@ -3,8 +3,8 @@ mod viewer;
 pub(super) use video::Video;
 
 use super::{Backend, Conversation, Inbox};
-use crate::chat::Message;
-use crate::media::{Attachment, CacheKey, Card, Item, State, Target};
+use crate::chat::{ChatKind, Message};
+use crate::media::{Attachment, CacheKey, Card, Item, Preview, State, Target};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, IconName, Sizable,
@@ -15,6 +15,8 @@ use gpui_kit::{
     *,
 };
 use std::{collections::HashMap, fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
+
+const MAX_MEDIA_LOADS: usize = 5;
 
 pub(super) enum FileOp {
     Active { downloading: bool, _task: Task<()> },
@@ -521,7 +523,7 @@ impl Inbox {
         if busy >= 3 && automatic {
             return;
         }
-        if busy >= 5 {
+        if busy >= MAX_MEDIA_LOADS {
             self.update_media(
                 CacheKey::new(chat, &item, &self.settings, true),
                 State::Failed("Wait for the other previews to finish"),
@@ -596,6 +598,24 @@ impl Inbox {
             }))
     }
 
+    // Channel-wide consent lives in Inspector. Keep one-off requests in message actions.
+    pub(super) fn manual_github<'a>(
+        &self,
+        chat: &Conversation,
+        item: &'a Item,
+    ) -> Option<&'a Preview> {
+        match &item.target {
+            Target::Link(link)
+                if chat.kind == ChatKind::Channel
+                    && link.is_github()
+                    && !item.auto(Some(&chat.id), &self.settings) =>
+            {
+                Some(link)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn media_row(
         &self,
         chat: &Conversation,
@@ -613,6 +633,12 @@ impl Inbox {
             .into_iter()
             .enumerate()
         {
+            let manual_github = self.manual_github(chat, &item).is_some();
+            let state = self.media.state(&item, &self.settings);
+            // Messages without a … menu (such as revoked senders) still need Load once.
+            if manual_github && msg.can_react() && state.is_none() {
+                continue;
+            }
             let mut card = div()
                 .id(("media", index))
                 .test_support()
@@ -639,7 +665,6 @@ impl Inbox {
                 );
                 continue;
             }
-            let state = self.media.state(&item, &self.settings);
             let mut line = div().flex().flex_wrap().items_center().gap_1();
             if let Target::Link(link) = &item.target {
                 if let Some(State::Ready(Card::Title(title))) = state {
@@ -884,7 +909,7 @@ impl Inbox {
                                     ))
                             };
                             let row = line.child(action);
-                            if item.auto(Some(&chat.id), &self.settings) {
+                            if manual_github || item.auto(Some(&chat.id), &self.settings) {
                                 row
                             } else {
                                 row.child(
@@ -1071,10 +1096,9 @@ mod tests {
                 cx.notify();
             });
             w.render_frame(cx);
-            let first = ("message", 1usize);
-            w.within(first).click("toggle-preview", cx);
-            assert!(w.within(first).find("Load once").visible());
-            assert!(w.within(first).find("Enable GitHub").visible());
+            // The old collapse state must not leave a control behind when cards are off.
+            assert!(w.try_find("toggle-preview").is_none());
+            assert!(w.try_find(("media", 0usize)).is_none());
             assert_eq!(view.read(cx).media.loading(), 0);
         })
         .unwrap();
@@ -1125,8 +1149,109 @@ mod tests {
                 Some("Retry GitHub · acme/dev#8 · Private or missing repository or item")
             );
             assert!(w.within(second).find("preview-error").visible());
-            assert!(w.within(second).find("Enable GitHub").visible());
+            assert!(w.within(second).try_find("Enable GitHub").is_none());
             assert!(w.try_find("Use GitHub CLI login").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn github_controls_stay_available_in_dms_and_posts_without_actions(cx: &mut TestAppContext) {
+        cx.update(init);
+        for dm in [true, false] {
+            let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+                let view = cx.new(|cx| {
+                    let mut chat = preview::conversations().remove(if dm { 1 } else { 0 });
+                    chat.messages.truncate(1);
+                    chat.messages[0].meta.text = dm;
+                    chat.messages[0].body = "https://github.com/acme/dev/pull/7".into();
+                    let id = chat.id.clone();
+                    let mut inbox = Inbox::new(vec![chat], window, cx);
+                    inbox.backend = Some(Backend("unused".into()));
+                    inbox.selected = Some(id);
+                    inbox.sync_media(cx);
+                    inbox
+                });
+                Root::new(view, window, cx)
+            });
+            cx.update_window(window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find("Load once").visible());
+                assert_eq!(w.try_find("Enable GitHub").is_some(), dm);
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn disabled_github_cards_offer_each_link_in_message_actions_only(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                let messages = &mut chats[0].messages;
+                messages.truncate(2);
+                messages[0].body =
+                    "https://github.com/acme/dev/pull/7 https://github.com/acme/dev/issues/8"
+                        .into();
+                messages[1].body = "https://github.com/acme/dev/pull/7".into();
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.backend = Some(Backend("unused".into()));
+                inbox.selected = Some("api".into());
+                inbox.status = super::super::Status::Ready {
+                    thread_offline: false,
+                };
+                inbox.settings.github = true;
+                inbox
+                    .settings
+                    .update_channel("api", |c| c.github = Some(false));
+                inbox.history.reset(2);
+                inbox.sync_media(cx);
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("media", 0usize)).is_none());
+            assert!(w.try_find("Load once").is_none());
+            assert!(w.try_find("Enable GitHub").is_none());
+            w.within(("message", 1usize)).click("message-actions", cx);
+            w.render_frame(cx);
+            for (index, number) in [(0usize, 7), (1, 8)] {
+                let label = format!("Preview once · GitHub · acme/dev#{number}");
+                assert_eq!(
+                    w.find(("preview-once", index)).label(),
+                    Some(label.as_str())
+                );
+            }
+            assert_eq!(view.read(cx).media.loading(), 0);
+            // Exercise the real click without contacting GitHub.
+            view.update(cx, |s, cx| {
+                let mut pending = Item::for_message(&s.chats[0].messages[0], "").remove(0);
+                for id in (10..).take(super::MAX_MEDIA_LOADS) {
+                    pending.message = id;
+                    let task = cx.background_spawn(std::future::pending());
+                    s.media.set(
+                        super::CacheKey::Once(pending.clone()),
+                        State::Loading { _task: task },
+                        cx,
+                    );
+                }
+            });
+            w.click(("preview-once", 1usize), cx);
+            w.render_frame(cx);
+            let first = ("message", 1usize);
+            assert!(w.try_find(("preview-once", 1usize)).is_none());
+            assert!(w.within(first).try_find(("media", 0usize)).is_none());
+            assert!(w.within(first).find(("media", 1usize)).visible());
+            assert!(w.within(first).find("Retry").visible());
+            assert!(w.try_find("Enable GitHub").is_none());
+            let settings = &view.read(cx).settings;
+            assert!(settings.github && !settings.github_for(Some("api")));
         })
         .unwrap();
     }

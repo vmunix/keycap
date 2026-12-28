@@ -425,6 +425,35 @@ impl Inbox {
                         .child(button("delete", "Delete…", Some(Mode::ConfirmDelete)).ghost())
                     }),
             );
+            if let Some(msg) = selected_msg {
+                let items =
+                    crate::media::Item::for_message(msg, self.settings.repository_for(&chat.id));
+                for (index, item) in items.into_iter().enumerate() {
+                    let Some(link) = self.manual_github(chat, &item) else {
+                        continue;
+                    };
+                    if self.media.state(&item, &self.settings).is_some() {
+                        continue;
+                    }
+                    let id = chat.id.clone();
+                    let label = format!("Preview once · {}", link.preview_label());
+                    let preview = Button::new(("preview-once", index))
+                        .small()
+                        .ghost()
+                        .max_w_full()
+                        .accessibility_label(label.clone())
+                        .child(div().min_w_0().truncate().child(label))
+                        .tooltip("Fetch this GitHub preview without changing channel settings")
+                        .on_click(cx.listener(move |s, _, window, cx| {
+                            s.set_mode(&id, None, window, cx);
+                            if s.media.collapsed(&item) {
+                                s.media.toggle_preview(&item);
+                            }
+                            s.dispatch_media(&id, item.clone(), super::media::Intent::Once, cx);
+                        }));
+                    panel = panel.child(div().flex().justify_start().child(preview));
+                }
+            }
         }
         if target.mode == Mode::ConfirmDelete {
             let id = chat.id.clone();

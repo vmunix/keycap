@@ -471,6 +471,11 @@ impl Inbox {
                                 id.clone(),
                                 |c, v| c.github = v,
                             ))
+                            .when(chat.kind == ChatKind::Channel && !self.settings.github_for(Some(&id)), |panel| {
+                                panel.child(div().text_xs().text_color(muted).child(
+                                    "For one preview, choose Preview once from the message’s … menu.",
+                                ))
+                            })
                             .child(tri_state(
                                 "channel-linear",
                                 "Linear issue cards",
