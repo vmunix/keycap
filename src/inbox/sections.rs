@@ -147,7 +147,7 @@ impl Inbox {
         self.persist_settings(cx);
     }
 
-    pub(super) fn section_editor(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn section_editor(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let (editing, confirm_dissolve) = self.section_state();
         let mut body = div()
             .flex_1()
@@ -239,23 +239,12 @@ impl Inbox {
                         )
                     }),
             );
-        let shell = div().flex_1().min_w_0().flex().flex_col().child(
-            super::top_rail(cx)
-                .child(
-                    self.titlebar_drag(
-                        div()
-                            .id("sections-header")
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .flex_1()
-                            .min_w_0(),
-                        cx,
-                    )
-                    .child(super::panel_label("Personal sections", cx)),
-                )
-                .child(self.close_button(cx)),
-        );
+        let shell = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(self.panel_rail("sections-header", "Personal sections", window, cx));
         let Some(i) = editing else {
             return shell.child(body.child(div().text_sm().text_color(cx.theme().muted_foreground)
                 .child("Choose a unique name up to 40 characters. Sections can include both channels and DMs. Only you see them.")));
@@ -269,7 +258,7 @@ impl Inbox {
         shell.child(self.members(body, Some(i), cx))
     }
 
-    pub(super) fn feed_editor(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn feed_editor(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let body = div()
             .flex_1()
             .min_h_0()
@@ -288,23 +277,7 @@ impl Inbox {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(
-                super::top_rail(cx)
-                    .child(
-                        self.titlebar_drag(
-                            div()
-                                .id("feeds-header")
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .flex_1()
-                                .min_w_0(),
-                            cx,
-                        )
-                        .child(super::panel_label("Quiet feeds", cx)),
-                    )
-                    .child(self.close_button(cx)),
-            )
+            .child(self.panel_rail("feeds-header", "Quiet feeds", window, cx))
             .child(self.members(body, None, cx))
     }
 

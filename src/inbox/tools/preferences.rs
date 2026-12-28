@@ -201,7 +201,11 @@ impl Inbox {
         self.save_settings(cx);
     }
 
-    pub(in crate::inbox) fn preferences(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(in crate::inbox) fn preferences(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let heading = |label: &'static str| crate::inbox::panel_label(label, cx).mt_3().mb_1();
         let option = |label: &'static str,
@@ -621,23 +625,7 @@ impl Inbox {
             .flex()
             .flex_col()
             .min_w_0()
-            .child(
-                super::top_rail(cx)
-                    .child(
-                        self.titlebar_drag(
-                            div()
-                                .id("preferences-header")
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .flex_1()
-                                .min_w_0(),
-                            cx,
-                        )
-                        .child(super::panel_label("Preferences", cx)),
-                    )
-                    .child(self.close_button(cx)),
-            )
+            .child(self.panel_rail("preferences-header", "Preferences", window, cx))
             .when_some(self.settings_error, |v, e| {
                 v.child(div().px_5().text_color(theme.danger).child(e))
             })

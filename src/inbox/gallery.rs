@@ -144,9 +144,14 @@ impl Inbox {
                 )
             })
             .when(
-                self.find_hit == Some(msg.id)
-                    && (self.panel_is(super::PanelKind::Find) || self.flash_active),
-                |el| el.border_2().border_color(cx.theme().primary).rounded_md(),
+                (self.find_hit == Some(msg.id)
+                    && (self.panel_is(super::PanelKind::Find) || self.flash_active))
+                    || self.timeline.cursor == Some(msg.id),
+                |el| {
+                    el.border_2()
+                        .border_color(cx.theme().primary)
+                        .rounded(cx.theme().radius)
+                },
             );
         let mut frame = div()
             .relative()

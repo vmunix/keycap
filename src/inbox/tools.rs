@@ -93,6 +93,7 @@ enum Command {
     Switch,
     Search,
     SearchInbox,
+    ToggleSidebar,
     Details,
     Preferences,
     Sections,
@@ -116,6 +117,7 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Switch, "Switch conversation"),
     (Command::Search, "Find a message"),
     (Command::SearchInbox, "Search across all conversations"),
+    (Command::ToggleSidebar, "Toggle conversation sidebar"),
     (Command::Details, "Toggle conversation inspector"),
     (Command::Latest, "Jump to latest message"),
     (Command::Unread, "Jump to first unread"),
@@ -170,6 +172,13 @@ fn command_shortcut(cmd: Command) -> Option<&'static str> {
                 "⌘Shift+F"
             } else {
                 "Ctrl+Shift+F"
+            }
+        }
+        Command::ToggleSidebar => {
+            if mac {
+                "⌘B"
+            } else {
+                "Ctrl+B"
             }
         }
         Command::Details => {
@@ -341,7 +350,7 @@ impl Inbox {
             self.focus.focus(window, cx);
             self.load_summaries(cx);
         } else if panel == PanelKind::Feeds {
-            self.search.read(cx).focus_handle(cx).focus(window, cx)
+            self.focus_sidebar_search(window, cx);
         } else {
             self.tool_input.read(cx).focus_handle(cx).focus(window, cx)
         }
@@ -429,6 +438,7 @@ impl Inbox {
             Command::Preferences => self.show_panel(PanelKind::Settings, window, cx),
             Command::Search => self.show_panel(PanelKind::Find, window, cx),
             Command::SearchInbox => self.show_panel(PanelKind::SearchInbox, window, cx),
+            Command::ToggleSidebar => self.toggle_sidebar(window, cx),
             Command::Details => self.toggle_details(window, cx),
             Command::Latest => self.jump_latest(cx),
             Command::Unread => {
@@ -467,7 +477,7 @@ impl Inbox {
             Command::Next | Command::Previous => {
                 self.step(matches!(cmd, Command::Previous), window, cx)
             }
-            Command::Switch => self.search.read(cx).focus_handle(cx).focus(window, cx),
+            Command::Switch => self.focus_sidebar_search(window, cx),
         }
     }
 
@@ -488,6 +498,7 @@ impl Inbox {
         self.history.set_follow_mode(FollowMode::Tail);
         self.preview_scroll.scroll_to_bottom();
         self.find_hit = None;
+        self.timeline.cursor = None;
         cx.notify();
     }
 
@@ -609,7 +620,13 @@ impl Inbox {
                                 .text_color(theme.muted_foreground)
                                 .child("No matching commands"),
                         )
-                    }),
+                    })
+                    .with_animation(
+                        "palette-open",
+                        Animation::new(std::time::Duration::from_millis(110))
+                            .with_easing(|t| 1. - (1. - t).powi(3)),
+                        |el, delta| el.opacity(0.65 + 0.35 * delta).mt(px(6. * (1. - delta))),
+                    ),
             )
     }
 
@@ -1052,7 +1069,11 @@ impl Inbox {
         cx.notify();
     }
 
-    pub(super) fn search_inbox_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn search_inbox_panel(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let Some(Panel::SearchInbox {
             query,
             hits,
@@ -1126,6 +1147,7 @@ impl Inbox {
             selected,
             scroll,
             has_query,
+            window,
             cx,
         )
     }
@@ -1139,6 +1161,7 @@ impl Inbox {
         selected: usize,
         scroll: &ScrollHandle,
         has_query: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -1150,23 +1173,7 @@ impl Inbox {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(
-                super::top_rail(cx)
-                    .child(
-                        self.titlebar_drag(
-                            div()
-                                .id("search-inbox-header")
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .flex_1()
-                                .min_w_0(),
-                            cx,
-                        )
-                        .child(super::panel_label("Search all chats", cx)),
-                    )
-                    .child(self.close_button(cx)),
-            )
+            .child(self.panel_rail("search-inbox-header", "Search all chats", window, cx))
             .child(
                 div()
                     .flex_1()

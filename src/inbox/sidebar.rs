@@ -833,6 +833,7 @@ impl Inbox {
         static LOGO: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
             std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, crate::ICON.to_vec()))
         });
+        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let logo = img(LOGO.clone()).size_5().rounded(theme.radius);
         let search = Input::new(&self.search)
             .id("search")
@@ -849,6 +850,7 @@ impl Inbox {
             .bg(theme.sidebar)
             .child(
                 top_rail(cx)
+                    .when(search_focused, |rail| rail.border_color(theme.primary))
                     .child(
                         self.titlebar_drag(
                             div()
@@ -901,7 +903,26 @@ impl Inbox {
                                     inbox.show_panel(PanelKind::Settings, window, cx)
                                 })),
                         )
-                    }),
+                    })
+                    .child(
+                        Button::new("toggle-sidebar")
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .tab_stop(false)
+                            .icon(IconName::PanelLeftClose)
+                            .accessibility_label("Hide sidebar")
+                            .tooltip(if cfg!(target_os = "macos") {
+                                "Hide sidebar · ⌘B"
+                            } else {
+                                "Hide sidebar · Ctrl+B"
+                            })
+                            .on_click(
+                                cx.listener(|inbox, _, window, cx| {
+                                    inbox.toggle_sidebar(window, cx)
+                                }),
+                            ),
+                    ),
             )
             .child(
                 div()

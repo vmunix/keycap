@@ -15,6 +15,7 @@ pub(super) struct Timeline {
     pub last: Option<String>,
     pub newest: u32,
     pub highlight: Option<u32>,
+    pub cursor: Option<u32>,
     pub galleries: gallery::Galleries,
     opening_read: Option<u32>,
     pub loading_older: bool,
@@ -107,6 +108,7 @@ impl Inbox {
         self.reads.cancel();
         self.timeline.newest = 0;
         self.timeline.highlight = None;
+        self.timeline.cursor = None;
         self.timeline.galleries = Default::default();
         self.timeline.opening_read = self
             .chats
@@ -326,6 +328,241 @@ impl Inbox {
         }
     }
 
+    pub(super) fn step_cursor(&mut self, up: bool, cx: &mut Context<Self>) -> bool {
+        if !self.showing_thread(cx) {
+            return false;
+        }
+        let Some(chat) = self.active_chat(cx) else {
+            return false;
+        };
+        if chat.messages.is_empty() {
+            return false;
+        }
+        let len = chat.messages.len();
+        let next = match self
+            .timeline
+            .cursor
+            .and_then(|id| chat.messages.iter().position(|m| m.id == id))
+        {
+            Some(i) if up => i.saturating_sub(1),
+            Some(i) => (i + 1).min(len - 1),
+            None if up => len - 1,
+            None => 0,
+        };
+        let target_id = chat.messages[next].id;
+        self.timeline.cursor = Some(target_id);
+        let row = self.timeline.galleries.row(next);
+        if matches!(self.status, Status::Preview) {
+            self.preview_scroll.scroll_to_item(next);
+        }
+        self.history.scroll_to_reveal_item(row);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn cursor_action(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.showing_thread(cx) {
+            return false;
+        }
+        let Some(msg_id) = self.timeline.cursor else {
+            return false;
+        };
+        let Some((chat_id, row, body, can_react)) = self.active_chat(cx).and_then(|chat| {
+            let index = chat.messages.iter().position(|m| m.id == msg_id)?;
+            let msg = &chat.messages[index];
+            Some((
+                chat.id.clone(),
+                self.timeline.galleries.row(index),
+                msg.body.clone(),
+                msg.can_react(),
+            ))
+        }) else {
+            self.timeline.cursor = None;
+            cx.notify();
+            return false;
+        };
+        match key {
+            "c" => {
+                if !body.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(body));
+                    self.flash_copied(cx);
+                }
+                true
+            }
+            "r" => {
+                if !can_react || !self.has_composer() {
+                    return false;
+                }
+                if !self.choose(&chat_id, msg_id, cx) {
+                    return false;
+                }
+                self.set_mode(&chat_id, Some(super::actions::Mode::Reply), window, cx);
+                self.timeline.cursor = None;
+                true
+            }
+            "e" => {
+                if !self.can_react(&chat_id) || !can_react {
+                    return false;
+                }
+                let anchor = self
+                    .history
+                    .bounds_for_item(row)
+                    .map(|b| b.center())
+                    .unwrap_or_else(|| point(px(360.), px(240.)));
+                self.timeline.cursor = None;
+                self.pick_emoji(
+                    &chat_id,
+                    super::reactions::Origin::Message(msg_id, anchor),
+                    window,
+                    cx,
+                );
+                true
+            }
+            "m" | "enter" => {
+                if !can_react || !self.has_composer() {
+                    return false;
+                }
+                self.choose(&chat_id, msg_id, cx)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn timeline_minimap(
+        &self,
+        chat: &Conversation,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.showing_thread(cx) {
+            return None;
+        }
+        let len = chat.messages.len();
+        if len <= 1 {
+            return None;
+        }
+        let theme = cx.theme();
+        let me = if matches!(self.status, Status::Preview) {
+            Some("you")
+        } else {
+            self.username.as_deref()
+        };
+        let read = self.timeline.read_boundary(chat);
+        let unread_idx = (read < chat.latest)
+            .then(|| chat.messages.partition_point(|m| m.id <= read))
+            .filter(|&i| i < len);
+        let find_hits = self.find_hits();
+        let mut markers: Vec<(usize, u32, Hsla, bool)> = Vec::new();
+        if let Some(i) = unread_idx {
+            markers.push((i, chat.messages[i].id, theme.info, false));
+        }
+        if let Some(me) = me {
+            for (i, msg) in chat.messages.iter().enumerate() {
+                if !msg.author.eq_ignore_ascii_case(me)
+                    && super::content::has_self_mention(&msg.body, me)
+                {
+                    markers.push((i, msg.id, theme.primary, false));
+                }
+            }
+        }
+        for &i in find_hits {
+            if let Some(msg) = chat.messages.get(i) {
+                markers.push((i, msg.id, theme.warning, self.find_hit == Some(msg.id)));
+            }
+        }
+        // Keep snap targets free of the cursor itself so clicking nearby doesn't snap back.
+        let click_markers: Vec<(usize, u32)> =
+            markers.iter().map(|&(i, id, _, _)| (i, id)).collect();
+        if let Some(cursor_id) = self.timeline.cursor
+            && let Some(i) = chat.messages.iter().position(|m| m.id == cursor_id)
+        {
+            markers.push((i, cursor_id, theme.foreground, true));
+        }
+        if markers.is_empty() {
+            return None;
+        }
+        let border_color = theme.border.opacity(0.45);
+        let chat_id = chat.id.clone();
+        let bounds_cell = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let record_bounds = bounds_cell.clone();
+        Some(
+            div()
+                .id("timeline-minimap")
+                .test_support()
+                .w(px(10.))
+                .h_full()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                        let bounds = bounds_cell.get();
+                        let pad = px(6.);
+                        let usable = (bounds.size.height - pad * 2.).max(px(1.));
+                        let rel = ((event.position.y - bounds.top() - pad) / usable).clamp(0., 1.);
+                        let snap = click_markers
+                            .iter()
+                            .min_by(|a, b| {
+                                let ya = a.0 as f32 / (len - 1) as f32;
+                                let yb = b.0 as f32 / (len - 1) as f32;
+                                (ya - rel).abs().total_cmp(&(yb - rel).abs())
+                            })
+                            .filter(|m| {
+                                let ym = m.0 as f32 / (len - 1) as f32;
+                                (ym - rel).abs() * f32::from(usable) <= 10.
+                            })
+                            .map(|m| m.1);
+                        let target = snap.or_else(|| {
+                            let msgs = &s.chat(&chat_id)?.messages;
+                            if msgs.is_empty() {
+                                return None;
+                            }
+                            let idx = (rel * (msgs.len() - 1) as f32).round() as usize;
+                            Some(msgs[idx.min(msgs.len() - 1)].id)
+                        });
+                        if let Some(target) = target {
+                            s.jump_to_message(&chat_id, target, cx);
+                        }
+                    }),
+                )
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            record_bounds.set(bounds);
+                            bounds
+                        },
+                        move |bounds, _, window, _| {
+                            window.paint_quad(fill(
+                                Bounds::new(bounds.origin, size(px(1.), bounds.size.height)),
+                                border_color,
+                            ));
+                            let pad = px(6.);
+                            let usable = (bounds.size.height - pad * 2.).max(px(1.));
+                            for &(idx, _, color, active) in &markers {
+                                let frac = idx as f32 / (len - 1) as f32;
+                                let h = px(if active { 3. } else { 2. });
+                                let w = if active {
+                                    (bounds.size.width - px(2.)).max(px(4.))
+                                } else {
+                                    (bounds.size.width - px(4.)).max(px(3.))
+                                };
+                                let x = bounds.left() + (bounds.size.width - w) * 0.5;
+                                let y = bounds.top() + pad + usable * frac - h * 0.5;
+                                window
+                                    .paint_quad(fill(Bounds::new(point(x, y), size(w, h)), color));
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn finish_prepend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((index, bottom)) = self.timeline.seam.take() {
             let history = self.history.clone();
@@ -368,16 +605,19 @@ impl Inbox {
         let grouped = !day && !unread && prev.is_some_and(|m| msg.grouped_with(m));
         let compact = self.settings.compact;
         let size = px(if compact { 24. } else { 28. });
+        let is_cursor = chat.messages[range.clone()]
+            .iter()
+            .any(|m| self.timeline.cursor == Some(m.id));
         let mut gutter = if grouped {
             div()
                 .w(size)
                 .flex_shrink_0()
                 .pt(px(2.))
-                .overflow_hidden()
                 .flex()
                 .justify_end()
-                .opacity(0.)
-                .group_hover("message-row", |s| s.opacity(1.))
+                .when(!is_cursor, |el| {
+                    el.opacity(0.).group_hover("message-row", |s| s.opacity(1.))
+                })
                 .font_family(theme.mono_font_family.clone())
                 .text_size(px(if compact { 8. } else { 9. }))
                 .whitespace_nowrap()
@@ -586,6 +826,7 @@ impl Inbox {
                     .and_then(|d| d.target.as_ref())
                     .is_some_and(|t| t.is_message(msg.id));
                 let row = div()
+                    .relative()
                     .group("message-row")
                     .flex()
                     .items_start()
@@ -601,8 +842,21 @@ impl Inbox {
                         6.
                     }))
                     .pb(px(if compact { 1. } else { 2. }))
-                    .when(is_hit && in_find, |r| r.bg(theme.accent))
-                    .when(!(is_hit && in_find), |r| {
+                    .when(is_cursor, |r| {
+                        r.bg(theme.list_active).child(
+                            div()
+                                .id("cursor-rail")
+                                .test_support()
+                                .absolute()
+                                .left_0()
+                                .top_0p5()
+                                .bottom_0p5()
+                                .w(px(2.))
+                                .bg(theme.primary),
+                        )
+                    })
+                    .when(!is_cursor && is_hit && in_find, |r| r.bg(theme.accent))
+                    .when(!is_cursor && !(is_hit && in_find), |r| {
                         r.hover(|s| s.bg(theme.list_hover.opacity(0.45)))
                     })
                     .child(gutter)
@@ -612,7 +866,7 @@ impl Inbox {
                         div()
                             .w_5()
                             .flex_shrink_0()
-                            .when(!is_target, |slot| {
+                            .when(!is_target && !is_cursor, |slot| {
                                 slot.opacity(0.35)
                                     .group_hover("message-row", |s| s.opacity(1.))
                             })
@@ -640,7 +894,9 @@ impl Inbox {
             .id((ElementId::from("history"), chat.id.clone()))
             .test_support()
             .flex_1()
-            .min_h_0();
+            .min_w_0()
+            .min_h_0()
+            .h_full();
         if matches!(self.status, Status::Preview) {
             return container
                 .track_scroll(&self.preview_scroll)

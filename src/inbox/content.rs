@@ -104,6 +104,44 @@ impl Inbox {
     }
 }
 
+pub(super) fn has_self_mention(body: &str, username: &str) -> bool {
+    if username.is_empty() || !body.contains('@') {
+        return false;
+    }
+    // Fast zero-allocation pre-filter before running prose/link/span parsing.
+    let needle = username.as_bytes();
+    let bytes = body.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut candidate = false;
+    let mut pos = 0;
+    while let Some(rel) = body[pos..].find('@') {
+        let at = pos + rel;
+        let start = at + 1;
+        let end = start + needle.len();
+        if (at == 0 || !is_word(bytes[at - 1]))
+            && end <= bytes.len()
+            && bytes[start..end].eq_ignore_ascii_case(needle)
+            && (end == bytes.len() || !is_word(bytes[end]))
+        {
+            candidate = true;
+            break;
+        }
+        pos = start;
+    }
+    if !candidate {
+        return false;
+    }
+    content::prose(body).any(|text| {
+        let links = content::links(text, "");
+        let spans = if aligned(text) {
+            Vec::new()
+        } else {
+            content::inline_spans(text, &links)
+        };
+        !find_self_mentions(text, username, &links, &spans).is_empty()
+    })
+}
+
 fn find_self_mentions(
     text: &str,
     username: &str,

@@ -49,18 +49,18 @@ impl Target {
 }
 
 impl Inbox {
-    fn choose(&mut self, id: &str, target: u32, cx: &mut Context<Self>) {
+    pub(super) fn choose(&mut self, id: &str, target: u32, cx: &mut Context<Self>) -> bool {
         let Some(draft) = self.drafts.get(id) else {
-            return;
+            return false;
         };
         if !self.can_act(id, draft) || draft.composing_response() {
-            return;
+            return false;
         }
         let Some(message) = self
             .chat(id)
             .and_then(|c| c.messages.iter().find(|m| m.id == target))
         else {
-            return;
+            return false;
         };
         let label = excerpt(&message.author, &message.body);
         self.drafts.get_mut(id).unwrap().target = Some(Target {
@@ -71,6 +71,7 @@ impl Inbox {
             confirm_discard: false,
         });
         cx.notify();
+        true
     }
 
     pub(super) fn message_actions(
@@ -95,7 +96,9 @@ impl Inbox {
                     .icon(IconName::Ellipsis)
                     .tooltip("Message actions")
                     .disabled(disabled)
-                    .on_click(cx.listener(move |inbox, _, _, cx| inbox.choose(&id, target, cx))),
+                    .on_click(cx.listener(move |inbox, _, _, cx| {
+                        inbox.choose(&id, target, cx);
+                    })),
             )
         })
     }
@@ -171,7 +174,7 @@ impl Inbox {
         self.dispatch(id, request, None, window, cx);
     }
 
-    fn set_mode(
+    pub(super) fn set_mode(
         &mut self,
         id: &str,
         mode: Option<Mode>,

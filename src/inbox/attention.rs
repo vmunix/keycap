@@ -727,7 +727,7 @@ impl Inbox {
         }
     }
 
-    pub(super) fn attention_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn attention_panel(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let state = &self.attention;
         let items = self.attention_items();
         let selected = self.attention_selected_index(&items);
@@ -773,24 +773,12 @@ impl Inbox {
         if let Some(text) = status {
             body = body.child(div().text_sm().text_color(muted).child(text));
         }
-        let header = super::top_rail(cx)
-            .child(
-                self.titlebar_drag(
-                    div()
-                        .id("attention-header")
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .flex_1()
-                        .min_w_0(),
-                    cx,
-                )
-                .child(super::panel_label(
-                    &format!("Needs me · {}", items.len()),
-                    cx,
-                )),
-            )
-            .child(self.close_button(cx));
+        let header = self.panel_rail(
+            "attention-header",
+            &format!("Needs me · {}", items.len()),
+            window,
+            cx,
+        );
         let shell = div().flex_1().min_w_0().flex().flex_col().child(header);
         if items.is_empty() {
             return shell.child(body);
