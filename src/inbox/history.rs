@@ -259,6 +259,10 @@ impl Inbox {
         } else {
             self.timeline.newest = page.newest;
             chat.messages = page.messages;
+            self.timeline.cursor = self
+                .timeline
+                .cursor
+                .filter(|id| chat.messages.binary_search_by_key(id, |m| m.id).is_ok());
             self.history.reset(chat.messages.len());
         }
         if galleries {
@@ -360,6 +364,13 @@ impl Inbox {
         true
     }
 
+    pub(super) fn cursor_message(&self, cx: &App) -> Option<(&Conversation, usize)> {
+        let id = self.timeline.cursor?;
+        let chat = self.active_chat(cx)?;
+        let index = chat.messages.binary_search_by_key(&id, |msg| msg.id).ok()?;
+        Some((chat, index))
+    }
+
     pub(super) fn cursor_action(
         &mut self,
         key: &str,
@@ -369,36 +380,26 @@ impl Inbox {
         if !self.showing_thread(cx) {
             return false;
         }
-        let Some(msg_id) = self.timeline.cursor else {
+        let Some((chat, index)) = self.cursor_message(cx) else {
+            if self.timeline.cursor.take().is_some() {
+                cx.notify();
+            }
             return false;
         };
-        let Some((chat_id, row, body, can_react)) = self.active_chat(cx).and_then(|chat| {
-            let index = chat.messages.iter().position(|m| m.id == msg_id)?;
-            let msg = &chat.messages[index];
-            Some((
-                chat.id.clone(),
-                self.timeline.galleries.row(index),
-                msg.body.clone(),
-                msg.can_react(),
-            ))
-        }) else {
-            self.timeline.cursor = None;
-            cx.notify();
-            return false;
-        };
+        let msg = &chat.messages[index];
+        let msg_id = msg.id;
+        let chat_id = chat.id.clone();
         match key {
             "c" => {
-                if !body.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(body));
-                    self.flash_copied(cx);
+                if msg.body.is_empty() {
+                    return false;
                 }
+                cx.write_to_clipboard(ClipboardItem::new_string(msg.body.clone()));
+                self.flash_copied(cx);
                 true
             }
             "r" => {
-                if !can_react || !self.has_composer() {
-                    return false;
-                }
-                if !self.choose(&chat_id, msg_id, cx) {
+                if !msg.can_react() || !self.choose(&chat_id, msg_id, cx) {
                     return false;
                 }
                 self.set_mode(&chat_id, Some(super::actions::Mode::Reply), window, cx);
@@ -406,12 +407,12 @@ impl Inbox {
                 true
             }
             "e" => {
-                if !self.can_react(&chat_id) || !can_react {
+                if !self.can_react(&chat_id) || !msg.can_react() {
                     return false;
                 }
                 let anchor = self
                     .history
-                    .bounds_for_item(row)
+                    .bounds_for_item(self.timeline.galleries.row(index))
                     .map(|b| b.center())
                     .unwrap_or_else(|| point(px(360.), px(240.)));
                 self.timeline.cursor = None;
@@ -423,12 +424,7 @@ impl Inbox {
                 );
                 true
             }
-            "m" | "enter" => {
-                if !can_react || !self.has_composer() {
-                    return false;
-                }
-                self.choose(&chat_id, msg_id, cx)
-            }
+            "m" | "enter" => msg.can_react() && self.choose(&chat_id, msg_id, cx),
             _ => false,
         }
     }
@@ -499,7 +495,7 @@ impl Inbox {
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                    cx.listener(move |s, event: &MouseDownEvent, window, cx| {
                         let bounds = bounds_cell.get();
                         let pad = px(6.);
                         let usable = (bounds.size.height - pad * 2.).max(px(1.));
@@ -525,6 +521,12 @@ impl Inbox {
                             Some(msgs[idx.min(msgs.len() - 1)].id)
                         });
                         if let Some(target) = target {
+                            if s.panel_is(PanelKind::Find) {
+                                window.prevent_default();
+                                s.tool_input.read(cx).focus_handle(cx).focus(window, cx);
+                            } else if s.timeline.cursor.is_some() {
+                                s.timeline.cursor = Some(target);
+                            }
                             s.jump_to_message(&chat_id, target, cx);
                         }
                     }),
@@ -1099,6 +1101,13 @@ mod tests {
                     inbox.history_query().goal,
                     Some(Goal::Through(905))
                 ));
+                inbox.timeline.cursor = Some(905);
+                inbox.accept_history(page(900..=2003), cx);
+                assert_eq!(inbox.timeline.cursor, Some(905));
+                inbox.jump_latest(cx);
+                inbox.timeline.cursor = Some(905);
+                inbox.accept_history(page(1965..=2004), cx);
+                assert_eq!(inbox.timeline.cursor, None);
                 cx.notify();
             });
         })

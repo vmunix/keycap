@@ -1185,6 +1185,8 @@ impl Inbox {
         };
         let hint = |key: &'static str, label: &'static str| {
             div()
+                .id(key)
+                .test_support()
                 .flex_shrink_0()
                 .px_1()
                 .flex()
@@ -1201,12 +1203,14 @@ impl Inbox {
         let sep = || div().w(px(1.)).h(px(12.)).flex_shrink_0().bg(theme.border);
         let panel_kind = self.panel.as_ref().map(Panel::kind);
         let in_chat = matches!(panel_kind, None | Some(PanelKind::Find));
-        let cursor_active = self.timeline.cursor.is_some() && self.focus.is_focused(window);
+        let cursor = self
+            .cursor_message(cx)
+            .filter(|_| self.focus.is_focused(window));
         let active_target = self
             .selected
             .as_ref()
             .and_then(|id| self.drafts.get(id))
-            .is_some_and(|d| d.target.is_some());
+            .is_some_and(|d| d.target.is_some() && d.sending.is_none());
         let loading_media = self.media.loading();
 
         let middle = div()
@@ -1263,24 +1267,30 @@ impl Inbox {
                     s.close_panel(w, cx)
                 }),
             ),
-            None if cursor_active => middle
-                .child(hint("J/K", "MOVE"))
-                .when(self.has_composer(), |bar| {
-                    bar.child(hint("R", "REPLY"))
-                        .child(hint("E", "REACT"))
-                        .child(hint("M", "ACTIONS"))
-                })
-                .child(hint("C", "COPY"))
-                .child(item(
-                    "kb-clear-cursor",
-                    "ESC",
-                    "CLEAR".into(),
-                    false,
-                    |s, _, cx| {
-                        s.timeline.cursor = None;
-                        cx.notify();
-                    },
-                )),
+            None if let Some((chat, index)) = cursor => {
+                let msg = &chat.messages[index];
+                let actions = msg.can_react() && self.can_choose(&chat.id);
+                let react = msg.can_react() && self.can_react(&chat.id);
+                middle
+                    .child(hint("J/K", "MOVE"))
+                    .when(actions, |bar| bar.child(hint("R", "REPLY")))
+                    .when(react, |bar| bar.child(hint("E", "REACT")))
+                    .when(actions, |bar| bar.child(hint("M", "ACTIONS")))
+                    .when(!msg.body.is_empty(), |bar| bar.child(hint("C", "COPY")))
+                    .when(active_target, |bar| bar.child(hint("ESC", "CANCEL")))
+                    .when(!active_target, |bar| {
+                        bar.child(item(
+                            "kb-clear-cursor",
+                            "ESC",
+                            "CLEAR".into(),
+                            false,
+                            |s, _, cx| {
+                                s.timeline.cursor = None;
+                                cx.notify();
+                            },
+                        ))
+                    })
+            }
             None => middle
                 .child(item(
                     "kb-switch",
@@ -2261,6 +2271,13 @@ mod tests {
             assert!(w.find("cursor-rail").visible());
             assert!(w.try_find("kb-clear-cursor").is_some());
 
+            w.click_at("timeline-minimap", point(px(5.), px(6.)), cx);
+            assert_eq!(entity.read(cx).timeline.cursor, Some(1));
+            w.press("j", cx);
+            assert_eq!(entity.read(cx).timeline.cursor, Some(2));
+            w.press("escape", cx);
+            w.press("k", cx);
+
             // Step up one message and press 'c' to copy its body.
             w.press("k", cx);
             w.render_frame(cx);
@@ -2289,14 +2306,32 @@ mod tests {
             gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(16.));
             w.render_frame(cx);
 
+            for key in ["R", "E", "M", "C"] {
+                assert!(w.try_find(key).is_some());
+            }
+            entity.update(cx, |s, cx| {
+                s.inbox_offline = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            for key in ["R", "E", "M"] {
+                assert!(w.try_find(key).is_none());
+            }
+            assert!(w.try_find("C").is_some());
+
             // An active edit is protected when pressing 'r' on a cursored message.
             entity.update(cx, |s, cx| {
+                s.inbox_offline = false;
                 s.choose("api", last_id, cx);
                 s.set_mode("api", Some(super::actions::Mode::Edit), w, cx);
                 s.focus.focus(w, cx);
                 cx.notify();
             });
             w.render_frame(cx);
+            assert!(w.try_find("R").is_none());
+            assert!(w.try_find("M").is_none());
+            assert!(w.try_find("E").is_some());
+            assert!(w.try_find("kb-clear-cursor").is_none());
             w.press("r", cx);
             assert_eq!(
                 entity.read(cx).drafts["api"].target.as_ref().unwrap().mode,
@@ -2329,6 +2364,17 @@ mod tests {
             w.press("escape", cx);
             assert!(entity.read(cx).timeline.cursor.is_none());
             assert!(entity.read(cx).detail.open);
+
+            entity.update(cx, |s, _| {
+                let message = s.chats[0].messages.last_mut().unwrap();
+                message.meta.text = false;
+                message.body.clear();
+            });
+            w.press("k", cx);
+            w.render_frame(cx);
+            for key in ["R", "E", "M", "C"] {
+                assert!(w.try_find(key).is_none());
+            }
         })
         .unwrap();
     }

@@ -49,11 +49,14 @@ impl Target {
 }
 
 impl Inbox {
+    pub(super) fn can_choose(&self, id: &str) -> bool {
+        self.drafts
+            .get(id)
+            .is_some_and(|draft| self.can_act(id, draft) && !draft.composing_response())
+    }
+
     pub(super) fn choose(&mut self, id: &str, target: u32, cx: &mut Context<Self>) -> bool {
-        let Some(draft) = self.drafts.get(id) else {
-            return false;
-        };
-        if !self.can_act(id, draft) || draft.composing_response() {
+        if !self.can_choose(id) {
             return false;
         }
         let Some(message) = self
@@ -84,10 +87,7 @@ impl Inbox {
         let target = msg.id;
         let visible = msg.can_react() && self.has_composer();
         div().flex_shrink_0().when(visible, |row| {
-            let disabled = !self
-                .drafts
-                .get(&id)
-                .is_some_and(|d| self.can_act(&id, d) && !d.composing_response());
+            let disabled = !self.can_choose(&id);
             row.child(
                 Button::new("message-actions")
                     .ghost()

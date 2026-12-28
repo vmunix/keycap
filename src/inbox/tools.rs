@@ -293,6 +293,7 @@ impl Inbox {
             return;
         }
         if panel == PanelKind::Find {
+            self.timeline.cursor = None;
             let Some(chat) = self.active_chat(cx) else {
                 return;
             };
@@ -682,10 +683,16 @@ impl Inbox {
             cx.notify();
             return;
         }
-        let index = match self.hit_index(chat) {
+        // A minimap jump can land between hits. Enter moves toward older messages.
+        let index = match self.find_hit {
             None => hits.len() - 1,
-            Some(i) if backwards => (i + 1) % hits.len(),
-            Some(i) => (i + hits.len() - 1) % hits.len(),
+            Some(id) if backwards => {
+                hits.partition_point(|&i| chat.messages[i].id <= id) % hits.len()
+            }
+            Some(id) => {
+                let before = hits.partition_point(|&i| chat.messages[i].id < id);
+                (before + hits.len() - 1) % hits.len()
+            }
         };
         let i = hits[index];
         let row = self.timeline.galleries.row(i);
@@ -1283,6 +1290,55 @@ mod tests {
     use super::{Inbox, PanelKind};
     use crate::{init, preview};
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn find_minimap_marker_keeps_keyboard_navigation(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| Inbox::new(preview::conversations(), window, cx));
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.press("k", cx);
+            assert!(entity.read(cx).timeline.cursor.is_some());
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-f"
+                } else {
+                    "ctrl-f"
+                },
+                cx,
+            );
+            assert!(entity.read(cx).timeline.cursor.is_none());
+            w.input("page", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("find-status").label(), Some("3 of 3"));
+            let height = w.find("timeline-minimap").bounds().size.height;
+            w.click_at("timeline-minimap", gpui_kit::point(px(5.), height / 2.), cx);
+            assert_eq!(entity.read(cx).find_hit, Some(3));
+            w.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            assert_eq!(w.find("find-status").label(), Some("1 of 3"));
+            // The first message is older than every match. Shift+Enter picks the nearest newer hit.
+            w.click_at("timeline-minimap", gpui_kit::point(px(5.), px(6.)), cx);
+            assert_eq!(entity.read(cx).find_hit, Some(1));
+            w.press("shift-enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, _| {
+            assert_eq!(w.find("find-status").label(), Some("1 of 3"));
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn command_keys_search_and_settings(cx: &mut TestAppContext) {
