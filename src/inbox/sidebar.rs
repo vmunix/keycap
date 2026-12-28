@@ -6,6 +6,7 @@ use crate::{
 use gpui_kit::component::{
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     resizable::{ResizablePanelGroup, h_resizable, resizable_panel, v_resizable},
+    tooltip::Tooltip,
 };
 use std::cmp::Reverse;
 
@@ -317,6 +318,48 @@ impl Inbox {
         let quiet = self.settings.quiet.contains(&chat.id);
         let muted = chat.muted;
         let is_dm = chat.kind == ChatKind::Direct;
+        let label = div()
+            .flex_1()
+            .min_w_0()
+            .font_weight(if muted {
+                FontWeight::NORMAL
+            } else {
+                FontWeight::SEMIBOLD
+            })
+            .when(muted, |el| el.text_color(theme.muted_foreground));
+        let label = if !is_dm && let Some((team, channel)) = name.split_once(" #") {
+            let hint = name.clone();
+            label
+                .flex()
+                .items_baseline()
+                .gap_1p5()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("channel-name")
+                        .test_support()
+                        .flex_shrink_0()
+                        .max_w(relative(0.72))
+                        .truncate()
+                        .child(format!("#{channel}")),
+                )
+                .child(
+                    div()
+                        .id("channel-team")
+                        .test_support()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(theme.muted_foreground)
+                        .child(team.to_owned()),
+                )
+                .id("channel-label")
+                .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                .into_any_element()
+        } else {
+            label.truncate().child(name.clone()).into_any_element()
+        };
         let single_dm_user = (is_dm
             && !name.is_empty()
             && !name.contains([',', '@', ' '])
@@ -334,7 +377,7 @@ impl Inbox {
         div()
             .id(id.clone())
             .role(Role::Button)
-            .aria_label(name.clone())
+            .aria_label(name)
             .aria_selected(active)
             .test_support()
             .w_full()
@@ -387,19 +430,7 @@ impl Inbox {
                                 }),
                         )
                     })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(if muted {
-                                FontWeight::NORMAL
-                            } else {
-                                FontWeight::SEMIBOLD
-                            })
-                            .when(muted, |el| el.text_color(theme.muted_foreground))
-                            .child(name),
-                    )
+                    .child(label)
                     .when(is_bot_dm, |row| {
                         row.child(Inbox::bot_badge(
                             Some(SharedString::from(format!("sidebar-bot-{}", chat.id)).into()),
@@ -1327,6 +1358,43 @@ mod tests {
             assert!(window.try_find("Direct messages").is_none());
             assert_eq!(window.find("Channels").label(), Some("Channels · 1"));
             assert_eq!(window.find("thread").label(), Some("forge #builds"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn narrow_sidebar_prioritizes_the_channel_and_keeps_the_full_label(cx: &mut TestAppContext) {
+        cx.update(init);
+        let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let inbox = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[0].name = "engineering.platform #release-announcements".into();
+                chats[0].read = 0;
+                chats[2].name = "operations.platform #release-announcements".into();
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.status = super::Status::Ready {
+                    thread_offline: false,
+                };
+                inbox.settings.sidebar_width_rem = 14.;
+                inbox.settings.pins.push("api".into());
+                inbox
+            });
+            Root::new(inbox, window, cx)
+        });
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            for (id, full) in [
+                ("api", "engineering.platform #release-announcements"),
+                ("builds", "operations.platform #release-announcements"),
+            ] {
+                assert_eq!(w.find(id).label(), Some(full));
+                let channel = w.within(id).find("channel-name").bounds();
+                let team = w.within(id).find("channel-team").bounds();
+                assert!(channel.size.width > team.size.width && channel.right() < team.left());
+                assert!(team.size.width >= px(30.), "{channel:?} {team:?}");
+                assert!(team.right() <= w.find("sidebar").bounds().right());
+            }
+            assert!(w.within("dm-1").try_find("channel-team").is_none());
         })
         .unwrap();
     }
