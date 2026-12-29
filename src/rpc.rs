@@ -642,7 +642,7 @@ pub async fn summaries(path: &Path, id: &str, ids: &[u32]) -> Result<Vec<Summary
                 results.push(Summary::Text {
                     id,
                     author: msg.sender_username,
-                    excerpt: crate::actions::excerpt_body(&body),
+                    excerpt: crate::actions::attention_preview(&body),
                 });
             }
             2 => {
