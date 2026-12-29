@@ -996,11 +996,12 @@ impl Inbox {
                             ),
                     )
                     .when(self.selected.as_ref() == Some(&chat.id), |view| {
-                        view.children(
-                            self.drafts
-                                .get(&chat.id)
-                                .map(|draft| self.composer(chat, draft, window, cx)),
-                        )
+                        if let Some(draft) = self.drafts.get(&chat.id) {
+                            view.children(draft.outgoing_rows(chat, self, cx))
+                                .child(self.composer(chat, draft, window, cx))
+                        } else {
+                            view
+                        }
                     }),
             )
             .when(self.detail.open, |row| {
@@ -1476,7 +1477,8 @@ impl Render for Inbox {
                 }
                 if s.panel_is(PanelKind::Attention)
                     && s.focus.is_focused(window)
-                    && s.attention_key(key, window, cx)
+                    && ((e.is_held && matches!(key, "enter" | "d"))
+                        || s.attention_key(key, window, cx))
                 {
                     cx.stop_propagation();
                     return;
@@ -2186,7 +2188,7 @@ mod tests {
             );
             assert_eq!(
                 w.find("thread").bounds().bottom(),
-                w.find("sidebar-brand").bounds().bottom()
+                w.find("sidebar-drag").bounds().bottom()
             );
             let _ = &entity;
         })

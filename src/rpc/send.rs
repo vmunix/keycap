@@ -1,6 +1,6 @@
 //! Resolve the original conversation on the same connection as the blocking post.
 use super::*;
-use crate::chat::UNCONFIRMED;
+use crate::chat::{OutboxId, UNCONFIRMED};
 use serde_bytes::ByteBuf;
 
 #[derive(Serialize)]
@@ -64,6 +64,8 @@ struct Plaintext {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ClientHeader {
+    #[serde(rename = "outboxID", skip_serializing_if = "Option::is_none")]
+    outbox: Option<ByteBuf>,
     conv: Triple,
     tlf_name: String,
     tlf_public: bool,
@@ -109,11 +111,13 @@ pub(super) async fn post(
     socket: &mut Async<UnixStream>,
     id: &str,
     body: &str,
+    outbox: OutboxId,
 ) -> Result<Vec<u8>, &'static str> {
-    publish(socket, id, Payload::text(body, None)?).await
+    publish(socket, id, Payload::text(body, None, outbox)?).await
 }
 
 pub(super) struct Payload {
+    outbox: Option<OutboxId>,
     kind: u8,
     reply_to: Option<u32>,
     supersedes: Option<u32>,
@@ -147,12 +151,17 @@ pub(crate) fn is_slash_command(body: &str) -> bool {
 }
 
 impl Payload {
-    pub(super) fn text(body: &str, reply_to: Option<u32>) -> Result<Self, &'static str> {
+    pub(super) fn text(
+        body: &str,
+        reply_to: Option<u32>,
+        outbox: OutboxId,
+    ) -> Result<Self, &'static str> {
         // PostLocal can execute a builtin slash command instead of posting the text.
         if is_slash_command(body) {
             return Err("Slash commands are disabled.");
         }
         Ok(Self {
+            outbox: Some(outbox),
             kind: 1,
             reply_to,
             supersedes: None,
@@ -161,6 +170,7 @@ impl Payload {
     }
     pub(super) fn supersede(target: u32, kind: u8, body: serde_json::Value) -> Self {
         Self {
+            outbox: None,
             kind,
             reply_to: None,
             supersedes: Some(target),
@@ -186,6 +196,7 @@ pub(super) async fn publish(
         reply_to: payload.reply_to,
         msg: Plaintext {
             header: ClientHeader {
+                outbox: payload.outbox.map(|id| ByteBuf::from(id.to_vec())),
                 conv: info.triple,
                 tlf_name: info.name,
                 tlf_public: info.visibility == 1,
@@ -252,10 +263,10 @@ pub(super) fn receipt(bytes: &[u8]) -> Result<Page, &'static str> {
     #[derive(Deserialize)]
     struct Receipt {
         #[serde(rename = "messageID")]
-        _id: std::num::NonZeroU32,
+        id: std::num::NonZeroU32,
     }
     reply::<Receipt>(2, bytes)
-        .map(|_| Page::Sent)
+        .map(|r| Page::Sent(r.id.get()))
         .map_err(|_| UNCONFIRMED)
 }
 
@@ -323,7 +334,7 @@ mod tests {
             group: Some(group),
         };
         let bytes = block_on(exchange(Async::new(client).unwrap(), &request)).unwrap();
-        assert!(matches!(decode(&request, &bytes), Ok(Page::Sent)));
+        assert!(matches!(decode(&request, &bytes), Ok(Page::Sent(30))));
         server.join().unwrap();
     }
 
@@ -372,6 +383,8 @@ mod tests {
             }
             #[derive(Deserialize)]
             struct Header {
+                #[serde(rename = "outboxID")]
+                outbox: ByteBuf,
                 conv: Triple,
                 #[serde(rename = "tlfName")]
                 name: String,
@@ -389,6 +402,7 @@ mod tests {
             assert_eq!(sent.id, args.query.ids[0]);
             assert!(sent.skip);
             let header = sent.msg.header;
+            assert_eq!(header.outbox.as_slice(), [42; 8]);
             assert!(!header.public);
             assert_eq!(header.kind, 1);
             assert_eq!(header.name, "forge");
@@ -397,9 +411,9 @@ mod tests {
             respond(&mut peer, json!([1,2,null,{"messageID":37}]));
         });
         let mut stream = Async::new(client).unwrap();
-        let bytes = block_on(post(&mut stream, "dead", BODY)).unwrap();
+        let bytes = block_on(post(&mut stream, "dead", BODY, [42; 8])).unwrap();
         server.join().unwrap();
-        assert!(matches!(receipt(&bytes), Ok(Page::Sent)));
+        assert!(matches!(receipt(&bytes), Ok(Page::Sent(37))));
     }
 
     #[test]
@@ -421,12 +435,14 @@ mod tests {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Header {
+            #[serde(rename = "outboxID")]
+            outbox: Option<ByteBuf>,
             supersedes: Option<u32>,
             message_type: u8,
         }
         for (action, expected) in [
             (
-                Action::Reply(7, "yes".into()),
+                Action::Reply(7, "yes".into(), [7; 8]),
                 json!({"messageType":1,"text":{"body":"yes"}}),
             ),
             (
@@ -453,7 +469,7 @@ mod tests {
             );
             respond(&mut peer, json!([1,2,null,{"messageID":21}]));
             let bytes = block_on(post(&mut stream, "dead", &action)).unwrap();
-            assert!(matches!(receipt(&bytes), Ok(Page::Sent)));
+            assert!(matches!(receipt(&bytes), Ok(Page::Sent(21))));
             receive(&mut peer);
             let (kind, seq, method, [sent]): (u8, u8, String, [Sent; 1]) =
                 rmp_serde::from_slice(&receive(&mut peer)).unwrap();
@@ -465,6 +481,10 @@ mod tests {
             assert_eq!(sent.msg.message_body, expected);
             assert_eq!(expected["messageType"], sent.msg.client_header.message_type);
             let reply = matches!(action, Action::Reply(..));
+            assert_eq!(
+                sent.msg.client_header.outbox,
+                reply.then(|| ByteBuf::from(vec![7; 8]))
+            );
             assert_eq!(sent.reply_to, reply.then_some(7));
             assert_eq!(sent.msg.client_header.supersedes, (!reply).then_some(7));
         }
@@ -503,7 +523,10 @@ mod tests {
             let (client, mut peer) = UnixStream::pair().unwrap();
             let mut client = Async::new(client).unwrap();
             respond(&mut peer, json!([1, 1, null, reply_body]));
-            assert_eq!(block_on(post(&mut client, "dead", "hello")), Err(expected));
+            assert_eq!(
+                block_on(post(&mut client, "dead", "hello", [42; 8])),
+                Err(expected)
+            );
             drop(client);
             receive(&mut peer);
             assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
@@ -526,7 +549,7 @@ mod tests {
             "/giphy cats",
         ] {
             assert!(is_slash_command(blocked), "{blocked}");
-            assert!(block_on(post(&mut client, "dead", blocked)).is_err());
+            assert!(block_on(post(&mut client, "dead", blocked, [42; 8])).is_err());
         }
         // Ordinary paths and non-builtin leading slashes stay allowed.
         for allowed in [
@@ -538,7 +561,7 @@ mod tests {
             assert!(!is_slash_command(allowed), "{allowed}");
         }
         for action in [
-            crate::actions::Action::Reply(4, "/me hi".into()),
+            crate::actions::Action::Reply(4, "/me hi".into(), [4; 8]),
             crate::actions::Action::Delete(0),
         ] {
             assert!(block_on(crate::rpc::actions::post(&mut client, "dead", &action)).is_err());
@@ -550,7 +573,7 @@ mod tests {
                 "triple":{"tlfid":[1],"topicType":1,"topicID":[2]}
             }}]}]),
         );
-        assert!(block_on(post(&mut client, "dead", "text")).is_err());
+        assert!(block_on(post(&mut client, "dead", "text", [42; 8])).is_err());
         drop(client);
         receive(&mut peer);
         assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);

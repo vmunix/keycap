@@ -98,6 +98,7 @@ impl Inbox {
     fn set_username(&mut self, name: Option<String>) {
         if self.username != name {
             self.username = name;
+            self.reconcile_outgoing();
             self.sort_chats();
         }
     }
@@ -628,7 +629,7 @@ impl Inbox {
                 self.timeline.seek = None;
                 self.timeline.highlight = None;
             }
-            Ok(Page::Sent) => unreachable!("a read cannot send"),
+            Ok(Page::Sent(_)) => unreachable!("a read cannot send"),
             Err(error) if !thread && !self.chats.is_empty() => {
                 self.updates.list_error = Some(error)
             }

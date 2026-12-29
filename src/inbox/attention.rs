@@ -4,6 +4,7 @@ use crate::{
     chat::{Goal, HistoryQuery, Message, Page, Request},
     worker::Pending,
 };
+use gpui_kit::component::ElementExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -51,7 +52,7 @@ impl Hit {
             reason,
             author: msg.author.clone(),
             time: msg.timestamp,
-            summary: crate::actions::excerpt_body(&msg.body),
+            summary: crate::actions::attention_preview(&msg.body),
         })
     }
 }
@@ -203,17 +204,12 @@ pub(super) struct Attention {
     failed: BTreeSet<String>,
     read_only: bool,
     save_failed: bool,
-    selected: Option<(String, u32)>,
-    selected_row: usize,
+    selected: Option<AttentionItem>,
+    visible_selection: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     scroll: UniformListScrollHandle,
 }
 
 impl Attention {
-    pub(super) fn reset_selection(&mut self) {
-        self.selected = None;
-        self.selected_row = 0;
-    }
-
     pub(super) fn observe<'a>(
         &mut self,
         chats: impl IntoIterator<Item = &'a Conversation>,
@@ -670,8 +666,16 @@ impl Inbox {
         items
     }
 
+    pub(super) fn resume_attention(&self) {
+        if let Some(row) = self.attention_selected_index(&self.attention_items()) {
+            self.attention
+                .scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+    }
+
     fn attention_selected_index(&self, items: &[AttentionItem]) -> Option<usize> {
-        let (id, msg) = self.attention.selected.as_ref()?;
+        let (_, id, msg, _) = self.attention.selected.as_ref()?;
         items
             .iter()
             .position(|(_, cid, k, _)| cid == id && k == msg)
@@ -689,13 +693,22 @@ impl Inbox {
         };
         let len = items.len();
         match key {
+            // Scrolling with the mouse can leave the keyboard selection offscreen.
+            // Reveal it before acting, even when a new hit moved it out of view.
+            "enter" | "d" if self.attention.visible_selection.get() != Some(current) => {
+                self.attention
+                    .scroll
+                    .scroll_to_item(current, ScrollStrategy::Nearest);
+                cx.notify();
+                true
+            }
             "up" | "down" => {
                 let next = if key == "up" {
                     (current + len - 1) % len
                 } else {
                     (current + 1) % len
                 };
-                self.attention.selected = Some((items[next].1.clone(), items[next].2));
+                self.attention.selected = Some(items[next].clone());
                 self.attention
                     .scroll
                     .scroll_to_item(next, ScrollStrategy::Nearest);
@@ -709,29 +722,14 @@ impl Inbox {
             }
             "d" => {
                 let (_, id, msg, _) = &items[current];
-                self.dismiss_attention(&items, id, *msg, cx);
+                self.dismiss_attention(id, *msg, cx);
                 true
             }
             _ => false,
         }
     }
 
-    fn dismiss_attention(
-        &mut self,
-        items: &[AttentionItem],
-        id: &str,
-        key: u32,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(current) = self.attention_selected_index(items)
-            && items[current].1 == id
-            && items[current].2 == key
-        {
-            self.attention.selected = items
-                .get(current + 1)
-                .or_else(|| current.checked_sub(1).and_then(|i| items.get(i)))
-                .map(|(_, cid, k, _)| (cid.clone(), *k));
-        }
+    fn dismiss_attention(&mut self, id: &str, key: u32, cx: &mut Context<Self>) {
         if let Some(progress) = self.attention.index.get_mut(id) {
             progress.done(key);
             self.attention.save();
@@ -741,12 +739,14 @@ impl Inbox {
 
     fn attention_row(
         &self,
-        id: &str,
-        key: u32,
-        name: &str,
+        item: &AttentionItem,
+        row_index: usize,
         selected: bool,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
+        let (_, id, key, name) = item;
+        let key = *key;
+        let name = name.as_str();
         let hit = self.attention.index.get(id)?.pending.get(&key)?;
         let theme = cx.theme();
         let (reason, detail, color) = match hit.reason {
@@ -789,7 +789,12 @@ impl Inbox {
             format!("{detail} · {name} · {time}")
         };
         let label = format!("{hint} · {preview}");
-        let open = id.to_owned();
+        let tooltip = if hit.summary.is_empty() {
+            hint
+        } else {
+            preview.clone()
+        };
+        let open = item.clone();
         let done = id.to_owned();
         let heading = div()
             .flex()
@@ -856,9 +861,14 @@ impl Inbox {
             .gap_2()
             .cursor_pointer()
             .tooltip(move |window, cx| {
-                component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+                component::tooltip::Tooltip::new(tooltip.clone())
+                    .max_w(rems(28.))
+                    .build(window, cx)
             })
-            .on_click(cx.listener(move |s, _, w, cx| s.show_hit(open.clone(), key, w, cx)))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.attention.selected = Some(open.clone());
+                s.show_hit(open.1.clone(), key, w, cx);
+            }))
             .child(
                 metadata(cx)
                     .w(rems(3.75))
@@ -888,7 +898,15 @@ impl Inbox {
                 .border_b_1()
                 .border_color(theme.border)
                 .when(selected, |row| {
-                    row.bg(theme.list_active).child(
+                    let visible = self.attention.visible_selection.clone();
+                    row.on_prepaint(move |bounds, window, _| {
+                        // A sliver of a clipped row is not enough to identify it.
+                        if window.content_mask().bounds.contains(&bounds.center()) {
+                            visible.set(Some(row_index));
+                        }
+                    })
+                    .bg(theme.list_active)
+                    .child(
                         div()
                             .absolute()
                             .left_0()
@@ -908,7 +926,7 @@ impl Inbox {
                         .accessibility_label("Done")
                         .tooltip("Done · D · Dismiss without marking the chat read")
                         .on_click(cx.listener(move |s, _, w, cx| {
-                            s.dismiss_attention(&s.attention_items(), &done, key, cx);
+                            s.dismiss_attention(&done, key, cx);
                             s.focus.focus(w, cx);
                         })),
                 ),
@@ -923,16 +941,23 @@ impl Inbox {
         let items = self.attention_items();
         // Bind the highlighted row by identity before a newer item can arrive.
         let selected = self.attention_selected_index(&items).or_else(|| {
-            // A read on another device can remove the selection during triage.
-            let row = self.attention.selected_row.min(items.len().checked_sub(1)?);
-            let (_, id, key, _) = &items[row];
-            self.attention.selected = Some((id.clone(), *key));
+            // Reading a chat may remove several rows at once. Resume at the
+            // next hit in sort order, or the previous one at the end.
+            let row = self
+                .attention
+                .selected
+                .as_ref()
+                .map_or(0, |old| items.partition_point(|item| item < old))
+                .min(items.len().checked_sub(1)?);
+            self.attention.selected = Some(items[row].clone());
             self.attention
                 .scroll
                 .scroll_to_item(row, ScrollStrategy::Nearest);
             Some(row)
         });
-        self.attention.selected_row = selected.unwrap_or_default();
+        if items.is_empty() {
+            self.attention.selected = None;
+        }
         let state = &self.attention;
         let muted = cx.theme().muted_foreground;
         let mut body = div().flex_1().min_h_0().flex().flex_col().when(
@@ -995,15 +1020,15 @@ impl Inbox {
                     "attention-list",
                     items.len(),
                     cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                        s.attention.visible_selection.set(None);
                         let start = range.start;
                         items[range]
                             .iter()
                             .enumerate()
-                            .filter_map(|(offset, (_, id, key, name))| {
+                            .filter_map(|(offset, item)| {
                                 s.attention_row(
-                                    id,
-                                    *key,
-                                    name,
+                                    item,
+                                    start + offset,
                                     selected == Some(start + offset),
                                     cx,
                                 )

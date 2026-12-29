@@ -281,7 +281,7 @@ async fn exchange(
             title,
             group,
         } => send::upload(&mut socket, id, path, title, *group).await,
-        Request::Send { id, body } => send::post(&mut socket, id, body).await,
+        Request::Send { id, body, outbox } => send::post(&mut socket, id, body, *outbox).await,
     }
 }
 
@@ -378,6 +378,8 @@ fn author_label(mut username: String, revoked_at: Option<IgnoredAny>) -> String 
 
 #[derive(Deserialize)]
 struct Header {
+    #[serde(rename = "outboxID")]
+    outbox: Option<serde_bytes::ByteBuf>,
     sender: Option<serde_bytes::ByteBuf>,
     #[serde(rename = "b")]
     bot: Option<serde_bytes::ByteBuf>,
@@ -640,7 +642,7 @@ pub async fn summaries(path: &Path, id: &str, ids: &[u32]) -> Result<Vec<Summary
                 results.push(Summary::Text {
                     id,
                     author: msg.sender_username,
-                    excerpt: crate::actions::excerpt_body(&body),
+                    excerpt: crate::actions::attention_preview(&body),
                 });
             }
             2 => {
@@ -895,9 +897,9 @@ mod tests {
             let response = rmp_serde::to_vec(&json!([1,1,null,{
                 "offline":false,"thread":{"messages":[
                     {"state":4,"placeholder":{"messageID":4,"hidden":true}},
-                    msg(json!({"em":{}}),"private"),
+                    msg(json!({"em":{},"outboxID":[1,2,3,4,5,6,7,8]}),"private"),
                     {"state":2,"error":{"messageID":2,"ctime":1000}},
-                    msg(json!({}),"earlier")
+                    msg(json!({"outboxID":[9,8,7,6,5,4,3,2]}),"earlier")
                 ]}
             }]))
             .unwrap();
@@ -920,10 +922,13 @@ mod tests {
         };
         assert_eq!(newest, 4);
         assert_eq!(messages[0].body, "earlier");
+        assert_eq!(messages[0].meta.outbox, Some([9, 8, 7, 6, 5, 4, 3, 2]));
         assert_eq!(messages[1].body, "Message unavailable");
         assert_eq!(messages[1].day, messages[0].day);
         assert_eq!(messages[1].time, messages[0].time);
         assert_eq!(messages[2].body, "[Exploding message]");
+        assert_eq!(messages[2].meta.outbox, Some([1, 2, 3, 4, 5, 6, 7, 8]));
+        assert!(!messages[2].meta.text);
 
         // Go strings can contain arbitrary bytes. One bad byte must not hide the page.
         let offset = bytes.windows(7).position(|w| w == b"earlier").unwrap();

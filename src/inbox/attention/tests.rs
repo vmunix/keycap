@@ -342,7 +342,7 @@ fn external_read_keeps_triage_near_the_selected_row(cx: &mut TestAppContext) {
         assert_eq!(w.find("open-builds-3").selected(), Some(true));
         w.press("escape", cx);
         w.click("kb-needs-me", cx);
-        assert_eq!(w.find("open-api-5").selected(), Some(true));
+        assert_eq!(w.find("open-builds-3").selected(), Some(true));
     })
     .unwrap();
 }
@@ -637,4 +637,96 @@ fn muted_chats_are_skipped_by_attention_and_requeued_when_unmuted() {
     state.observe(&chats, &settings);
     assert_eq!(state.queue.front().map(String::as_str), Some("api"));
     assert_eq!(state.count(&chats), 1);
+}
+
+#[gpui_kit::test]
+fn offscreen_shortcuts_reveal_before_acting_and_clicks_restore_place(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+    cx.update(init);
+    let mut entity = None;
+    let window = cx.open_window(size(px(800.), px(440.)), |window, cx| {
+        let view = cx.new(|cx| {
+            let mut s = Inbox::new(preview::conversations(), window, cx);
+            s.preview_attention();
+            let progress = s.attention.index.entry("builds".into()).or_default();
+            for key in 1..=25 {
+                progress.pending.insert(
+                    key,
+                    Hit {
+                        time: key.into(),
+                        ..reply()
+                    },
+                );
+            }
+            s
+        });
+        entity = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = entity.unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("kb-needs-me", cx);
+        let top = w.find("open-api-5").bounds().top();
+        w.scroll(
+            "open-api-5",
+            ScrollDelta::Pixels(point(px(0.), px(-46.))),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.find("open-api-5").bounds().center().y < top);
+        w.press("d", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("open-api-5").bounds().top(), top);
+        for key in ["d", "enter"] {
+            assert_eq!(w.find("open-api-5").selected(), Some(true));
+            w.scroll(
+                "open-api-5",
+                ScrollDelta::Pixels(point(px(0.), px(-2400.))),
+                cx,
+            );
+            w.render_frame(cx);
+            assert!(w.try_find("open-api-5").is_none());
+            assert!(w.find("open-builds-1").visible());
+            w.press(key, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("open-api-5").selected(), Some(true));
+        }
+        w.scroll(
+            "open-api-5",
+            ScrollDelta::Pixels(point(px(0.), px(-2400.))),
+            cx,
+        );
+        w.render_frame(cx);
+        w.click("open-builds-2", cx);
+        assert_eq!(view.read(cx).find_hit, Some(2));
+        w.click("kb-needs-me", cx);
+        assert_eq!(w.find("open-builds-2").selected(), Some(true));
+        w.press("d", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("open-builds-1").selected(), Some(true));
+        w.click("open-builds-3", cx);
+        view.update(cx, |s, cx| {
+            // Reading this chat removes hits above our place too. Two older
+            // hits in another chat remain, so keeping the row number skips one.
+            s.attention.index.get_mut("builds").unwrap().pending.clear();
+            let p = s.attention.index.entry("api".into()).or_default();
+            p.pending.insert(3, Hit { time: 2, ..reply() });
+            p.pending.insert(2, Hit { time: 1, ..reply() });
+            cx.notify();
+        });
+        w.click("kb-needs-me", cx);
+        assert_eq!(w.find("open-api-3").selected(), Some(true));
+    })
+    .unwrap();
+}
+
+#[test]
+fn hover_text_keeps_more_than_one_line_without_persisting_bodies() {
+    let mut msg = preview::conversations().remove(0).messages.remove(4);
+    msg.body = format!("{}\nlast word", "é".repeat(150));
+    let hit = Hit::from_message(&msg, "you", &[1], false, &Default::default()).unwrap();
+    assert!(hit.summary.ends_with(" last word"));
+    assert!(serde_json::to_value(&hit).unwrap().get("summary").is_none());
+    assert!(crate::actions::attention_preview(&"é".repeat(1024)).ends_with('…'));
 }
