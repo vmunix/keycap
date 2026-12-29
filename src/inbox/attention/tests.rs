@@ -768,6 +768,7 @@ fn saved_survives_done_reads_and_back_without_persisting_text(cx: &mut TestAppCo
         w.press("v", cx);
         w.render_frame(cx);
         assert!(w.find("open-api-5").visible());
+        assert_eq!(w.find("kb-needs-me").label(), Some("SAVED (1)"));
         assert!(w.try_find("done-api-5").is_none());
         w.press("enter", cx);
         assert_eq!(v.read(cx).find_hit, Some(5));

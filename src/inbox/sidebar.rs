@@ -717,9 +717,17 @@ impl Inbox {
         let top_share = if channels_first { share } else { 1. - share };
         let pins_share = self.settings.pins_share.clamp(0.1, 0.8);
         let min_pane = px(if self.settings.compact { 58. } else { 80. });
+        // A personal section header shares the uniform list's row height.
+        // Keep the heading and its first chat visible together.
+        let pins_min = if matches!(pins.first(), Some(Row::Section(..))) {
+            (cx.theme().font_size * if self.settings.compact { 4. } else { 6.5 }).max(min_pane)
+        } else {
+            min_pane
+        };
         let panel = |index, rows, fraction| {
+            let minimum = if index == 0 { pins_min } else { min_pane };
             resizable_panel()
-                .size_range(min_pane..Pixels::MAX)
+                .size_range(minimum..Pixels::MAX)
                 .h(relative(fraction))
                 .child(pane(index, rows).size_full())
         };
@@ -977,15 +985,29 @@ impl Inbox {
                         .test_support()
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
                         .child(Self::heading("Recent", recent.len(), cx))
-                        .children(recent.iter().enumerate().map(|(i, index)| {
-                            self.row(
-                                &self.chats[*index],
-                                i == self.navigation.index.min(recent.len() - 1),
-                                cx,
+                        .child(
+                            uniform_list(
+                                "recent-rows",
+                                recent.len(),
+                                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                                    range
+                                        .map(|i| {
+                                            s.row(
+                                                &s.chats[recent[i]],
+                                                i == s.navigation.index.min(recent.len() - 1),
+                                                cx,
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                }),
                             )
-                        }))
+                            .track_scroll(&self.navigation.recent_scroll)
+                            .min_h_0()
+                            .flex_1(),
+                        )
                         .into_any_element()
                 }
             })
@@ -1195,6 +1217,33 @@ mod tests {
                 (dm_height * share - height * (1. - share)).abs() < px(2.),
                 "dm={dm_height:?} channels={height:?} share={share}"
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn short_window_keeps_the_quiet_heading_with_the_first_chat(cx: &mut TestAppContext) {
+        cx.update(init);
+        let win = cx.open_window(size(px(720.), px(440.)), |w, cx| {
+            gpui_kit::component::Theme::update(cx, |t| t.font_size = px(19.2));
+            let v = cx.new(|cx| {
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.settings.quiet.insert("builds".into());
+                s.settings.feeds_collapsed = false;
+                s.settings.pins_share = 0.1;
+                s.sort_chats();
+                s
+            });
+            Root::new(v, w, cx)
+        });
+        cx.update_window(win.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("api", cx);
+            w.click("builds", cx);
+            w.render_frame(cx);
+            let list = w.find(("chat-list", 0usize)).bounds();
+            assert!(w.find("feeds-heading").bounds().top() >= list.top() - px(1.));
+            assert!(w.find("builds").bounds().bottom() <= list.bottom() + px(1.));
         })
         .unwrap();
     }

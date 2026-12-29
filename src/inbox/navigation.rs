@@ -22,6 +22,8 @@ pub(super) struct Navigation {
     forward: VecDeque<Visit>,
     pub recent: VecDeque<String>,
     pub index: usize,
+    pub recent_scroll: UniformListScrollHandle,
+    pub filter_target: Option<(String, String)>,
     pub show_recent: bool,
     pub search_target: Option<(String, u32)>,
 }
@@ -245,6 +247,110 @@ mod tests {
             });
             Root::new(v, w, cx)
         });
+    }
+    #[gpui_kit::test]
+    fn browsing_a_filter_commits_one_visit_and_escape_cancels(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(crate::init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(720.), px(440.)), |w, cx| {
+            let v = cx.new(|cx| Inbox::new(crate::preview::conversations(), w, cx));
+            entity = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        let v = entity.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("dm-1", cx);
+            assert_eq!(v.read(cx).navigation.back.len(), 1);
+            w.click("search", cx);
+            w.input("forge", cx);
+            w.press("down", cx);
+            assert_eq!(w.find("thread").label(), Some("forge #builds"));
+            assert_eq!(v.read(cx).selected.as_deref(), Some("dm-1"));
+            w.press("escape", cx);
+            assert_eq!(v.read(cx).navigation.back.len(), 1);
+            assert_eq!(w.find("thread").label(), Some("maya"));
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.click("search", cx);
+            w.input("forge", cx);
+            for _ in 0..3 {
+                w.press("down", cx);
+            }
+            assert_eq!(w.find("thread").label(), Some("forge #builds"));
+            w.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(v.read(cx).selected.as_deref(), Some("builds"));
+            assert_eq!(v.read(cx).navigation.back.len(), 2);
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-["
+                } else {
+                    "alt-left"
+                },
+                cx,
+            );
+            assert_eq!(v.read(cx).selected.as_deref(), Some("dm-1"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn sixth_recent_is_revealed_at_large_scale(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(crate::init);
+        let mut entity = None;
+        let win = cx.open_window(size(px(720.), px(440.)), |w, cx| {
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(19.2));
+            let v = cx.new(|cx| {
+                let mut chats = crate::preview::conversations();
+                for i in 0..6 {
+                    let mut c = crate::preview::conversations().remove(0);
+                    c.id = format!("recent-{i}");
+                    chats.push(c);
+                }
+                let mut s = Inbox::new(chats, w, cx);
+                s.selected = Some("api".into());
+                s.settings.keybind_bar = false;
+                s.navigation.recent = (0..6).map(|i| format!("recent-{i}")).collect();
+                s
+            });
+            entity = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        let v = entity.unwrap();
+        cx.update_window(win.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-k"
+                } else {
+                    "ctrl-k"
+                },
+                cx,
+            );
+            w.press("up", cx);
+            w.render_frame(cx);
+            let row = w.find("recent-5");
+            assert!(row.visible());
+            assert_eq!(row.selected(), Some(true));
+            assert!(row.bounds().bottom() <= w.find("recent-chats").bounds().bottom() + px(1.));
+            w.input("forge", cx);
+            w.press("escape", cx);
+        })
+        .unwrap();
+        cx.update_window(win.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("recent-0").visible());
+            assert_eq!(w.find("recent-0").selected(), Some(true));
+            w.press("up", cx);
+            w.press("enter", cx);
+            assert_eq!(v.read(cx).selected.as_deref(), Some("recent-5"));
+        })
+        .unwrap();
     }
     #[gpui_kit::test]
     fn back_forward_recents_and_new_branch(cx: &mut gpui_kit::TestAppContext) {

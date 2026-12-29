@@ -221,6 +221,18 @@ impl Inbox {
                     inbox.dismiss_panel(cx);
                 }
                 inbox.navigation.index = 0;
+                let query = inbox.search.read(cx).value();
+                if query.is_empty() {
+                    inbox
+                        .navigation
+                        .recent_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
+                }
+                // Changes can arrive after a keypress for the same query.
+                inbox
+                    .navigation
+                    .filter_target
+                    .take_if(|(q, _)| q != query.as_str());
                 inbox.reveal_active = true;
                 cx.notify();
             }
@@ -325,6 +337,9 @@ impl Inbox {
         }
         self.navigation.show_recent = !self.navigation.recent.is_empty();
         self.navigation.index = 0;
+        self.navigation
+            .recent_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
         self.search.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -379,7 +394,7 @@ impl Inbox {
         )
     }
 
-    pub(super) fn panel_rail(
+    fn panel_title(
         &self,
         id: &'static str,
         label: &str,
@@ -401,6 +416,16 @@ impl Inbox {
                 )
                 .child(panel_label(label, cx)),
             )
+    }
+
+    pub(super) fn panel_rail(
+        &self,
+        id: &'static str,
+        label: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        self.panel_title(id, label, window, cx)
             .child(self.close_button(cx))
     }
 
@@ -542,10 +567,18 @@ impl Inbox {
             })
             .map(|(i, _)| i)
             .collect();
-        let active = matches
-            .iter()
-            .position(|&i| Some(&self.chats[i].id) == self.selected.as_ref())
-            .unwrap_or(0);
+        let find = |id: &String| matches.iter().position(|&i| &self.chats[i].id == id);
+        let active = if words.is_empty() {
+            None
+        } else {
+            self.navigation
+                .filter_target
+                .as_ref()
+                .filter(|(q, _)| q == self.search.read(cx).value().as_str())
+                .and_then(|(_, id)| find(id))
+        }
+        .or_else(|| self.selected.as_ref().and_then(find))
+        .unwrap_or(0);
         (matches, active)
     }
 
@@ -587,6 +620,7 @@ impl Inbox {
 
     fn select_destination(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.navigation.show_recent = false;
+        self.navigation.filter_target = None;
         self.dismiss_panel(cx);
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -628,7 +662,7 @@ impl Inbox {
         let selected = self.selected.as_ref() == Some(&self.chats[matches[index]].id)
             || matches!(self.status, Status::Preview);
         let searching = !self.search.read(cx).value().trim().is_empty();
-        let start = usize::from(backwards || selected);
+        let start = usize::from(backwards || selected || searching);
         let Some(id) = (start..start + matches.len()).find_map(|step| {
             let delta = if backwards {
                 matches.len() - step
@@ -642,10 +676,21 @@ impl Inbox {
         };
         if self.search.read(cx).focus_handle(cx).is_focused(window) {
             if !matches!(self.panel, Some(Panel::Sections { .. } | Panel::Feeds)) {
-                if self.selected.as_ref() != Some(&id) {
-                    self.record_visit(window, cx);
+                if searching {
+                    if self.panel_is(PanelKind::Find) {
+                        self.dismiss_panel(cx);
+                    }
+                    // Browsing matches should not load threads or add visits.
+                    self.navigation.filter_target =
+                        Some((self.search.read(cx).value().to_string(), id));
+                    self.reveal_active = true;
+                    cx.notify();
+                } else {
+                    if self.selected.as_ref() != Some(&id) {
+                        self.record_visit(window, cx);
+                    }
+                    self.open(id, cx);
                 }
-                self.open(id, cx);
             }
         } else {
             self.select(id, window, cx);
@@ -776,11 +821,14 @@ impl Inbox {
         &self,
         chat: &Conversation,
         detail_overlay: bool,
-        show_header_find: bool,
+        thread_width: Pixels,
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let short_header = thread_width < window.rem_size() * 30.;
+        let show_header_find = !self.settings.keybind_bar
+            || window.viewport_size().width < window.rem_size() * WIDE_KEYBIND_BAR_REMS;
         let drop_id = chat.id.clone();
         let name = chat.display_name(self.username.as_deref());
         let offline = matches!(
@@ -810,8 +858,11 @@ impl Inbox {
                 row = row
                     .child(
                         div()
+                            .id("thread-channel")
+                            .test_support()
                             .min_w_0()
-                            .max_w(relative(0.65))
+                            .flex_shrink_0()
+                            .max_w(relative(0.72))
                             .truncate()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -828,7 +879,7 @@ impl Inbox {
                         .child(name.clone()),
                 );
             }
-            row.when(!subtitle.is_empty(), |row| {
+            row.when(!short_header && !subtitle.is_empty(), |row| {
                 row.child(metadata(cx).flex_shrink_0().child("·")).child(
                     div()
                         .min_w_0()
@@ -867,6 +918,7 @@ impl Inbox {
         let show_repo_chip = is_channel
             && !channel_repo.is_empty()
             && !show_header_find
+            && !short_header
             && !(self.detail.open && !detail_overlay);
         let minimap = self.timeline_minimap(chat, cx);
         let has_minimap = minimap.is_some();
@@ -934,12 +986,22 @@ impl Inbox {
                                     Button::new("find-message")
                                         .ghost()
                                         .xsmall()
-                                        .label(if cfg!(target_os = "macos") {
-                                            "Find  ⌘F"
-                                        } else {
-                                            "Find  Ctrl+F"
+                                        .when(short_header, |b| {
+                                            b.icon(IconName::Search)
+                                                .accessibility_label("Find messages")
                                         })
-                                        .tooltip("Find messages in this chat")
+                                        .when(!short_header, |b| {
+                                            b.label(if cfg!(target_os = "macos") {
+                                                "Find  ⌘F"
+                                            } else {
+                                                "Find  Ctrl+F"
+                                            })
+                                        })
+                                        .tooltip(if cfg!(target_os = "macos") {
+                                            "Find messages in this chat · ⌘F"
+                                        } else {
+                                            "Find messages in this chat · Ctrl+F"
+                                        })
                                         .on_click(cx.listener(|inbox, _, window, cx| {
                                             inbox.show_panel(PanelKind::Find, window, cx)
                                         })),
@@ -950,7 +1012,15 @@ impl Inbox {
                                     .ghost()
                                     .xsmall()
                                     .selected(self.detail.open)
-                                    .label("Inspector")
+                                    .when(short_header, |b| {
+                                        b.icon(if self.detail.open {
+                                            IconName::PanelRightClose
+                                        } else {
+                                            IconName::PanelRightOpen
+                                        })
+                                        .accessibility_label("Inspector")
+                                    })
+                                    .when(!short_header, |b| b.label("Inspector"))
                                     .tooltip(if cfg!(target_os = "macos") {
                                         "Conversation details and settings  ⌘."
                                     } else {
@@ -984,6 +1054,7 @@ impl Inbox {
                             .children(minimap)
                             .when(
                                 self.selected.as_ref() == Some(&chat.id)
+                                    && !matches!(self.status, Status::Preview)
                                     && !self.history.is_following_tail(),
                                 |pane| {
                                     let base_right = if has_minimap { px(24.) } else { px(16.) };
@@ -1144,8 +1215,13 @@ impl Inbox {
         let mac = cfg!(target_os = "macos");
         let wide = viewport_width >= rem * WIDE_KEYBIND_BAR_REMS;
         let extra_wide = viewport_width >= rem * 64.;
+        let panel_kind = self.panel.as_ref().map(Panel::kind);
         let attention_count = self.attention.count(&self.chats);
-        let needs_me_label = if attention_count > 99 {
+        let viewing_saved =
+            panel_kind == Some(PanelKind::Attention) && self.attention.viewing_saved;
+        let needs_me_label = if viewing_saved {
+            format!("SAVED ({})", self.attention.saved_count(&self.chats))
+        } else if attention_count > 99 {
             "NEEDS ME (99+)".to_owned()
         } else if attention_count > 0 {
             format!("NEEDS ME ({attention_count})")
@@ -1241,7 +1317,6 @@ impl Inbox {
                 .child(div().text_color(theme.muted_foreground).child(label))
         };
         let sep = || div().w(px(1.)).h(px(12.)).flex_shrink_0().bg(theme.border);
-        let panel_kind = self.panel.as_ref().map(Panel::kind);
         let in_chat = matches!(panel_kind, None | Some(PanelKind::Find));
         let cursor = self
             .cursor_message(cx)
@@ -1423,8 +1498,20 @@ impl Inbox {
                 "kb-needs-me",
                 needs_me_label,
                 panel_kind == Some(PanelKind::Attention),
-                if mac { "⇧⌘I" } else { "^⇧I" },
-                |s, window, cx| s.show_attention(false, window, cx),
+                if viewing_saved {
+                    "Esc"
+                } else if mac {
+                    "⇧⌘I"
+                } else {
+                    "^⇧I"
+                },
+                |s, window, cx| {
+                    if s.panel_is(PanelKind::Attention) {
+                        s.close_panel(window, cx)
+                    } else {
+                        s.show_attention(false, window, cx)
+                    }
+                },
             ))
             .when(wide || panel_kind == Some(PanelKind::SearchInbox), |bar| {
                 bar.child(mode_tab(
@@ -1536,6 +1623,9 @@ impl Render for Inbox {
                             "enter" => s.select(s.chats[rows[i]].id.clone(), window, cx),
                             _ => s.focus.focus(window, cx),
                         }
+                        s.navigation
+                            .recent_scroll
+                            .scroll_to_item(s.navigation.index, ScrollStrategy::Nearest);
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -1615,7 +1705,7 @@ impl Render for Inbox {
                     } else if s.panel.is_some() {
                         s.close_panel(window, cx);
                         cx.stop_propagation();
-                    } else if s.cancel_target(window, cx) {
+                    } else if !active_search && s.cancel_target(window, cx) {
                         cx.stop_propagation();
                     } else if !has_completion
                         && !active_search
@@ -1691,8 +1781,13 @@ impl Render for Inbox {
         let rem = window.rem_size();
         // Keep at least 22 rem for messages and the composer when docking Inspector.
         let detail_overlay = viewport_width - sidebar_width - detail::WIDTH < rem * 22.;
-        let show_header_find =
-            !self.settings.keybind_bar || viewport_width < rem * WIDE_KEYBIND_BAR_REMS;
+        let thread_width = viewport_width
+            - sidebar_width
+            - if self.detail.open && !detail_overlay {
+                detail::WIDTH
+            } else {
+                px(0.)
+            };
         let content: AnyElement = match self.panel {
             Some(Panel::Attention) => self.attention_panel(window, cx).into_any_element(),
             Some(Panel::SearchInbox { .. }) => {
@@ -1703,7 +1798,7 @@ impl Render for Inbox {
             Some(Panel::Settings) => self.preferences(window, cx).into_any_element(),
             _ => match active {
                 Some(i) => self
-                    .thread(&self.chats[i], detail_overlay, show_header_find, window, cx)
+                    .thread(&self.chats[i], detail_overlay, thread_width, window, cx)
                     .into_any_element(),
                 None => div()
                     .flex_1()
@@ -2283,6 +2378,11 @@ mod tests {
                 assert!(details_btn.right() <= px(width));
                 let thread = w.find("thread").bounds();
                 assert_eq!(thread.size.height, super::TOP_RAIL_HEIGHT - px(1.));
+                if width == 720. {
+                    assert_eq!(w.find("toggle-details").label(), Some("Inspector"));
+                    assert_eq!(w.find("find-message").label(), Some("Find messages"));
+                    assert!(w.find("thread-channel").bounds().size.width >= px(90.));
+                }
             })
             .unwrap();
         }
