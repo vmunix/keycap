@@ -675,6 +675,13 @@ mod tests {
                 inbox.choose("api", 31, cx);
                 inbox.set_mode("api", Some(Mode::Reply), window, cx);
             });
+            window.click("search", cx);
+            window.input("forge", cx);
+            window.press("down", cx);
+            window.press("escape", cx);
+            assert!(entity.read(cx).drafts["api"].composing_response());
+            assert!(entity.read(cx).search.read(cx).value().is_empty());
+            window.click("composer", cx);
             window.press("escape", cx);
             assert!(entity.read(cx).drafts["api"].target.is_none());
 

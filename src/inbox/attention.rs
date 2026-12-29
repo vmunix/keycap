@@ -1175,7 +1175,7 @@ impl Inbox {
             format!("Saved · {}", state.saved_count(&self.chats))
         };
         let header = self
-            .panel_rail(
+            .panel_title(
                 "attention-header",
                 &format!("{title} · {}", items.len()),
                 window,
@@ -1188,7 +1188,8 @@ impl Inbox {
                     .label(other)
                     .tooltip("Switch between Needs me and Saved · V")
                     .on_click(cx.listener(move |s, _, w, cx| s.show_attention(!saved, w, cx))),
-            );
+            )
+            .child(self.close_button(cx));
         let shell = div().flex_1().min_w_0().flex().flex_col().child(header);
         if items.is_empty() {
             return shell.child(body);
@@ -1199,7 +1200,12 @@ impl Inbox {
             let (sender, text) = if hit.summary.is_empty() {
                 (name.clone(), format!("Message #{key} · Open for context"))
             } else {
-                (format!("{} · {name}", hit.author), hit.summary.clone())
+                let sender = if hit.author.is_empty() || name.eq_ignore_ascii_case(&hit.author) {
+                    name.clone()
+                } else {
+                    format!("{} · {name}", hit.author)
+                };
+                (sender, hit.summary.clone())
             };
             Some(
                 div()

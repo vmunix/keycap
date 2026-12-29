@@ -296,6 +296,20 @@ impl Inbox {
             return;
         };
         let mut messages = std::mem::take(&mut chat.messages);
+        // Returning before the refresh finishes can reuse the same provisional
+        // rows, but only if no change invalidated their entry in the meantime.
+        if matches!(self.status, Status::Loading) {
+            if let Some((_, _, rows)) = self
+                .updates
+                .recent
+                .iter_mut()
+                .find(|(key, latest, _)| key == id && *latest == chat.latest)
+                && rows.is_empty()
+            {
+                *rows = messages;
+            }
+            return;
+        }
         if !self.updates.registered
             || self.updates.thread.active.is_some()
             || !matches!(
@@ -322,15 +336,17 @@ impl Inbox {
         self.reset_history(cx);
         self.status = Status::Loading;
         if let Some(id) = self.selected.as_ref()
-            && let Some(i) = self.updates.recent.iter().position(|(key, _, _)| key == id)
-            && let Some((_, latest, rows)) = self.updates.recent.remove(i)
             && !self.timeline.positions.contains_key(id)
+            && let Some((_, latest, rows)) =
+                self.updates.recent.iter_mut().find(|(key, _, _)| key == id)
             && !self.inbox_offline
             && let Some(chat) = self
                 .chats
                 .iter_mut()
-                .find(|c| &c.id == id && c.latest == latest)
+                .find(|c| &c.id == id && c.latest == *latest)
         {
+            // Leave the key in the cache so change events can invalidate it.
+            let rows = std::mem::take(rows);
             self.history.reset(rows.len());
             self.timeline.galleries.layout(&rows);
             chat.messages = rows;
@@ -573,6 +589,11 @@ impl Inbox {
     }
 
     fn apply(&mut self, result: Result<Page, &'static str>, thread: bool, cx: &mut Context<Self>) {
+        if thread {
+            self.updates
+                .recent
+                .retain(|(id, _, _)| Some(id) != self.selected.as_ref());
+        }
         // Replace provisional rows even for an empty offline page or error.
         if thread
             && matches!(self.status, Status::Loading)
@@ -1129,6 +1150,130 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn filtered_browsing_leaves_find_and_waits_for_enter(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(940.), px(620.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                for c in &mut chats[1..] {
+                    c.messages.clear();
+                }
+                let mut s = Inbox::new(chats, w, cx);
+                s.selected = Some("api".into());
+                s.backend = Some(crate::backend::Backend("unused".into()));
+                s.status = Status::Ready {
+                    thread_offline: false,
+                };
+                s.history.reset(s.chats[0].messages.len());
+                s
+            });
+            entity = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        let v = entity.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("search", cx);
+            w.input("forge", cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-f"
+                } else {
+                    "ctrl-f"
+                },
+                cx,
+            );
+            w.input("421", cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert_eq!(v.read(cx).find_hit, Some(5));
+            w.click("search", cx);
+            w.press("down", cx);
+            assert!(v.read(cx).panel.is_none());
+            assert_eq!(v.read(cx).active_chat(cx).unwrap().id, "builds");
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-g"
+                } else {
+                    "ctrl-g"
+                },
+                cx,
+            );
+            let s = v.read(cx);
+            assert_eq!(s.selected.as_deref(), Some("api"));
+            assert!(s.updates.thread.active.is_none());
+            assert!(s.find_hit.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn live_changes_invalidate_borrowed_rows_and_refresh_replaces_them(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.backend = Some(crate::backend::Backend("unused".into()));
+                s.selected = Some("api".into());
+                s.status = Status::Ready {
+                    thread_offline: false,
+                };
+                s.updates.registered = true;
+                s.timeline.newest = s.chats[0].latest;
+                s.history.reset(s.chats[0].messages.len());
+                s.history.set_follow_mode(gpui_kit::FollowMode::Tail);
+                s
+            });
+            v.update(cx, |s, cx| {
+                let round_trip = |s: &mut Inbox, cx: &mut gpui_kit::Context<Inbox>| {
+                    s.open("builds".into(), cx);
+                    s.open("api".into(), cx);
+                };
+                round_trip(s, cx);
+                assert_eq!(s.history.item_count(), 5);
+                s.on_change(crate::chat::Change::Thread("api".into()), cx);
+                round_trip(s, cx);
+                assert_eq!(s.history.item_count(), 0);
+                let mut fresh = preview::conversations().remove(0).messages;
+                fresh[0].body = "Fresh".into();
+                s.updates.thread = Default::default();
+                s.apply(
+                    Ok(Page::Thread(crate::chat::ThreadPage {
+                        messages: fresh,
+                        newest: 5,
+                        events: 5,
+                        next: None,
+                        offline: false,
+                    })),
+                    true,
+                    cx,
+                );
+                round_trip(s, cx);
+                assert_eq!(s.chats[0].messages[0].body, "Fresh");
+                s.apply(
+                    Ok(Page::Thread(crate::chat::ThreadPage {
+                        messages: vec![],
+                        newest: 6,
+                        events: 1,
+                        next: None,
+                        offline: false,
+                    })),
+                    true,
+                    cx,
+                );
+                assert!(s.chats[0].messages.is_empty());
+                assert!(s.updates.recent.is_empty());
+            });
+            Root::new(v, w, cx)
+        });
+    }
+
+    #[gpui_kit::test]
     fn warm_switch_paints_before_service_reply(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
         cx.update(crate::init);
@@ -1163,7 +1308,13 @@ mod tests {
                 s.history.item_count()
             );
             assert!(matches!(s.status, super::Status::Loading));
-            assert!(s.history.item_count() > 0);
+            assert_eq!(s.history.item_count(), 5);
+            v.update(cx, |s, cx| {
+                // A second round trip before the service responds is warm too.
+                s.select("builds".into(), w, cx);
+                s.select("api".into(), w, cx);
+                assert_eq!(s.history.item_count(), 5);
+            });
             v.update(cx, |s, cx| {
                 s.panel = Some(super::super::Panel::Find { hits: vec![0] });
                 s.find_hit = Some(s.chat("api").unwrap().messages[0].id);
@@ -1171,6 +1322,7 @@ mod tests {
                 assert!(s.find_hit.is_none());
                 assert!(s.chat("api").unwrap().messages.is_empty());
                 assert_eq!(s.history.item_count(), 0);
+                assert!(s.updates.recent.is_empty());
             });
         })
         .unwrap();
