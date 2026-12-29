@@ -34,6 +34,8 @@ cargo run --locked --release -- --preview  # Fictional chats, no login
 By default, a focused chat is marked read after one second at the bottom.
 You can turn this off in Preferences. External link previews are opt-in.
 
+Type `:` and a name or open the emoji picker for stock and current-team emoji.
+
 ## Shortcuts
 
 | Action | macOS | Linux |

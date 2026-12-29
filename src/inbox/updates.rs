@@ -103,6 +103,8 @@ impl Inbox {
             self.updates.recent.clear();
             if self.username.is_some() {
                 self.navigation = Default::default();
+                self.picker = None;
+                self.emojis.reset_catalog();
             }
             self.username = name;
             self.reconcile_outgoing();
@@ -133,6 +135,8 @@ impl Inbox {
         // Start the first read after subscription so no change can fall between them.
         self.reads.failed.clear();
         self.detail.reset_members();
+        self.picker = None;
+        self.emojis.reset_catalog();
         self.identify(cx);
         self.timeline.loading_older = false;
         self.timeline.seek = None;

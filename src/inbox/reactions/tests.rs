@@ -931,3 +931,134 @@ fn reactions_work_without_disturbing_reply_and_preserve_errors_and_quit_guard(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn custom_picker_and_completion_keep_the_service_alias(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        view.update(cx, |s, _| {
+            s.emojis.catalog_chat = Some("api".into());
+            s.emojis.catalog = vec![crate::actions::CustomEmoji {
+                alias: "partyblob#2".into(),
+                source: crate::actions::EmojiSource::Stock("wave".into()),
+            }];
+        });
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            cx,
+        );
+        w.input(":partyblob#2", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("emoji-suggestion", 0usize)).label(),
+            Some(":partyblob#2:")
+        );
+        w.press("tab", cx);
+        assert_eq!(
+            view.read(cx).drafts["api"].input.read(cx).value(),
+            ":partyblob#2:"
+        );
+        w.click("insert-emoji", cx);
+        w.click(("emoji-category", CATEGORIES.len()), cx);
+        assert_eq!(w.find(("emoji", 0usize)).label(), Some(":partyblob#2:"));
+        w.click(("emoji", 0usize), cx);
+        assert_eq!(
+            view.read(cx).drafts["api"].input.read(cx).value(),
+            ":partyblob#2::partyblob#2:"
+        );
+        w.right_click("reaction-target", cx);
+        w.input("partyblob", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find(("emoji", 0usize)).label(), Some(":partyblob#2:"));
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| {
+        assert_eq!(
+            view.read(cx).reactions.pending_for("api").unwrap().1,
+            ":partyblob#2:"
+        );
+        view.update(cx, |s, cx| s.select("builds".into(), w, cx));
+        assert!(view.read(cx).emojis.catalog.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn late_team_emoji_respect_the_current_choice_and_escape(cx: &mut TestAppContext) {
+    cx.update(init);
+    for dismissed in [false, true] {
+        let (window, view) = fixture(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-a"
+                } else {
+                    "ctrl-a"
+                },
+                cx,
+            );
+            w.input(":wa", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let first = w
+                .find(("emoji-suggestion", 0usize))
+                .label()
+                .unwrap()
+                .to_owned();
+            if dismissed {
+                w.press("escape", cx);
+            }
+            view.update(cx, |s, cx| {
+                s.emojis.catalog = vec![crate::actions::CustomEmoji {
+                    alias: "wave#2".into(),
+                    source: crate::actions::EmojiSource::Stock("wave".into()),
+                }];
+                s.refresh_completion(w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            if dismissed {
+                assert!(!view.read(cx).drafts["api"].has_completion());
+            } else {
+                assert_eq!(
+                    w.find(("emoji-suggestion", 1usize)).label(),
+                    Some(first.as_str())
+                );
+                w.press("tab", cx);
+                assert!(
+                    !view.read(cx).drafts["api"]
+                        .input
+                        .read(cx)
+                        .value()
+                        .contains("#2")
+                );
+            }
+            w.right_click("reaction-target", cx);
+            w.input(":wave:", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(("emoji", 0usize)).label(), Some(":wave:"));
+        })
+        .unwrap();
+    }
+}

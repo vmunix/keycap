@@ -489,6 +489,7 @@ impl Inbox {
             self.navigation.recent.push_front(previous);
             self.navigation.recent.truncate(8);
         }
+        self.emojis.reset_catalog();
         let old = self.selected.replace(id.clone());
         if let Some(previous) = old.as_ref()
             && previous != &id

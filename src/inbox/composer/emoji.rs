@@ -17,6 +17,7 @@ use std::ops::Range;
 
 #[derive(Clone)]
 enum Choice {
+    Custom(crate::actions::CustomEmoji),
     Emoji {
         emoji: &'static Emoji,
         label: &'static str,
@@ -34,6 +35,7 @@ impl Choice {
     fn key(&self) -> String {
         match self {
             Self::Emoji { emoji, .. } => emoji.code.to_owned(),
+            Self::Custom(e) => format!(":{}:", e.alias),
             Self::Mention { name, .. } => format!("@{name}"),
             Self::Channel { name } => format!("#{name}"),
         }
@@ -42,6 +44,7 @@ impl Choice {
     fn label(&self) -> String {
         match self {
             Self::Emoji { label, .. } => (*label).to_owned(),
+            Self::Custom(e) => format!(":{}:", e.alias),
             Self::Mention { name, .. } => format!("@{name}"),
             Self::Channel { name } => format!("#{name}"),
         }
@@ -50,6 +53,7 @@ impl Choice {
     fn replacement(&self) -> String {
         match self {
             Self::Emoji { emoji, .. } => emoji.glyph.to_owned(),
+            Self::Custom(e) => format!(":{}:", e.alias),
             Self::Mention { name, .. } => format!("@{name} "),
             Self::Channel { name } => format!("#{name} "),
         }
@@ -71,9 +75,9 @@ fn boundary_ok(prefix: &str) -> bool {
 }
 
 // Only start a shortcode at a word boundary. Leave times, URLs and :: paths alone.
-fn shortcode(text: &str, cursor: usize) -> Option<Range<usize>> {
+pub(super) fn shortcode(text: &str, cursor: usize) -> Option<Range<usize>> {
     let (before, after) = text.split_at(cursor);
-    let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+');
+    let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '#');
     let (prefix, query) = before.rsplit_once(':')?;
     // Keep one-character emoticons such as :D and :P literal.
     if query.len() < 2
@@ -259,14 +263,28 @@ impl Completion {
         let cursor = input.cursor();
         if let Some(range) = shortcode(text, cursor) {
             let query = text[range.clone()].to_ascii_lowercase();
-            let choices: Vec<Choice> = reactions::results_ranked(&query, &inbox.frequent_reactions)
+            let prefix = query.trim_start_matches(':');
+            let stock = reactions::results_ranked(&query, &inbox.frequent_reactions)
                 .into_iter()
-                .take(5)
                 .map(|emoji| Choice::Emoji {
                     label: emoji.matching_name(&query),
                     emoji,
-                })
+                });
+            let mut custom: Vec<_> = inbox
+                .emojis
+                .catalog
+                .iter()
+                .filter(|e| e.alias.to_lowercase().starts_with(prefix))
                 .collect();
+            custom.sort_by_key(|e| !e.alias.eq_ignore_ascii_case(prefix));
+            let custom = custom.into_iter().take(4).cloned().map(Choice::Custom);
+            let mut choices: Vec<_> = custom.chain(stock).take(5).collect();
+            choices.sort_by_key(|choice| {
+                !choice
+                    .label()
+                    .trim_matches(':')
+                    .eq_ignore_ascii_case(prefix)
+            });
             if !choices.is_empty() {
                 return Some(Self {
                     range,
@@ -306,6 +324,32 @@ impl Completion {
 }
 
 impl Inbox {
+    pub(in crate::inbox) fn refresh_completion(&mut self, w: &Window, cx: &App) {
+        let Some(id) = &self.selected else { return };
+        let Some(d) = self.drafts.get(id) else { return };
+        let input = d.input.read(cx);
+        if !input.focus_handle(cx).is_focused(w) || d.readonly() || !self.emojis.complete_on_load {
+            return;
+        }
+        let text = input.value();
+        if shortcode(&text, input.cursor()).is_some() {
+            let mut next = Completion::new(input, &text, self, id);
+            if let (Some(old), Some(new)) = (&d.completion, &mut next) {
+                let selected = &old.choices[old.index];
+                if let Some(i) = new
+                    .choices
+                    .iter()
+                    .position(|choice| choice.key() == selected.key())
+                {
+                    new.index = i;
+                } else {
+                    new.choices[old.index] = selected.clone();
+                    new.index = old.index;
+                }
+            }
+            self.drafts.get_mut(id).unwrap().completion = next;
+        }
+    }
     fn completion(&mut self) -> Option<&mut Completion> {
         self.drafts
             .get_mut(self.selected.as_ref()?)?
@@ -323,6 +367,7 @@ impl Inbox {
     }
 
     fn dismiss_completion(&mut self, cx: &mut Context<Self>) {
+        self.emojis.complete_on_load = false;
         if let Some(id) = &self.selected
             && let Some(draft) = self.drafts.get_mut(id)
             && draft.completion.take().is_some()
@@ -412,6 +457,9 @@ impl Inbox {
                 .when(i == list.index, |v| v.bg(cx.theme().accent))
                 .hover(|v| v.bg(cx.theme().muted));
             row = match choice {
+                Choice::Custom(item) => row
+                    .child(self.custom_icon(item, cx))
+                    .child(div().flex_1().truncate().text_sm().child(label)),
                 Choice::Emoji { emoji, .. } => row
                     .child(div().text_size(px(19.)).child(emoji.glyph))
                     .child(div().flex_1().truncate().text_sm().child(label)),

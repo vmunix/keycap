@@ -19,6 +19,10 @@ const RETRY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 pub(super) struct Emojis {
+    pub catalog: Vec<crate::actions::CustomEmoji>,
+    pub catalog_chat: Option<String>,
+    pub complete_on_load: bool,
+    catalog_task: Option<Task<()>>,
     visible: HashSet<EmojiImage>,
     pending: HashMap<EmojiImage, Task<()>>,
     cache: HashMap<EmojiImage, Loaded>,
@@ -30,6 +34,13 @@ struct Loaded {
 }
 
 impl Emojis {
+    pub(super) fn reset_catalog(&mut self) {
+        self.catalog.clear();
+        self.complete_on_load = false;
+        self.catalog_chat = None;
+        self.catalog_task = None;
+    }
+
     pub(super) fn begin_frame(&mut self) {
         self.visible.clear();
     }
@@ -116,6 +127,75 @@ fn stock_glyph(target: &str) -> Option<&'static str> {
 }
 
 impl Inbox {
+    // Fetch on first use in a conversation. Stick to stock choices on an
+    // unavailable service, and release the catalog on switch or Refresh.
+    pub(super) fn ensure_catalog(
+        &mut self,
+        chat: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.emojis.catalog_chat.as_deref() == Some(chat)
+            || self.selected.as_deref() != Some(chat)
+        {
+            return;
+        }
+        let Some(Backend(path)) = self.backend.clone() else {
+            return;
+        };
+        self.emojis.catalog_chat = Some(chat.to_owned());
+        self.emojis.catalog.clear();
+        let chat = chat.to_owned();
+        let fetch = cx.background_spawn(async move { crate::rpc::user_emojis(&path, &chat).await });
+        self.emojis.catalog_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(items) = fetch.await else { return };
+            let _ = this.update_in(cx, |s, w, cx| {
+                if items.is_empty() {
+                    return;
+                }
+                s.emojis.catalog = items;
+                s.refresh_picker(cx);
+                s.refresh_completion(w, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn custom_icon(
+        &self,
+        item: &crate::actions::CustomEmoji,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let tile = div().size(px(22.)).flex().items_center().justify_center();
+        match &item.source {
+            EmojiSource::Stock(code) => {
+                if let Some(glyph) = stock_glyph(code) {
+                    return tile.child(glyph).into_any_element();
+                }
+            }
+            EmojiSource::Image(key) if self.settings.images => {
+                if let Some(picture) = self.emojis.picture(key) {
+                    return tile
+                        .child(
+                            img(picture.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element();
+                }
+                return tile
+                    .children(self.image_loader(vec![key.clone()], cx))
+                    .text_xs()
+                    .child(item.alias.chars().take(2).collect::<String>())
+                    .into_any_element();
+            }
+            _ => {}
+        }
+        tile.text_xs()
+            .child(item.alias.chars().take(2).collect::<String>())
+            .into_any_element()
+    }
+
     /// Return None for names Keybase didn't resolve and images not yet loaded.
     pub(super) fn custom_emoji<'a>(&'a self, meta: &'a Meta, alias: &str) -> Option<Glyph<'a>> {
         match meta.emoji(alias)? {
@@ -132,7 +212,7 @@ impl Inbox {
         if !self.settings.images || self.backend.is_none() {
             return None;
         }
-        let mut images: Vec<_> = msg
+        let images: Vec<_> = msg
             .meta
             .emojis
             .iter()
@@ -142,6 +222,10 @@ impl Inbox {
                 _ => None,
             })
             .collect();
+        self.image_loader(images, cx)
+    }
+
+    fn image_loader(&self, mut images: Vec<EmojiImage>, cx: &Context<Self>) -> Option<Canvas<()>> {
         (!images.is_empty()).then(|| {
             on_visible(cx, move |s, cx| {
                 images.retain(|key| {
