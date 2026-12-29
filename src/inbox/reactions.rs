@@ -9,7 +9,7 @@ use crate::{actions::Action, chat::Request, timing::Sample, worker::Pending};
 use std::collections::HashMap;
 
 pub(super) use catalog::{COMMON, Emoji, exact, glyph, results_ranked};
-pub(super) use picker::{Origin, Picker};
+pub(super) use picker::{Origin, Picker, smile_icon};
 
 #[derive(Default)]
 pub(super) struct Reactions {

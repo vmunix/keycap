@@ -1255,6 +1255,14 @@ mod tests {
             assert!(w.try_find(("media", 0usize)).is_none());
             assert!(w.try_find("Load once").is_none());
             assert!(w.try_find("Enable GitHub").is_none());
+            w.within(("message", 1usize)).hover("compact-post", cx);
+            let row = w.within(("message", 1usize));
+            let reply = row.find("message-reply").bounds();
+            assert!(reply.left() >= row.find("compact-post").bounds().right());
+            assert!(
+                row.find("message-actions").bounds().right()
+                    <= w.find("detail-pane").bounds().left()
+            );
             w.within(("message", 1usize)).click("message-actions", cx);
             w.render_frame(cx);
             // At the docking threshold only the repository may truncate.

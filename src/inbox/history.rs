@@ -509,14 +509,7 @@ impl Inbox {
                 self.toggle_saved(&chat_id, msg_id, cx);
                 true
             }
-            "r" => {
-                if !msg.can_react() || !self.choose(&chat_id, msg_id, cx) {
-                    return false;
-                }
-                self.set_mode(&chat_id, Some(super::actions::Mode::Reply), window, cx);
-                self.timeline.cursor = None;
-                true
-            }
+            "r" => self.reply_to(&chat_id, msg_id, window, cx),
             "e" => {
                 if !self.can_react(&chat_id) || !msg.can_react() {
                     return false;
@@ -535,7 +528,7 @@ impl Inbox {
                 );
                 true
             }
-            "m" | "enter" => msg.can_react() && self.choose(&chat_id, msg_id, cx),
+            "m" | "enter" => self.choose(&chat_id, msg_id, cx),
             _ => false,
         }
     }
@@ -719,6 +712,7 @@ impl Inbox {
         &self,
         chat: &Conversation,
         index: usize,
+        icons_only: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let draft = self.drafts.get(&chat.id);
@@ -787,6 +781,32 @@ impl Inbox {
         } else {
             div().w(size).flex_shrink_0().into_any_element()
         };
+        // Keep the same space through hover and local echo confirmation. Use
+        // the sender line when available so long messages keep their full width.
+        let mut actions = (self.has_composer() && !gallery).then(|| {
+            div()
+                .flex()
+                .justify_end()
+                .flex_shrink_0()
+                .min_h_5()
+                .when(icons_only, |slot| slot.w_16())
+                .when(!icons_only, |slot| slot.w_24())
+                .when(local.is_none() && msg.can_react(), |slot| {
+                    slot.when(!is_cursor, |slot| {
+                        slot.invisible().group_hover("message-row", |s| s.visible())
+                    })
+                    .child(self.message_actions(chat, msg, icons_only, cx))
+                })
+                .when(local.is_some_and(|row| row.slow()), |slot| {
+                    slot.child(
+                        div()
+                            .id("sending")
+                            .test_support()
+                            .aria_label("Sending…")
+                            .child(gpui_kit::component::spinner::Spinner::new().xsmall()),
+                    )
+                })
+        });
         let mut body = div().min_w_0().flex_1();
         if !gallery {
             body = body.children(self.reaction_highlight(chat, msg, cx));
@@ -863,7 +883,8 @@ impl Inbox {
                         ))
                     })
                     .child(div().flex_1())
-                    .child(super::metadata(cx).flex_shrink_0().child(msg.time.clone())),
+                    .child(super::metadata(cx).flex_shrink_0().child(msg.time.clone()))
+                    .children(actions.take()),
             );
         }
         if let Some(quote) = &msg.meta.quote {
@@ -1016,14 +1037,11 @@ impl Inbox {
                 let in_find = self.panel_is(PanelKind::Find);
                 let flash_color = theme.primary;
                 let seq = self.highlight_seq;
-                let is_target = self
-                    .drafts
-                    .get(&chat.id)
-                    .and_then(|d| d.target.as_ref())
-                    .is_some_and(|t| t.is_message(msg.id));
+                let is_target = !gallery && self.is_action_target(chat, msg);
                 let row = div()
                     .relative()
                     .group("message-row")
+                    .when(is_target, |row| row.bg(theme.primary.opacity(0.07)))
                     .flex()
                     .items_start()
                     .gap(px(if compact { 8. } else { 12. }))
@@ -1057,32 +1075,7 @@ impl Inbox {
                     })
                     .child(gutter)
                     .child(body)
-                    // Keep timestamps aligned even when a row has no action menu.
-                    .child(
-                        div()
-                            .w_5()
-                            .flex_shrink_0()
-                            // Match the xsmall action button even at the smallest text size.
-                            .when(local.is_some(), |slot| slot.min_h_5())
-                            .when(local.is_none() && !is_target && !is_cursor, |slot| {
-                                slot.opacity(0.35)
-                                    .group_hover("message-row", |s| s.opacity(1.))
-                            })
-                            .when(!gallery && local.is_none(), |slot| {
-                                slot.child(self.message_actions(chat, msg, cx))
-                            })
-                            .when(local.is_some_and(|row| row.slow()), |slot| {
-                                slot.child(
-                                    div()
-                                        .id("sending")
-                                        .test_support()
-                                        .aria_label("Sending…")
-                                        .child(
-                                            gpui_kit::component::spinner::Spinner::new().xsmall(),
-                                        ),
-                                )
-                            }),
-                    );
+                    .children(actions);
                 if is_hit && !in_find && self.flash_active {
                     row.with_animation(
                         ("jump-flash", seq),
@@ -1098,7 +1091,12 @@ impl Inbox {
             .into_any_element()
     }
 
-    pub(super) fn message_list(&self, chat: &Conversation, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn message_list(
+        &self,
+        chat: &Conversation,
+        icons_only: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let container = div()
             .id((ElementId::from("history"), chat.id.clone()))
             .test_support()
@@ -1110,7 +1108,7 @@ impl Inbox {
             return container
                 .track_scroll(&self.preview_scroll)
                 .overflow_y_scroll()
-                .children((0..chat.messages.len()).map(|i| self.message(chat, i, cx)))
+                .children((0..chat.messages.len()).map(|i| self.message(chat, i, icons_only, cx)))
                 .into_any_element();
         }
         if self.selected.as_ref() != Some(&chat.id) {
@@ -1135,7 +1133,7 @@ impl Inbox {
                 list(self.history.clone(), move |i, _, cx| {
                     this.update(cx, |inbox, cx| {
                         match inbox.chats.get(index).filter(|c| c.id == id) {
-                            Some(chat) => inbox.message(chat, i, cx),
+                            Some(chat) => inbox.message(chat, i, icons_only, cx),
                             None => div().into_any_element(),
                         }
                     })

@@ -1050,7 +1050,7 @@ impl Inbox {
                             .flex_1()
                             .min_h_0()
                             .flex()
-                            .child(self.message_list(chat, cx))
+                            .child(self.message_list(chat, short_header, cx))
                             .children(minimap)
                             .when(
                                 self.selected.as_ref() == Some(&chat.id)
@@ -1404,11 +1404,12 @@ impl Inbox {
             ),
             None if let Some((chat, index)) = cursor => {
                 let msg = &chat.messages[index];
-                let actions = msg.can_react() && self.can_choose(&chat.id);
+                let reply = msg.can_react() && self.can_target(&chat.id, actions::Mode::Reply);
+                let actions = msg.can_react() && self.can_target(&chat.id, actions::Mode::Choose);
                 let react = msg.can_react() && self.can_react(&chat.id);
                 middle
                     .child(hint("J/K", "MOVE"))
-                    .when(actions, |bar| bar.child(hint("R", "REPLY")))
+                    .when(reply, |bar| bar.child(hint("R", "REPLY")))
                     .when(react, |bar| bar.child(hint("E", "REACT")))
                     .when(msg.can_react() && self.can_save_message(), |bar| {
                         bar.child(hint(

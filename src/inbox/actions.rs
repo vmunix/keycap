@@ -5,14 +5,16 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, IconName, Selectable, Sizable,
+        ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
         button::{Button, ButtonVariants},
     },
     prelude::*,
     *,
 };
 
-use super::reactions::{COMMON, glyph};
+use super::reactions::{COMMON, Origin, glyph, smile_icon};
+
+const REPLY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 5 3 12l7 7M3 12h10q8 0 8 8"/></svg>"#;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mode {
@@ -49,19 +51,31 @@ impl Target {
 }
 
 impl Inbox {
-    pub(super) fn can_choose(&self, id: &str) -> bool {
+    pub(super) fn is_action_target(&self, chat: &Conversation, msg: &Message) -> bool {
         self.drafts
-            .get(id)
-            .is_some_and(|draft| self.can_act(id, draft) && !draft.composing_response())
+            .get(&chat.id)
+            .and_then(|d| d.target.as_ref())
+            .is_some_and(|t| t.is_message(msg.id))
     }
 
-    pub(super) fn choose(&mut self, id: &str, target: u32, cx: &mut Context<Self>) -> bool {
-        if !self.can_choose(id) {
+    pub(super) fn can_target(&self, id: &str, mode: Mode) -> bool {
+        self.drafts.get(id).is_some_and(|draft| {
+            self.can_act(id, draft)
+                && match draft.target.as_ref().map(|t| t.mode) {
+                    Some(Mode::Edit) => false,
+                    Some(Mode::Reply) => mode == Mode::Reply,
+                    _ => true,
+                }
+        })
+    }
+
+    fn select_target(&mut self, id: &str, target: u32, mode: Mode, cx: &mut Context<Self>) -> bool {
+        if !self.can_target(id, mode) {
             return false;
         }
         let Some(message) = self
             .chat(id)
-            .and_then(|c| c.messages.iter().find(|m| m.id == target))
+            .and_then(|c| c.messages.iter().find(|m| m.id == target && m.can_react()))
         else {
             return false;
         };
@@ -69,7 +83,7 @@ impl Inbox {
         self.drafts.get_mut(id).unwrap().target = Some(Target {
             id: target,
             label,
-            mode: Mode::Choose,
+            mode,
             original: None,
             confirm_discard: false,
         });
@@ -77,30 +91,75 @@ impl Inbox {
         true
     }
 
+    pub(super) fn choose(&mut self, id: &str, target: u32, cx: &mut Context<Self>) -> bool {
+        self.select_target(id, target, Mode::Choose, cx)
+    }
+
+    pub(super) fn reply_to(
+        &mut self,
+        id: &str,
+        target: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.select_target(id, target, Mode::Reply, cx) {
+            return false;
+        }
+        self.timeline.cursor = None;
+        self.drafts[id]
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        true
+    }
+
     pub(super) fn message_actions(
         &self,
         chat: &Conversation,
         msg: &Message,
+        icons_only: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let id = chat.id.clone();
+        let reply = chat.id.clone();
+        let react = chat.id.clone();
+        let more = chat.id.clone();
         let target = msg.id;
-        let visible = msg.can_react() && self.has_composer();
-        div().flex_shrink_0().when(visible, |row| {
-            let disabled = !self.can_choose(&id);
-            row.child(
-                Button::new("message-actions")
-                    .ghost()
-                    .xsmall()
-                    .compact()
-                    .icon(IconName::Ellipsis)
-                    .tooltip("Message actions")
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |inbox, _, _, cx| {
-                        inbox.choose(&id, target, cx);
+        let button = |id| Button::new(id).ghost().xsmall().compact();
+        div()
+            .flex()
+            .flex_shrink_0()
+            .child(
+                button("message-reply")
+                    .icon(Icon::default().data(REPLY_SVG))
+                    .when(!icons_only, |b| b.label("Reply"))
+                    .accessibility_label("Reply")
+                    .tooltip("Reply · R")
+                    .disabled(!self.can_target(&reply, Mode::Reply))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.reply_to(&reply, target, w, cx);
                     })),
             )
-        })
+            .child(
+                button("message-react")
+                    .icon(smile_icon())
+                    .accessibility_label("Add reaction")
+                    .tooltip("Add reaction · E")
+                    .disabled(!self.can_react(&react))
+                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                        s.pick_emoji(&react, Origin::Message(target, e.position()), w, cx);
+                    })),
+            )
+            .child(
+                button("message-actions")
+                    .icon(IconName::Ellipsis)
+                    .accessibility_label("More actions")
+                    .tooltip("More actions · M")
+                    .disabled(!self.can_target(&more, Mode::Choose))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.choose(&more, target, cx);
+                    })),
+            )
     }
 
     pub(super) fn message_footer(
@@ -590,6 +649,7 @@ mod tests {
                 input.update(cx, |input, cx| input.set_value("", window, cx));
                 inbox.choose("api", 31, cx);
                 inbox.set_mode("api", Some(Mode::Edit), window, cx);
+                assert!(!inbox.reply_to("api", 2, window, cx));
                 assert_eq!(
                     input.read(cx).value().as_ref(),
                     inbox.chats[0].messages[0].body
