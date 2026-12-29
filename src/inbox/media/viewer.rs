@@ -169,6 +169,23 @@ fn suggested_save_name(raw_name: Option<&str>, bytes: &[u8]) -> String {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Viewport {
+    zoom: Option<u8>,
+    // An existing gallery window may be on a different display.
+    offset: Point<ScaledPixels>,
+}
+
+impl Viewport {
+    fn apply(self, viewer: &mut Viewer, window: &Window) {
+        viewer.zoom = self.zoom;
+        let scale = window.scale_factor();
+        viewer
+            .scroll
+            .set_offset(self.offset.map(|v| px(v.as_f32() / scale)));
+    }
+}
+
 pub(in crate::inbox) struct Viewer {
     host: Option<(WeakEntity<Inbox>, Option<FocusHandle>)>,
     first_mouse_down: bool,
@@ -228,7 +245,11 @@ impl Viewer {
     }
 
     pub(super) fn detach(&self, window: &mut Window, cx: &mut Context<Self>) {
-        open(self.slides.clone(), self.index, window, cx);
+        let viewport = Viewport {
+            zoom: self.zoom,
+            offset: self.scroll.offset().scale(window.scale_factor()),
+        };
+        open(self.slides.clone(), self.index, viewport, window, cx);
         self.close(window, cx);
     }
 
@@ -426,7 +447,7 @@ impl Viewer {
     }
 }
 
-pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut App) {
+fn open(slides: Vec<Slide>, index: usize, viewport: Viewport, window: &Window, cx: &mut App) {
     if slides.get(index).is_none() {
         return;
     }
@@ -443,7 +464,8 @@ pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut A
                             window.activate_window();
                             if let Some(viewer) = weak_viewer.upgrade() {
                                 viewer.update(cx, |v, cx| {
-                                    v.sync_slides(slides_update, index, window, cx)
+                                    v.sync_slides(slides_update, index, window, cx);
+                                    viewport.apply(v, window);
                                 });
                             }
                         })
@@ -490,7 +512,9 @@ pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut A
                 windows.retain(|_, slot| !matches!(slot, Some((h, _)) if *h == handle));
             })
             .detach();
-            Viewer::new(slides, index, None, window, cx)
+            let mut viewer = Viewer::new(slides, index, None, window, cx);
+            viewport.apply(&mut viewer, window);
+            viewer
         });
         if !track.is_empty() {
             let weak = view.downgrade();
@@ -857,8 +881,8 @@ mod tests {
             ]
         };
         cx.update_window(main.into(), |_, window, cx| {
-            super::open(slides(), 0, window, cx);
-            super::open(slides(), 0, window, cx);
+            super::open(slides(), 0, Default::default(), window, cx);
+            super::open(slides(), 0, Default::default(), window, cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -866,7 +890,7 @@ mod tests {
 
         // Opening slide 1 of the same gallery reuses the existing window and jumps to slide 1.
         cx.update_window(main.into(), |_, window, cx| {
-            super::open(slides(), 1, window, cx);
+            super::open(slides(), 1, Default::default(), window, cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -881,7 +905,11 @@ mod tests {
             filename: Some("third.png".into()),
         });
         cx.update_window(main.into(), |_, window, cx| {
-            super::open(grown, 2, window, cx);
+            let viewport = super::Viewport {
+                zoom: Some(2),
+                ..Default::default()
+            };
+            super::open(grown, 2, viewport, window, cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -895,6 +923,13 @@ mod tests {
         cx.update_window(viewer, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(window.find("slide-counter").label(), Some("3 / 3"));
+            let (_, weak) = cx.default_global::<Originals>().windows[&s2]
+                .clone()
+                .unwrap();
+            let view = weak.upgrade().unwrap();
+            assert_eq!(view.read(cx).zoom, Some(2));
+            window.press("left", cx);
+            assert_eq!(view.read(cx).zoom, None);
             window.remove_window();
         })
         .unwrap();

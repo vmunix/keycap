@@ -1,14 +1,10 @@
 //! Keep each attachment's own Keybase ID for search, reads and message actions.
 //! A gallery is a presentation range. Only its first row takes vertical space.
-use super::{
-    media::{IMAGE_HINT, Intent},
-    *,
-};
+use super::{media::Intent, *};
 use crate::{
     chat::{MAX_UPLOADS, Message},
     media::{Card, Item, State},
 };
-use gpui_kit::component::tooltip::Tooltip;
 use std::ops::Range;
 
 #[derive(Default)]
@@ -174,22 +170,18 @@ impl Inbox {
         };
         match state {
             Some(State::Ready(Card::Picture(image))) => {
-                let hint = match msg.attachment.as_ref().unwrap().filename() {
-                    "" => IMAGE_HINT.to_owned(),
-                    name => format!("{name} · {IMAGE_HINT}"),
-                };
                 frame = frame.child(
-                    Self::image_controls(
+                    self.image_controls(
                         img(image.clone())
                             .id("image")
                             .object_fit(ObjectFit::Contain),
                         &chat.id,
                         &item,
+                        msg.attachment.as_ref().unwrap().filename(),
                         cx,
                     )
                     .test_support()
-                    .size_full()
-                    .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)),
+                    .size_full(),
                 );
                 if item.motion() {
                     frame = frame.child(div().absolute().bottom_1().left_1().child(

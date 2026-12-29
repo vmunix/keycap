@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use std::{collections::HashMap, fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
 
-pub(super) const IMAGE_HINT: &str = "Click to preview · Double-click for a separate window";
+const IMAGE_HINT: &str = "Click to preview · Double-click for a separate window";
 pub(super) const MAX_MEDIA_LOADS: usize = 5;
 
 pub(super) enum FileOp {
@@ -137,14 +137,25 @@ impl Inbox {
     }
 
     pub(super) fn image_controls(
+        &self,
         image: Stateful<Img>,
         chat: &str,
         item: &Item,
+        filename: &str,
         cx: &Context<Self>,
     ) -> Stateful<Img> {
         let chat = chat.to_owned();
         let key = item.clone();
         image
+            // Removing the builder clears GPUI's pending or visible hover hint
+            // even if the pointer stays on the thumbnail behind the lightbox.
+            .when(self.lightbox.is_none(), |image| {
+                let hint = match filename {
+                    "" => IMAGE_HINT.to_owned(),
+                    name => format!("{name} · {IMAGE_HINT}"),
+                };
+                image.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+            })
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -858,11 +869,7 @@ impl Inbox {
                             .object_fit(ObjectFit::Contain)
                             .when(
                                 msg.attachment.as_ref().is_some_and(|a| a.is_image()),
-                                |el| {
-                                    Self::image_controls(el, &chat.id, &item, cx).tooltip(
-                                        |window, cx| Tooltip::new(IMAGE_HINT).build(window, cx),
-                                    )
-                                },
+                                |el| self.image_controls(el, &chat.id, &item, "", cx),
                             )
                             .test_support()
                             .h(px(h * scale))
@@ -1026,7 +1033,7 @@ mod tests {
                 };
                 inbox.history.reset(2);
                 inbox.sync_media(cx);
-                let frame = image::Frame::new(image::RgbaImage::new(900, 500));
+                let frame = image::Frame::new(image::RgbaImage::new(1800, 1000));
                 let picture = Arc::new(RenderImage::new(vec![frame]));
                 inbox.media.set(
                     super::CacheKey::Once(item),
@@ -1407,6 +1414,20 @@ mod tests {
         assert_eq!(cx.windows().len(), 1);
     }
 
+    fn picture_inbox(
+        cx: &TestAppContext,
+        main: gpui_kit::WindowHandle<Root>,
+    ) -> gpui_kit::Entity<Inbox> {
+        cx.read(|cx| {
+            main.read(cx)
+                .unwrap()
+                .view()
+                .clone()
+                .downcast::<Inbox>()
+                .unwrap()
+        })
+    }
+
     #[gpui_kit::test]
     fn quit_confirmation_replaces_lightbox_and_restores_keyboard_focus(cx: &mut TestAppContext) {
         let main = with_picture(
@@ -1416,14 +1437,7 @@ mod tests {
                 "preview":{"mimeType":"image/png","size":128}
             }),
         );
-        let view = cx.read(|cx| {
-            main.read(cx)
-                .unwrap()
-                .view()
-                .clone()
-                .downcast::<Inbox>()
-                .unwrap()
-        });
+        let view = picture_inbox(cx, main);
         cx.update_window(main.into(), |_, w, cx| {
             w.render_frame(cx);
             w.click("composer", cx);
@@ -1502,15 +1516,92 @@ mod tests {
         .unwrap();
     }
 
-    #[gpui_kit::test]
-    fn double_click_opens_zoomable_window_and_shortcuts_only_close_it(cx: &mut TestAppContext) {
-        let main = with_picture(
+    fn preview_only_picture(cx: &mut TestAppContext) -> gpui_kit::WindowHandle<Root> {
+        with_picture(
             cx,
             serde_json::json!({
                 "object":{"mimeType":"image/png","size":crate::media::MAX_BYTES + 1},
                 "preview":{"mimeType":"image/png","size":512}
             }),
-        );
+        )
+    }
+
+    #[gpui_kit::test]
+    fn thumbnail_hint_closes_when_lightbox_opens(cx: &mut TestAppContext) {
+        let hint = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let _observer = cx.update(|cx| {
+            let hint = hint.clone();
+            cx.observe_new::<super::Tooltip>(move |_, _, cx| {
+                *hint.borrow_mut() = Some(cx.weak_entity());
+            })
+        });
+        let main = preview_only_picture(cx);
+        let view = picture_inbox(cx, main);
+        cx.update_window(main.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.hover("image", cx);
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(main.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(hint.borrow().as_ref().unwrap().is_upgradable());
+            // Open under a stationary pointer. A simulated mouse-down would
+            // dismiss the hint itself and hide a regression in the overlay.
+            view.update(cx, |inbox, cx| {
+                let item = Item::for_message(&inbox.chats[0].messages[1], "").remove(0);
+                inbox.open_image("api", &item, w, cx);
+            });
+            w.render_frame(cx);
+            assert!(w.find("viewer-image").visible());
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(!hint.borrow().as_ref().unwrap().is_upgradable());
+    }
+
+    #[gpui_kit::test]
+    fn pop_out_keeps_zoom_and_pan_across_display_scales(cx: &mut TestAppContext) {
+        let main = preview_only_picture(cx);
+        let delta = gpui_kit::point(px(90.), px(60.));
+        cx.update_window(main.into(), |_, w, cx| {
+            w.set_scale_factor(1.);
+            w.render_frame(cx);
+            w.click("image", cx);
+            w.click("200%", cx);
+            let center = w.find("image-viewport").bounds().center();
+            w.drag(center, center - delta, cx);
+            w.render_frame(cx);
+            w.click("pop-out", cx);
+            assert!(w.try_find("viewer-image").is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let viewer = cx
+            .windows()
+            .into_iter()
+            .find(|w| w.window_id() != main.window_id())
+            .unwrap();
+        cx.update_window(viewer, |_, w, cx| {
+            w.set_scale_factor(2.);
+            w.render_frame(cx);
+            let image = w.find("viewer-image").bounds();
+            assert_eq!(image.size, size(px(1800.), px(1000.)));
+            assert_eq!(
+                image.origin,
+                w.find("image-viewport").bounds().origin - delta * 0.5
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn double_click_opens_zoomable_window_and_shortcuts_only_close_it(cx: &mut TestAppContext) {
+        let main = preview_only_picture(cx);
         cx.update_window(main.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click("image", cx);
@@ -1540,7 +1631,7 @@ mod tests {
                 .find(|w| w.window_id() != main.window_id())
                 .unwrap();
             cx.update_window(viewer, |_, window, cx| {
-                window.set_scale_factor(1.);
+                window.set_scale_factor(2.);
                 window.render_frame(cx);
                 window.click("100%", cx);
                 window.render_frame(cx);
