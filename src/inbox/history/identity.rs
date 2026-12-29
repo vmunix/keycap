@@ -1,7 +1,7 @@
 use crate::chat::Message;
 
 // Foreground and badge background for the light and dark message surfaces.
-const OWN: [(u32, u32); 2] = [(0x436310, 0xe9f8cb), (0xbaf370, 0x30451c)];
+pub(in crate::inbox) const OWN: [(u32, u32); 2] = [(0x436310, 0xe9f8cb), (0xbaf370, 0x30451c)];
 const PALETTE: [[(u32, u32); 2]; 8] = [
     [(0x235697, 0xe1eeff), (0x9fcbff, 0x203753)],
     [(0x8c451e, 0xffeadb), (0xffbd8e, 0x4d3020)],

@@ -1,5 +1,5 @@
 mod identity;
-pub(super) use identity::{initials, username};
+pub(super) use identity::{OWN, initials, username};
 
 use super::*;
 use crate::{
@@ -305,6 +305,7 @@ impl Inbox {
         }
         let find_anchor =
             find_anchor.filter(|id| chat.messages.binary_search_by_key(id, |m| m.id).is_ok());
+        self.reconcile_outgoing();
         self.update_hits(cx);
         self.find_hit = self.find_hit.or(find_anchor);
         if let Some(id) = self.timeline.highlight.take()
@@ -588,6 +589,31 @@ impl Inbox {
         }
     }
 
+    pub(super) fn message_badge(
+        &self,
+        name: &str,
+        (ink, tint): (u32, u32),
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let compact = self.settings.compact;
+        let size = px(if compact { 24. } else { 28. });
+        let badge = div()
+            .w(size)
+            .flex_shrink_0()
+            .h(size)
+            .rounded(theme.radius)
+            .bg(rgb(tint))
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(theme.mono_font_family.clone())
+            .text_size(px(if compact { 10. } else { 12. }))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(ink));
+        self.sender_badge(badge, name, identity::initials(name), ink, cx)
+    }
+
     pub(super) fn message(
         &self,
         chat: &Conversation,
@@ -651,20 +677,7 @@ impl Inbox {
             };
             let (ink, tint) =
                 self.timeline.senders[&chat.id].colors(name, account, theme.mode.is_dark());
-            let badge = div()
-                .w(size)
-                .flex_shrink_0()
-                .h(size)
-                .rounded(theme.radius)
-                .bg(rgb(tint))
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family(theme.mono_font_family.clone())
-                .text_size(px(if compact { 10. } else { 12. }))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(ink));
-            gutter = self.sender_badge(badge, name, identity::initials(name), ink, cx);
+            gutter = self.message_badge(name, (ink, tint), cx);
             let is_me = account.is_some_and(|me| me.eq_ignore_ascii_case(name));
             let in_bot_list =
                 !name.is_empty() && self.settings.bots.contains(&name.to_ascii_lowercase());

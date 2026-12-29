@@ -994,11 +994,12 @@ impl Inbox {
                             ),
                     )
                     .when(self.selected.as_ref() == Some(&chat.id), |view| {
-                        view.children(
-                            self.drafts
-                                .get(&chat.id)
-                                .map(|draft| self.composer(chat, draft, window, cx)),
-                        )
+                        if let Some(draft) = self.drafts.get(&chat.id) {
+                            view.children(draft.outgoing_rows(chat, self, cx))
+                                .child(self.composer(chat, draft, window, cx))
+                        } else {
+                            view
+                        }
                     }),
             )
             .when(self.detail.open, |row| {

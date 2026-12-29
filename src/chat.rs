@@ -59,10 +59,14 @@ impl Gallery {
     }
 }
 
+// Keybase carries this eight-byte identifier in the message header.
+pub type OutboxId = [u8; 8];
+
 pub enum Request {
     Inbox,
     Thread(String, HistoryQuery),
     Send {
+        outbox: OutboxId,
         id: String,
         body: String,
     },
@@ -81,7 +85,7 @@ pub enum Request {
 pub enum Page {
     Inbox(Vec<Conversation>, bool),
     Thread(ThreadPage),
-    Sent,
+    Sent(u32),
 }
 
 pub struct ThreadPage {

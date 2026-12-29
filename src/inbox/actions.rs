@@ -24,7 +24,7 @@ pub(super) enum Mode {
 
 pub(super) struct Target {
     id: u32,
-    label: String,
+    pub label: String,
     pub mode: Mode,
     original: Option<String>,
     pub confirm_discard: bool,
@@ -37,7 +37,7 @@ impl Target {
 
     pub fn request(&self, id: &str, body: String) -> Option<Request> {
         let action = match self.mode {
-            Mode::Reply => Action::Reply(self.id, body),
+            Mode::Reply => Action::Reply(self.id, body, rand::random()),
             Mode::Edit => Action::Edit(self.id, body),
             Mode::Choose | Mode::ConfirmDelete => return None,
         };
@@ -270,6 +270,7 @@ impl Inbox {
             return false;
         };
         if draft.has_completion()
+            || draft.has_outgoing()
             || draft.target.is_some()
             || !draft.input.read(cx).value().is_empty()
             || !self.can_act(id, draft)
@@ -534,7 +535,7 @@ mod tests {
                     .request("api", "draft".into());
                 let Some(Request::Action {
                     id,
-                    action: Action::Reply(31, body),
+                    action: Action::Reply(31, body, _),
                 }) = reply
                 else {
                     panic!("expected a reply to 31");

@@ -173,7 +173,7 @@ impl Inbox {
         let Some(draft) = self.drafts.get_mut(id) else {
             return;
         };
-        if draft.sending.is_some() {
+        if draft.readonly() {
             return;
         }
         let count = match &source {
@@ -249,7 +249,7 @@ impl Inbox {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = chat.id.clone();
-        let disabled = draft.sending.is_some()
+        let disabled = draft.readonly()
             || draft.files.staging.is_some()
             || draft.target.is_some()
             || draft.files.items.len() >= MAX_UPLOADS;
@@ -324,7 +324,7 @@ impl Inbox {
         if files.staging.is_some() {
             tray = tray.child("Preparing attachments…");
         } else if let Some(group) = files.group
-            && draft.sending.is_some()
+            && draft.readonly()
         {
             tray = tray.child(format!("Uploading {} of {}", group.index + 1, group.count));
         }
@@ -346,10 +346,10 @@ impl Inbox {
                             .compact()
                             .label("×")
                             .tooltip(format!("Remove {name}"))
-                            .disabled(draft.sending.is_some() || files.staging.is_some())
+                            .disabled(draft.readonly() || files.staging.is_some())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if let Some(draft) = s.drafts.get_mut(&id)
-                                    && draft.sending.is_none()
+                                    && !draft.readonly()
                                     && draft.files.staging.is_none()
                                     && i < draft.files.items.len()
                                 {
@@ -571,7 +571,7 @@ mod tests {
                 assert_eq!(title, "caption");
                 assert_eq!(group.index, 0);
                 assert!(!draft.files.mid_batch());
-                draft.finish(Some("caption"), Ok(Page::Sent), window, cx);
+                draft.finish(Some("caption"), Ok(Page::Sent(1)), window, cx);
                 assert!(draft.files.confirm_first(cx));
                 assert!(draft.files.mid_batch());
                 assert!(!path.exists());

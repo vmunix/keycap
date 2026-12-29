@@ -7,6 +7,7 @@ repository = "https://github.com/vmunix/keycap"
 publish = false
 
 [dependencies]
+rand = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 notify-rust = "4.19"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "json"] }

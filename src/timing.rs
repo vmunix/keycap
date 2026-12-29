@@ -40,7 +40,7 @@ impl Sample {
         self.items = match page {
             Ok(Page::Inbox(chats, _)) => chats.len(),
             Ok(Page::Thread(page)) => page.messages.len(),
-            Ok(Page::Sent) => 1,
+            Ok(Page::Sent(_)) => 1,
             Err(_) => 0,
         };
     }

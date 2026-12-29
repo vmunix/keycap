@@ -281,7 +281,7 @@ async fn exchange(
             title,
             group,
         } => send::upload(&mut socket, id, path, title, *group).await,
-        Request::Send { id, body } => send::post(&mut socket, id, body).await,
+        Request::Send { id, body, outbox } => send::post(&mut socket, id, body, *outbox).await,
     }
 }
 
@@ -378,6 +378,8 @@ fn author_label(mut username: String, revoked_at: Option<IgnoredAny>) -> String 
 
 #[derive(Deserialize)]
 struct Header {
+    #[serde(rename = "outboxID")]
+    outbox: Option<serde_bytes::ByteBuf>,
     sender: Option<serde_bytes::ByteBuf>,
     #[serde(rename = "b")]
     bot: Option<serde_bytes::ByteBuf>,
@@ -897,7 +899,7 @@ mod tests {
                     {"state":4,"placeholder":{"messageID":4,"hidden":true}},
                     msg(json!({"em":{}}),"private"),
                     {"state":2,"error":{"messageID":2,"ctime":1000}},
-                    msg(json!({}),"earlier")
+                    msg(json!({"outboxID":[9,8,7,6,5,4,3,2]}),"earlier")
                 ]}
             }]))
             .unwrap();
@@ -920,6 +922,7 @@ mod tests {
         };
         assert_eq!(newest, 4);
         assert_eq!(messages[0].body, "earlier");
+        assert_eq!(messages[0].meta.outbox, Some([9, 8, 7, 6, 5, 4, 3, 2]));
         assert_eq!(messages[1].body, "Message unavailable");
         assert_eq!(messages[1].day, messages[0].day);
         assert_eq!(messages[1].time, messages[0].time);

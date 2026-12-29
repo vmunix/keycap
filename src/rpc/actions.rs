@@ -71,6 +71,10 @@ pub(super) fn meta(valid: &Valid) -> Meta {
         });
     let header = &valid.client_header;
     Meta {
+        outbox: header
+            .outbox
+            .as_deref()
+            .and_then(|id| id.as_slice().try_into().ok()),
         mentions: valid.at_mentions.iter().map(|uid| uid.to_vec()).collect(),
         reply_uid: reply_uid.map(|uid| uid.to_vec()),
         // A human can also address a bot. Only a matching sender is a bot.
@@ -94,7 +98,7 @@ pub(super) async fn post(
 ) -> Result<Vec<u8>, &'static str> {
     use send::Payload;
     let payload = match action {
-        Action::Reply(target, body) => Payload::text(body, Some(*target))?,
+        Action::Reply(target, body, outbox) => Payload::text(body, Some(*target), *outbox)?,
         Action::Edit(target, body) => {
             Payload::supersede(*target, 3, json!({"edit":{"messageID":target,"body":body}}))
         }

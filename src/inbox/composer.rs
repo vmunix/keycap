@@ -1,5 +1,6 @@
 mod emoji;
 mod files;
+mod outgoing;
 use super::{
     Inbox, Status,
     actions::{Mode, Target},
@@ -19,13 +20,20 @@ use gpui_kit::{
     *,
 };
 
+pub(super) struct Sending {
+    _task: Pending,
+    text: bool,
+}
+
 pub(super) struct Draft {
     pub(super) input: Entity<TextareaState>,
     _submit: Subscription,
     _caret: Subscription,
     completion: Option<emoji::Completion>,
     enter_sends: bool,
-    pub(super) sending: Option<Pending>,
+    pub(super) sending: Option<Sending>,
+    outgoing: Vec<outgoing::Outgoing>,
+    outgoing_scroll: ScrollHandle,
     pub(super) target: Option<Target>,
     failure: Option<&'static str>,
     action_failure: Option<&'static str>,
@@ -58,7 +66,7 @@ impl Draft {
     pub(super) fn label(&self) -> Option<&'static str> {
         if self.sending.is_some() {
             Some("Sending…")
-        } else if let Some(reason) = self.failure {
+        } else if let Some(reason) = self.failure.or_else(|| self.failed_text()) {
             Some(if reason == UNCONFIRMED {
                 "Unconfirmed"
             } else {
@@ -99,7 +107,7 @@ impl Draft {
     }
 
     fn readonly(&self) -> bool {
-        self.sending.is_some()
+        self.sending.as_ref().is_some_and(|send| !send.text)
     }
 
     pub(super) fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut App) {
@@ -127,7 +135,7 @@ impl Draft {
     ) {
         self.sending = None;
         let failure = match result {
-            Ok(Page::Sent) => None,
+            Ok(Page::Sent(_)) => None,
             Err(reason) => Some(reason),
             _ => unreachable!("expected a send result"),
         };
@@ -247,6 +255,8 @@ impl Inbox {
                 completion: None,
                 enter_sends,
                 sending: None,
+                outgoing: Vec::new(),
+                outgoing_scroll: ScrollHandle::new(),
                 target: None,
                 failure: None,
                 action_failure: None,
@@ -320,6 +330,7 @@ impl Inbox {
             request
         } else {
             Request::Send {
+                outbox: rand::random(),
                 id: id.to_owned(),
                 body: body.to_string(),
             }
@@ -345,6 +356,7 @@ impl Inbox {
         } else {
             draft.action_failure = None;
         }
+        let text = draft.begin_text(&request, window, cx);
         let backend = self.backend.clone().expect("live composer");
         let task = Pending::start(
             cx,
@@ -357,13 +369,20 @@ impl Inbox {
                         let _ = this.update_in(cx, |inbox, window, cx| {
                             inbox.samples.extend(sample);
                             let draft = inbox.drafts.get_mut(&id).unwrap();
-                            let confirmed = uploading && matches!(result, Ok(Page::Sent));
-                            draft.finish(body.as_deref(), result, window, cx);
+                            let confirmed = uploading && matches!(result, Ok(Page::Sent(_)));
+                            if let Some(token) = text {
+                                draft.finish_text(token, result);
+                            } else {
+                                draft.finish(body.as_deref(), result, window, cx);
+                            }
                             if confirmed && draft.files.confirm_first(cx) {
                                 // Only the first file carries the caption. A successful post
                                 // advances this draft even if another chat is now selected.
                                 inbox.upload_next(&id, "".into(), window, cx);
                                 return;
+                            }
+                            if text.is_some() && inbox.selected.as_ref() == Some(&id) {
+                                inbox.reconcile_outgoing();
                             }
                             // A lost reply does not mean the service rejected the send.
                             inbox.reload(inbox.selected.as_ref() == Some(&id), cx);
@@ -374,7 +393,10 @@ impl Inbox {
             },
         );
         draft.completion = None;
-        draft.sending = Some(task);
+        draft.sending = Some(Sending {
+            _task: task,
+            text: text.is_some(),
+        });
         cx.notify();
     }
 
@@ -383,9 +405,11 @@ impl Inbox {
     }
 
     pub(super) fn has_unsent_drafts(&self, cx: &App) -> bool {
-        self.drafts
-            .values()
-            .any(|draft| !draft.input.read(cx).value().trim().is_empty() || !draft.files.empty())
+        self.drafts.values().any(|draft| {
+            !draft.input.read(cx).value().trim().is_empty()
+                || !draft.files.empty()
+                || draft.failed_text().is_some()
+        })
     }
 
     pub fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
@@ -447,11 +471,13 @@ impl Inbox {
         let theme = cx.theme();
         let focused = draft.input.read(cx).focus_handle(cx).is_focused(window);
         let id = chat.id.clone();
-        let sending = draft.sending.is_some();
+        let sending = draft.readonly();
         let paste_chat = chat.id.clone();
         let edit_chat = chat.id.clone();
         let view = cx.weak_entity();
-        let send_hint = if self.settings.enter_sends {
+        let send_hint = if !sending && draft.sending.is_some() && draft.has_text {
+            "Waiting for previous send…"
+        } else if self.settings.enter_sends {
             "↵ Send · ⇧↵ Newline"
         } else if cfg!(target_os = "macos") {
             "⌘↵ Send"
@@ -670,7 +696,7 @@ mod tests {
                 draft.finish(None, Err("Unavailable"), window, cx);
                 assert_eq!(draft.label(), Some("Draft"));
                 draft.finish(Some("pending"), Err(crate::chat::UNCONFIRMED), window, cx);
-                draft.finish(None, Ok(Page::Sent), window, cx);
+                draft.finish(None, Ok(Page::Sent(1)), window, cx);
                 assert_eq!(draft.action_failure, None);
                 assert_eq!(draft.label(), Some("Unconfirmed"));
                 draft.finish(None, Err("Unavailable"), window, cx);
@@ -707,16 +733,16 @@ mod tests {
                 inbox.selected = Some("builds".into());
                 let first = inbox.drafts.get_mut("api").unwrap();
                 // Toggling a reaction or confirming deletion never consumes the text draft.
-                first.finish(None, Ok(Page::Sent), window, cx);
+                first.finish(None, Ok(Page::Sent(1)), window, cx);
                 assert_eq!(first.input.read(cx).value(), "first");
                 first.finish(Some("first"), Err("No connection"), window, cx);
                 assert_eq!(first.label(), Some("Not sent"));
                 first.finish(Some("first"), Err(crate::chat::UNCONFIRMED), window, cx);
                 assert_eq!(first.label(), Some("Unconfirmed"));
                 assert_eq!(first.input.read(cx).value(), "first");
-                first.finish(Some("older"), Ok(Page::Sent), window, cx);
+                first.finish(Some("older"), Ok(Page::Sent(1)), window, cx);
                 assert_eq!(first.input.read(cx).value(), "first");
-                first.finish(Some("first"), Ok(Page::Sent), window, cx);
+                first.finish(Some("first"), Ok(Page::Sent(1)), window, cx);
                 assert!(first.input.read(cx).value().is_empty());
                 assert_eq!(inbox.drafts["builds"].input.read(cx).value(), "second");
                 inbox
@@ -779,11 +805,9 @@ mod tests {
             }
             cx.read(|cx| {
                 let draft = &view.read(cx).drafts["api"];
-                assert!(draft.sending.is_some() || draft.failure.is_some());
-                assert_eq!(
-                    draft.input.read(cx).value(),
-                    if plain { "hello\n" } else { "hello\n\n" }
-                );
+                assert!(draft.sending.is_some() || draft.failed_text().is_some());
+                assert!(draft.input.read(cx).value().is_empty());
+                assert_eq!(draft.outgoing.len(), 1);
             });
         }
     }
