@@ -136,21 +136,39 @@ impl Inbox {
             .then_some(message)
     }
 
-    pub(super) fn open_image(
-        &mut self,
+    pub(super) fn image_controls(
+        image: Stateful<Img>,
         chat: &str,
         item: &Item,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // If both clicks arrived before the next frame, the thumbnail
-        // received the second click instead of the lightbox.
-        if let Some(viewer) = self.lightbox.clone() {
-            window.defer(cx, move |window, cx| {
-                viewer.update(cx, |v, cx| v.detach(window, cx));
-            });
-            return;
-        }
+        cx: &Context<Self>,
+    ) -> Stateful<Img> {
+        let chat = chat.to_owned();
+        let key = item.clone();
+        image
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                    // The second press can still hit the thumbnail before the
+                    // lightbox paints. Its release may land on a different view.
+                    if event.click_count == 2
+                        && let Some(viewer) = s.lightbox.clone()
+                    {
+                        window.defer(cx, move |window, cx| {
+                            viewer.update(cx, |v, cx| v.detach(window, cx));
+                        });
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                if event.click_count() == 1 {
+                    s.open_image(&chat, &key, w, cx);
+                }
+            }))
+    }
+
+    fn open_image(&mut self, chat: &str, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Backend(path)) = &self.backend else {
             return;
         };
@@ -210,6 +228,7 @@ impl Inbox {
             if let Some(video) = &self.video {
                 video.pause(cx);
             }
+            self.confirm_quit = false;
             let host = cx.weak_entity();
             self.lightbox = Some(cx.new(|cx| Viewer::new(slides, current, Some(host), window, cx)));
             cx.notify();
@@ -833,25 +852,19 @@ impl Inbox {
                     let size = image.size(0);
                     let (w, h) = (size.width.0 as f32, size.height.0 as f32);
                     let scale = (480. / w).min(232. / h).min(1.);
-                    let chat_id = chat.id.clone();
-                    let key = item.clone();
                     card = card.child(
                         img(image.clone())
                             .id("image")
                             .object_fit(ObjectFit::Contain)
-                            .test_support()
                             .when(
                                 msg.attachment.as_ref().is_some_and(|a| a.is_image()),
                                 |el| {
-                                    el.cursor_pointer()
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new(IMAGE_HINT).build(window, cx)
-                                        })
-                                        .on_click(cx.listener(move |inbox, _, window, cx| {
-                                            inbox.open_image(&chat_id, &key, window, cx);
-                                        }))
+                                    Self::image_controls(el, &chat.id, &item, cx).tooltip(
+                                        |window, cx| Tooltip::new(IMAGE_HINT).build(window, cx),
+                                    )
                                 },
                             )
+                            .test_support()
                             .h(px(h * scale))
                             .w(px(w * scale))
                             .max_w_full()
@@ -1429,6 +1442,15 @@ mod tests {
 
     #[gpui_kit::test]
     fn double_click_before_the_next_frame_still_pops_out(cx: &mut TestAppContext) {
+        check_fast_double_click(cx, false);
+    }
+
+    #[gpui_kit::test]
+    fn redraw_during_the_second_click_still_pops_out(cx: &mut TestAppContext) {
+        check_fast_double_click(cx, true);
+    }
+
+    fn check_fast_double_click(cx: &mut TestAppContext, redraw: bool) {
         use gpui_kit::{InputEvent, MouseButton, MouseDownEvent, MouseUpEvent};
         let main = with_picture(
             cx,
@@ -1455,6 +1477,9 @@ mod tests {
                     .to_platform_input(),
                     cx,
                 );
+                if redraw && click_count == 2 {
+                    w.render_frame(cx);
+                }
                 w.dispatch_event(
                     MouseUpEvent {
                         button,

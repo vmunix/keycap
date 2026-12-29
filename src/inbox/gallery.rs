@@ -174,23 +174,22 @@ impl Inbox {
         };
         match state {
             Some(State::Ready(Card::Picture(image))) => {
-                let id = chat.id.clone();
-                let key = item.clone();
                 let hint = match msg.attachment.as_ref().unwrap().filename() {
                     "" => IMAGE_HINT.to_owned(),
                     name => format!("{name} · {IMAGE_HINT}"),
                 };
                 frame = frame.child(
-                    img(image.clone())
-                        .id("image")
-                        .object_fit(ObjectFit::Contain)
-                        .test_support()
-                        .cursor_pointer()
-                        .size_full()
-                        .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.open_image(&id, &key, w, cx);
-                        })),
+                    Self::image_controls(
+                        img(image.clone())
+                            .id("image")
+                            .object_fit(ObjectFit::Contain),
+                        &chat.id,
+                        &item,
+                        cx,
+                    )
+                    .test_support()
+                    .size_full()
+                    .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)),
                 );
                 if item.motion() {
                     frame = frame.child(div().absolute().bottom_1().left_1().child(
