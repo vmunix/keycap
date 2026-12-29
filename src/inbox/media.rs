@@ -143,6 +143,14 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // If both clicks arrived before the next frame, the thumbnail
+        // received the second click instead of the lightbox.
+        if let Some(viewer) = self.lightbox.clone() {
+            window.defer(cx, move |window, cx| {
+                viewer.update(cx, |v, cx| v.detach(window, cx));
+            });
+            return;
+        }
         let Some(Backend(path)) = &self.backend else {
             return;
         };
@@ -1384,6 +1392,89 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn quit_confirmation_replaces_lightbox_and_restores_keyboard_focus(cx: &mut TestAppContext) {
+        let main = with_picture(
+            cx,
+            serde_json::json!({
+                "object":{"mimeType":"image/png","size":512},
+                "preview":{"mimeType":"image/png","size":128}
+            }),
+        );
+        let view = cx.read(|cx| {
+            main.read(cx)
+                .unwrap()
+                .view()
+                .clone()
+                .downcast::<Inbox>()
+                .unwrap()
+        });
+        cx.update_window(main.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.input("unfinished note", cx);
+            w.click("image", cx);
+            assert!(w.find("viewer-image").visible());
+            assert!(!view.update(cx, Inbox::can_close));
+            w.render_frame(cx);
+            assert!(w.try_find("viewer-image").is_none());
+            w.click("stay", cx);
+            assert!(view.read(cx).focus.contains_focused(w, cx));
+            assert!(view.read(cx).has_unsent_drafts(cx));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn double_click_before_the_next_frame_still_pops_out(cx: &mut TestAppContext) {
+        use gpui_kit::{InputEvent, MouseButton, MouseDownEvent, MouseUpEvent};
+        let main = with_picture(
+            cx,
+            serde_json::json!({
+                "object":{"mimeType":"image/png","size":512},
+                "preview":{"mimeType":"image/png","size":128}
+            }),
+        );
+        cx.update_window(main.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.hover("image", cx);
+            let position = w.find("image").bounds().center();
+            let button = MouseButton::Left;
+            let modifiers = w.modifiers();
+            for click_count in 1..=2 {
+                w.dispatch_event(
+                    MouseDownEvent {
+                        button,
+                        position,
+                        modifiers,
+                        click_count,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                w.dispatch_event(
+                    MouseUpEvent {
+                        button,
+                        position,
+                        modifiers,
+                        click_count,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        cx.update_window(main.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("viewer-image").is_none());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

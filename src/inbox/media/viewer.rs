@@ -227,7 +227,7 @@ impl Viewer {
         }
     }
 
-    fn detach(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn detach(&self, window: &mut Window, cx: &mut Context<Self>) {
         open(self.slides.clone(), self.index, window, cx);
         self.close(window, cx);
     }
