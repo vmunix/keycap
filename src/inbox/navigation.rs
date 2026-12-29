@@ -1,0 +1,237 @@
+//! In-session navigation. Keep destinations, never copies of search results.
+use super::*;
+use crate::settings::Position;
+use std::collections::VecDeque;
+
+struct Visit {
+    chat: String,
+    position: Option<Position>,
+    cursor: Option<u32>,
+    compose: bool,
+    panel: Option<Destination>,
+}
+
+enum Destination {
+    Attention(Option<attention::AttentionItem>),
+    Search(String, Option<(String, u32)>),
+}
+
+#[derive(Default)]
+pub(super) struct Navigation {
+    back: VecDeque<Visit>,
+    forward: VecDeque<Visit>,
+    pub recent: VecDeque<String>,
+    pub index: usize,
+    pub show_recent: bool,
+    pub search_target: Option<(String, u32)>,
+}
+
+impl Inbox {
+    pub(super) fn visit_id(&self) -> Option<&String> {
+        self.selected.as_ref().or_else(|| {
+            if matches!(self.status, Status::Preview) {
+                self.chats.first().map(|c| &c.id)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn visit(&self, window: &Window, cx: &App) -> Option<Visit> {
+        let id = self.visit_id()?;
+        let chat = self.chat(id)?;
+        let position = if chat.messages.is_empty() {
+            self.timeline.positions.get(id).copied()
+        } else {
+            self.position(chat)
+        };
+        let panel = match &self.panel {
+            Some(Panel::Attention) => Some(Destination::Attention(self.attention.selected.clone())),
+            Some(Panel::SearchInbox { hits, selected, .. }) => Some(Destination::Search(
+                self.tool_input.read(cx).value().to_string(),
+                hits.get(*selected).map(|h| (h.conv_id.clone(), h.msg_id)),
+            )),
+            _ => None,
+        };
+        let compose = self.drafts.get(id).is_some_and(|d| {
+            let focus = d.input.read(cx).focus_handle(cx);
+            focus.is_focused(window)
+                || self.panel_return_focus.as_ref() == Some(&focus)
+                || self.search.read(cx).focus_handle(cx).is_focused(window)
+        });
+        Some(Visit {
+            chat: id.clone(),
+            position,
+            cursor: self.timeline.cursor,
+            compose,
+            panel,
+        })
+    }
+
+    pub(super) fn record_visit(&mut self, window: &Window, cx: &App) {
+        if let Some(place) = self.visit(window, cx) {
+            self.navigation.back.push_front(place);
+            self.navigation.back.truncate(64);
+        }
+        self.navigation.forward.clear();
+    }
+
+    pub(super) fn navigate(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_quit || self.lightbox.is_some() {
+            return;
+        }
+        let dest = loop {
+            let stack = if forward {
+                &mut self.navigation.forward
+            } else {
+                &mut self.navigation.back
+            };
+            let Some(dest) = stack.pop_front() else {
+                return;
+            };
+            if self.chat(&dest.chat).is_some() {
+                break dest;
+            }
+        };
+        if let Some(origin) = self.visit(window, cx) {
+            let stack = if forward {
+                &mut self.navigation.back
+            } else {
+                &mut self.navigation.forward
+            };
+            stack.push_front(origin);
+        }
+        self.context_menu = None;
+        self.picker = None;
+        let id = dest.chat;
+        let same = self.selected.as_ref() == Some(&id);
+        if let Some(position) = dest.position {
+            self.timeline.positions.insert(id.clone(), position);
+        } else {
+            self.timeline.positions.remove(&id);
+        }
+        let preview = matches!(self.status, Status::Preview);
+        let loaded = dest.position.and_then(|p| {
+            self.chat(&id)?
+                .messages
+                .iter()
+                .position(|m| m.id == p.message)
+                .map(|i| (i, p))
+        });
+        self.select_destination(id.clone(), window, cx);
+        if same || preview {
+            if let Some((i, p)) = loaded {
+                self.preview_scroll.scroll_to_item(i);
+                self.history.scroll_to(ListOffset {
+                    item_ix: self.timeline.galleries.row(i),
+                    offset_in_item: px(p.offset),
+                });
+            } else if dest.position.is_none() {
+                self.history.set_follow_mode(FollowMode::Tail);
+                self.preview_scroll.set_offset(point(px(0.), px(0.)));
+            } else if !preview {
+                self.chats
+                    .iter_mut()
+                    .find(|c| c.id == id)
+                    .unwrap()
+                    .messages
+                    .clear();
+                self.switch_thread(cx);
+            }
+        }
+        self.timeline.cursor = dest.cursor;
+        if !dest.compose {
+            self.focus.focus(window, cx);
+        }
+        match dest.panel {
+            Some(Destination::Attention(selected)) => {
+                self.attention.selected = selected;
+                self.show_panel(PanelKind::Attention, window, cx);
+            }
+            Some(Destination::Search(query, target)) => {
+                self.show_panel(PanelKind::SearchInbox, window, cx);
+                self.navigation.search_target = target;
+                self.tool_input
+                    .update(cx, |input, cx| input.set_value(query, window, cx));
+                self.run_inbox_search(cx);
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    pub(super) fn restore_result(&mut self) {
+        if let Some((chat, key)) = &self.navigation.search_target
+            && let Some(Panel::SearchInbox {
+                hits,
+                selected,
+                scroll,
+                ..
+            }) = &mut self.panel
+            && let Some(index) = hits
+                .iter()
+                .position(|hit| hit.conv_id == *chat && hit.msg_id == *key)
+        {
+            *selected = index;
+            scroll.scroll_to_item(index);
+        }
+    }
+
+    pub(super) fn recents(&self, window: &Window, cx: &App) -> Vec<usize> {
+        if !self.navigation.show_recent
+            || self.panel.is_some()
+            || !self.search.read(cx).focus_handle(cx).is_focused(window)
+            || !self.search.read(cx).value().is_empty()
+        {
+            return vec![];
+        }
+        self.navigation
+            .recent
+            .iter()
+            .filter(|id| Some(*id) != self.selected.as_ref())
+            .filter_map(|id| self.chats.iter().position(|c| c.id == *id))
+            .take(6)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Inbox;
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    #[gpui_kit::test]
+    fn back_forward_recents_and_new_branch(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(crate::init);
+        let mut view = None;
+        let handle = cx.open_window(size(px(1020.), px(700.)), |w, cx| {
+            let v = cx.new(|cx| Inbox::new(crate::preview::conversations(), w, cx));
+            view = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            view.update(cx, |s, cx| s.select("builds".into(), w, cx));
+            let mac = cfg!(target_os = "macos");
+            let back = if mac { "cmd-[" } else { "alt-left" };
+            w.press(back, cx);
+            assert_eq!(view.read(cx).selected.as_deref(), Some("api"));
+            w.press(if mac { "cmd-]" } else { "alt-right" }, cx);
+            assert_eq!(view.read(cx).selected.as_deref(), Some("builds"));
+            w.press(if mac { "cmd-k" } else { "ctrl-k" }, cx);
+            assert!(w.find("recent-chats").visible());
+            w.press("enter", cx);
+            assert_eq!(view.read(cx).selected.as_deref(), Some("api"));
+            w.press(back, cx);
+            w.press(if mac { "cmd-k" } else { "ctrl-k" }, cx);
+            w.click("api", cx);
+            assert_eq!(view.read(cx).selected.as_deref(), Some("api"));
+            w.press(back, cx);
+            view.update(cx, |s, cx| {
+                s.select("api".into(), w, cx);
+                assert!(s.navigation.forward.is_empty());
+            });
+        })
+        .unwrap();
+    }
+}

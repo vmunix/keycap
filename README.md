@@ -39,7 +39,8 @@ You can turn this off in Preferences. External link previews are opt-in.
 | Action | macOS | Linux |
 | --- | --- | --- |
 | Command palette | ⌘Shift+P | Ctrl+Shift+P |
-| Find a chat | ⌘K | Ctrl+K |
+| Back / forward | ⌘[ / ⌘] | Alt+← / Alt+→ |
+| Recent chats and filter | ⌘K | Ctrl+K |
 | Find a message | ⌘F | Ctrl+F |
 | Search all chats | ⌘Shift+F | Ctrl+Shift+F |
 | Conversation inspector | ⌘. | Ctrl+. |

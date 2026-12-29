@@ -7,6 +7,7 @@ mod emoji;
 mod gallery;
 mod history;
 mod media;
+mod navigation;
 mod reactions;
 mod reads;
 mod sections;
@@ -55,7 +56,11 @@ pub(super) fn on_visible(
         move |bounds, _, window, cx| {
             if bounds.intersects(&window.content_mask().bounds) {
                 window.defer(cx, move |_, cx| {
-                    let _ = this.update(cx, action);
+                    let _ = this.update(cx, |s, cx| {
+                        if !matches!(s.status, Status::Loading) {
+                            action(s, cx)
+                        }
+                    });
                 });
             }
         },
@@ -144,6 +149,7 @@ pub struct Inbox {
     samples: Vec<Sample>,
     list_scroll: [UniformListScrollHandle; 3],
     reveal_active: bool,
+    navigation: navigation::Navigation,
     history: ListState,
     timeline: history::Timeline,
     username: Option<String>,
@@ -214,6 +220,7 @@ impl Inbox {
                 if inbox.panel_is(PanelKind::Find) {
                     inbox.dismiss_panel(cx);
                 }
+                inbox.navigation.index = 0;
                 inbox.reveal_active = true;
                 cx.notify();
             }
@@ -251,6 +258,7 @@ impl Inbox {
             samples: Vec::new(),
             list_scroll: Default::default(),
             reveal_active: false,
+            navigation: Default::default(),
             history: ListState::new(0, ListAlignment::Bottom, px(220.)),
             timeline: history::Timeline::preview(&chats),
             username: None,
@@ -312,7 +320,10 @@ impl Inbox {
             self.history.remeasure();
             cx.notify();
         }
+        self.navigation.show_recent = !self.navigation.recent.is_empty();
+        self.navigation.index = 0;
         self.search.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     pub(super) fn sidebar_reopen_button(
@@ -471,6 +482,13 @@ impl Inbox {
             self.reads.suppressed = None;
         }
         self.remember_position();
+        if let Some(previous) = self.visit_id().cloned()
+            && previous != id
+        {
+            self.navigation.recent.retain(|key| *key != previous);
+            self.navigation.recent.push_front(previous);
+            self.navigation.recent.truncate(8);
+        }
         let old = self.selected.replace(id.clone());
         if let Some(previous) = old.as_ref()
             && previous != &id
@@ -484,12 +502,8 @@ impl Inbox {
             self.drafts.remove(previous);
         }
         if !matches!(self.status, Status::Preview) {
-            if let Some(previous) = self
-                .chats
-                .iter_mut()
-                .find(|chat| Some(&chat.id) == old.as_ref())
-            {
-                previous.messages.clear();
+            if let Some(previous) = old {
+                self.leave_chat(&previous);
             }
             self.switch_thread(cx);
         } else if self.panel_is(PanelKind::Find) {
@@ -556,6 +570,17 @@ impl Inbox {
     }
 
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat(&id).is_none() {
+            return;
+        }
+        if self.selected.as_ref() != Some(&id) {
+            self.record_visit(window, cx);
+        }
+        self.select_destination(id, window, cx);
+    }
+
+    fn select_destination(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigation.show_recent = false;
         self.dismiss_panel(cx);
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -611,6 +636,9 @@ impl Inbox {
         };
         if self.search.read(cx).focus_handle(cx).is_focused(window) {
             if !matches!(self.panel, Some(Panel::Sections { .. } | Panel::Feeds)) {
+                if self.selected.as_ref() != Some(&id) {
+                    self.record_visit(window, cx);
+                }
                 self.open(id, cx);
             }
         } else {
@@ -1408,6 +1436,7 @@ impl Inbox {
             _ if chat.map(|c| &c.id) != self.selected.as_ref() => {
                 Some("Press Enter in search or click a chat to open it.")
             }
+            Status::Loading if chat.is_some_and(|c| !c.messages.is_empty()) => None,
             Status::Loading => Some("Loading messages…"),
             Status::Failed(reason) => Some(reason),
             _ if chat.is_some_and(|c| {
@@ -1466,6 +1495,21 @@ impl Render for Inbox {
                     return;
                 }
                 let key = e.keystroke.key.as_str();
+                if matches!(key, "up" | "down" | "enter" | "escape") {
+                    let rows = s.recents(window, cx);
+                    if !rows.is_empty() {
+                        let i = s.navigation.index.min(rows.len() - 1);
+                        match key {
+                            "up" => s.navigation.index = (i + rows.len() - 1) % rows.len(),
+                            "down" => s.navigation.index = (i + 1) % rows.len(),
+                            "enter" => s.select(s.chats[rows[i]].id.clone(), window, cx),
+                            _ => s.focus.focus(window, cx),
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
                 if s.panel_is(PanelKind::Commands) && matches!(key, "up" | "down") {
                     s.move_command(key == "up", cx);
                     cx.stop_propagation();
@@ -1597,6 +1641,8 @@ impl Render for Inbox {
                 cx.listener(|inbox, _: &NextUnread, window, cx| inbox.step_unread(window, cx)),
             )
             .on_action(cx.listener(|inbox, _: &crate::Latest, _, cx| inbox.jump_latest(cx)))
+            .on_action(cx.listener(|s, _: &crate::NavigateBack, w, cx| s.navigate(false, w, cx)))
+            .on_action(cx.listener(|s, _: &crate::NavigateForward, w, cx| s.navigate(true, w, cx)))
             .on_action(cx.listener(|inbox, _: &FindChat, window, cx| {
                 if !matches!(inbox.panel, Some(Panel::Sections { .. } | Panel::Feeds)) {
                     inbox.close_panel(window, cx);

@@ -8,7 +8,7 @@ use gpui_kit::component::ElementExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-type AttentionItem = (std::cmp::Reverse<i64>, String, u32, String);
+pub(super) type AttentionItem = (std::cmp::Reverse<i64>, String, u32, String);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum Reason {
@@ -204,7 +204,7 @@ pub(super) struct Attention {
     failed: BTreeSet<String>,
     read_only: bool,
     save_failed: bool,
-    selected: Option<AttentionItem>,
+    pub(super) selected: Option<AttentionItem>,
     visible_selection: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     scroll: UniformListScrollHandle,
 }
@@ -606,6 +606,7 @@ impl Inbox {
             return;
         };
         let loaded = chat.messages.iter().position(|m| m.id == key);
+        self.record_visit(window, cx);
         let same = self.selected.as_ref() == Some(&id);
         let needs_reload = matches!(self.status, Status::Failed(_))
             || (!matches!(self.status, Status::Preview) && !(same && loaded.is_some()));
@@ -626,7 +627,7 @@ impl Inbox {
             },
         );
         self.timeline.cursor = None;
-        self.select(id.clone(), window, cx);
+        self.select_destination(id.clone(), window, cx);
         if !needs_reload {
             if let Some(i) = loaded {
                 self.flash_hit(key, cx);

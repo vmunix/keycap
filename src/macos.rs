@@ -55,6 +55,9 @@ pub(super) fn install_menus(cx: &mut App) {
             MenuItem::action("Refresh", Refresh),
         ]),
         Menu::new("Go").items([
+            MenuItem::action("Back", NavigateBack),
+            MenuItem::action("Forward", NavigateForward),
+            MenuItem::Separator,
             MenuItem::action("Switch Conversation…", FindChat),
             MenuItem::action("Needs Me…", NeedsMe),
             MenuItem::action("Next Unread Conversation", NextUnread),
