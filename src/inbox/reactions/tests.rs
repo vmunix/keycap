@@ -574,6 +574,7 @@ fn keyboard_and_mouse_dispatch_and_restore_the_draft(cx: &mut TestAppContext) {
         let (window, view) = fixture(cx);
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
+            window.hover("reaction-target", cx);
             window.click("message-actions", cx);
             window.click("more-reactions", cx);
             window.input("running", cx);
@@ -668,6 +669,7 @@ fn scrolling_a_right_clicked_message_away_dismisses_the_picker(cx: &mut TestAppC
             cx.notify();
         });
         w.render_frame(cx);
+        w.within(("message", 4usize)).hover("reaction-target", cx);
         w.within(("message", 4usize)).click("message-actions", cx);
         w.within(("message", 5usize))
             .right_click("reaction-target", cx);
@@ -738,6 +740,7 @@ fn more_keeps_a_visible_target_clear_at_minimum_height(cx: &mut TestAppContext) 
             cx.notify();
         });
         w.render_frame(cx);
+        w.within(("message", 31usize)).hover("reaction-target", cx);
         w.within(("message", 31usize)).click("message-actions", cx);
         w.click("more-reactions", cx);
         let msg = w.find("reaction-highlight").bounds();
@@ -808,6 +811,69 @@ fn picker_shrinks_for_one_result_and_expands_on_clear(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn hover_actions_target_individual_grouped_messages_without_moving_them(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        view.update(cx, |s, cx| {
+            let messages = &mut s.chats[0].messages;
+            messages[1].author = messages[0].author.clone();
+            messages[1].id = 32;
+            s.history.reset(2);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let first = ("message", 31usize);
+        let second = ("message", 32usize);
+        let before = w.find(second).bounds();
+        w.within(first).hover("reaction-target", cx);
+        assert!(w.within(first).find("message-reply").visible());
+        assert!(!w.within(second).find("message-reply").visible());
+        w.within(first).click("message-reply", cx);
+        let draft = &view.read(cx).drafts["api"];
+        assert!(draft.target.as_ref().unwrap().is_message(31));
+        assert!(draft.composing_response());
+        assert_eq!(draft.input.read(cx).value(), "draft");
+        w.input("!", cx);
+        let text = view.read(cx).drafts["api"].input.read(cx).value();
+        assert!(text.contains('!'));
+        let after_reply = w.find(second).bounds();
+        w.within(second).hover("reaction-target", cx);
+        assert!(!w.within(first).find("message-reply").visible());
+        assert_eq!(w.find(second).bounds(), after_reply);
+        assert_eq!(before.size, after_reply.size);
+        w.within(second).click("message-reply", cx);
+        assert!(
+            view.read(cx).drafts["api"]
+                .target
+                .as_ref()
+                .unwrap()
+                .is_message(32)
+        );
+        w.within(first).hover("reaction-target", cx);
+        w.within(first).click("message-react", cx);
+        assert!(w.find("emoji-picker").visible());
+        assert_eq!(
+            view.read(cx).picker.as_ref().unwrap().origin.message(),
+            Some(31)
+        );
+        w.press("escape", cx);
+        assert!(
+            view.read(cx).drafts["api"]
+                .target
+                .as_ref()
+                .unwrap()
+                .is_message(32)
+        );
+        w.press("escape", cx);
+        let draft = &view.read(cx).drafts["api"];
+        assert!(draft.target.is_none());
+        assert_eq!(draft.input.read(cx).value(), text);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn right_click_opens_search_without_disturbing_a_draft(cx: &mut TestAppContext) {
     cx.update(init);
     let (window, view) = fixture(cx);
@@ -861,6 +927,7 @@ fn right_click_opens_search_without_disturbing_a_draft(cx: &mut TestAppContext) 
                 .value()
                 .contains('!')
         );
+        window.hover("reaction-target", cx);
         window.click("message-actions", cx);
         window.click("more-reactions", cx);
         assert!(window.find("emoji-picker").visible());
@@ -886,6 +953,7 @@ fn reactions_work_without_disturbing_reply_and_preserve_errors_and_quit_guard(
     let (window, view) = fixture(cx);
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
+        window.hover("reaction-target", cx);
         window.click("message-actions", cx);
         window.click("reply", cx);
         assert!(view.read(cx).drafts["api"].composing_response());

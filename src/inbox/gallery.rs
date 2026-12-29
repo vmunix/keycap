@@ -122,6 +122,7 @@ impl Inbox {
         let state = self.media.state(&item, &self.settings);
         let tile = div()
             .id(("tile", msg.id as usize))
+            .group("gallery-tile")
             .test_support()
             .relative()
             .flex_1()
@@ -141,17 +142,7 @@ impl Inbox {
                         );
                     }),
                 )
-            })
-            .when(
-                (self.find_hit == Some(msg.id)
-                    && (self.panel_is(super::PanelKind::Find) || self.flash_active))
-                    || self.timeline.cursor == Some(msg.id),
-                |el| {
-                    el.border_2()
-                        .border_color(cx.theme().primary)
-                        .rounded(cx.theme().radius)
-                },
-            );
+            });
         let mut frame = div()
             .relative()
             .flex()
@@ -225,18 +216,41 @@ impl Inbox {
                     ));
             }
         }
-        frame = frame.child(
-            div()
-                .absolute()
-                .top_1()
-                .right_1()
-                .bg(cx.theme().background)
-                .rounded_md()
-                .child(self.message_actions(chat, msg, cx)),
-        );
+        if msg.can_react() && self.has_composer() {
+            frame = frame.child(
+                div()
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .bg(cx.theme().background)
+                    .rounded_md()
+                    // Don't also open the photo beneath the strip.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(self.timeline.cursor != Some(msg.id), |el| {
+                        el.invisible().group_hover("gallery-tile", |s| s.visible())
+                    })
+                    .child(self.message_actions(chat, msg, true, cx)),
+            );
+        }
         tile.children(self.reaction_highlight(chat, msg, cx))
             .child(frame)
             .children(self.message_footer(chat, msg, cx))
+            .when(
+                (self.find_hit == Some(msg.id)
+                    && (self.panel_is(super::PanelKind::Find) || self.flash_active))
+                    || self.timeline.cursor == Some(msg.id)
+                    || self.is_action_target(chat, msg),
+                |tile| {
+                    tile.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .border_2()
+                            .border_color(cx.theme().primary)
+                            .rounded(cx.theme().radius),
+                    )
+                },
+            )
     }
 }
 
@@ -360,6 +374,22 @@ mod tests {
             assert_eq!(chip.left(), second.left());
             assert!(chip.top() >= photo.find("Load image").bounds().bottom());
             assert!(chip.bottom() <= second.bottom());
+            w.hover(("tile", 2usize), cx);
+            assert!(!w.within(("tile", 1usize)).find("message-reply").visible());
+            w.within(("tile", 2usize)).click("message-react", cx);
+            assert!(
+                w.within(("tile", 2usize))
+                    .find("reaction-highlight")
+                    .visible()
+            );
+            w.press("escape", cx);
+            w.hover(("tile", 3usize), cx);
+            let photo_size = w.find(("tile", 3usize)).bounds().size;
+            w.within(("tile", 3usize)).click("message-reply", cx);
+            assert!(w.try_find("slide-counter").is_none());
+            assert!(w.find("cancel-action").visible());
+            assert_eq!(w.find(("tile", 3usize)).bounds().size, photo_size);
+            w.click("cancel-action", cx);
             w.within(("tile", 3usize)).click("image", cx);
             assert_eq!(w.find("slide-counter").label(), Some("3 / 5"));
             for key in ["shift-tab", "tab", "tab"] {
