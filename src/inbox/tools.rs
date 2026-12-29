@@ -286,6 +286,7 @@ impl Inbox {
         self.context_menu = None;
         if self.panel_is(panel) {
             if matches!(panel, PanelKind::Find | PanelKind::SearchInbox) {
+                self.panel_return_focus = self.panel_origin(window, cx);
                 self.tool_input.read(cx).focus_handle(cx).focus(window, cx);
                 return;
             }
@@ -357,12 +358,13 @@ impl Inbox {
     }
 
     fn panel_origin(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
-        // Find leaves the chat interactive. The user may have moved back to
-        // the composer or sidebar since opening it.
+        // Find leaves the chat interactive. Respect the user's latest choice
+        // of input or keyboard navigation when they return to Find or close it.
         if (self.panel.is_none() || self.panel_is(PanelKind::Find))
-            && let Some(input) = window.focused(cx).filter(|h| self.visible_input(h, cx))
+            && let Some(current) = window.focused(cx)
+            && current != self.tool_input.read(cx).focus_handle(cx)
         {
-            return Some(input);
+            return self.visible_input(&current, cx).then_some(current);
         }
         self.panel_return_focus
             .clone()
@@ -752,11 +754,17 @@ impl Inbox {
             .py_2()
             .bg(cx.theme().muted)
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.tool_input)
-                        .id("find-query")
-                        .aria_label("Find in loaded messages"),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .capture_any_mouse_down(cx.listener(|s, _, window, cx| {
+                        s.panel_return_focus = s.panel_origin(window, cx);
+                    }))
+                    .child(
+                        Input::new(&self.tool_input)
+                            .id("find-query")
+                            .aria_label("Find in loaded messages"),
+                    ),
             )
             .when(searching, |bar| {
                 let status = match self.hit_index(chat) {
@@ -1383,6 +1391,43 @@ mod tests {
             assert!(view.read(cx).focus.is_focused(w));
             w.press("j", cx);
             assert!(view.read(cx).timeline.cursor.is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn find_returns_to_the_last_place_the_user_chose(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = composer_window(cx);
+        let find = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let input = view.read(cx).drafts["api"].input.clone();
+            for shortcut in [true, false] {
+                w.click("search", cx);
+                w.press(find, cx);
+                w.click("composer", cx);
+                if shortcut {
+                    w.press(find, cx);
+                } else {
+                    w.click("find-query", cx);
+                }
+                assert_eq!(w.find("find-query").focused(), Some(true));
+                w.press("escape", cx);
+                assert!(input.read(cx).focus_handle(cx).is_focused(w));
+            }
+            w.press(find, cx);
+            w.click("close-panel", cx);
+            assert!(input.read(cx).focus_handle(cx).is_focused(w));
+            w.press(find, cx);
+            w.click((gpui_kit::ElementId::from("history"), "api".to_owned()), cx);
+            assert!(view.read(cx).focus.is_focused(w));
+            w.press("escape", cx);
+            assert!(view.read(cx).focus.is_focused(w));
         })
         .unwrap();
     }

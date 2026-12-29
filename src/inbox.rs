@@ -915,9 +915,9 @@ impl Inbox {
                                     .selected(self.detail.open)
                                     .label("Inspector")
                                     .tooltip(if cfg!(target_os = "macos") {
-                                        "Channel details and settings  ⌘."
+                                        "Conversation details and settings  ⌘."
                                     } else {
-                                        "Channel details and settings  Ctrl+."
+                                        "Conversation details and settings  Ctrl+."
                                     })
                                     .on_click(cx.listener(|inbox, _, window, cx| {
                                         inbox.toggle_details(window, cx)

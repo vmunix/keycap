@@ -567,7 +567,7 @@ impl Inbox {
                         if let Some(target) = target {
                             if s.panel_is(PanelKind::Find) {
                                 window.prevent_default();
-                                s.tool_input.read(cx).focus_handle(cx).focus(window, cx);
+                                s.show_panel(PanelKind::Find, window, cx);
                             } else if s.timeline.cursor.is_some() {
                                 s.timeline.cursor = Some(target);
                             }
