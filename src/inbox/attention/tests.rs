@@ -730,3 +730,67 @@ fn hover_text_keeps_more_than_one_line_without_persisting_bodies() {
     assert!(serde_json::to_value(&hit).unwrap().get("summary").is_none());
     assert!(crate::actions::attention_preview(&"é".repeat(1024)).ends_with('…'));
 }
+
+#[gpui_kit::test]
+fn saved_survives_done_reads_and_back_without_persisting_text(cx: &mut TestAppContext) {
+    cx.update(init);
+    let mut entity = None;
+    let handle = cx.open_window(size(px(740.), px(500.)), |w, cx| {
+        let v = cx.new(|cx| {
+            let mut s = Inbox::new(preview::conversations(), w, cx);
+            s.preview_attention();
+            s
+        });
+        entity = Some(v.clone());
+        Root::new(v, w, cx)
+    });
+    let v = entity.unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("kb-needs-me", cx);
+        assert!(w.find("attention-context-api-5").visible());
+        w.press("j", cx);
+        w.press("k", cx);
+        w.press("s", cx);
+        assert!(v.read(cx).attention.is_saved("api", 5));
+        w.press("d", cx);
+        v.update(cx, |s, cx| {
+            let p = s.attention.index.get_mut("api").unwrap();
+            p.observe(5, 5, false);
+            assert!(p.pending.is_empty());
+            let stored = serde_json::to_string(&p).unwrap();
+            assert!(!stored.contains("maya") && !stored.contains("PR #421"));
+            let restored: Progress = serde_json::from_str(&stored).unwrap();
+            assert!(restored.saved[&5].summary.is_empty());
+            s.chats[0].muted = true;
+            cx.notify();
+        });
+        w.press("v", cx);
+        w.render_frame(cx);
+        assert!(w.find("open-api-5").visible());
+        assert!(w.try_find("done-api-5").is_none());
+        w.press("enter", cx);
+        assert_eq!(v.read(cx).find_hit, Some(5));
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-["
+            } else {
+                "alt-left"
+            },
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(v.read(cx).attention.viewing_saved);
+        w.click("save-api-5", cx);
+        assert!(!v.read(cx).attention.is_saved("api", 5));
+        w.click("switch-attention", cx);
+        assert!(!v.read(cx).attention.viewing_saved);
+        v.update(cx, |s, cx| {
+            s.show_attention(true, w, cx);
+            s.attention_account(vec![9], cx);
+            assert!(s.attention.viewing_saved);
+            assert!(s.attention.index.is_empty());
+        });
+    })
+    .unwrap();
+}

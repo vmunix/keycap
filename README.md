@@ -51,6 +51,9 @@ Type `:` and a name or open the emoji picker for stock and current-team emoji.
 | Next unread chat | Alt+Shift+↓ | Alt+Shift+↓ |
 | Preferences | ⌘, | Ctrl+, |
 
+In Needs me, use J/K to move, Enter to open, S to save or remove and V to switch to Saved.
+You can also save from message actions. Saved references stay on this device.
+
 ## Contributing
 
 [Development and tests](CONTRIBUTING.md) · [Local release builds](packaging/README.md) · [Private security reports](SECURITY.md)

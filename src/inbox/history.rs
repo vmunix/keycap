@@ -439,7 +439,11 @@ impl Inbox {
                     return false;
                 }
                 cx.write_to_clipboard(ClipboardItem::new_string(msg.body.clone()));
-                self.flash_copied(cx);
+                self.flash_action("COPIED", cx);
+                true
+            }
+            "s" if msg.can_react() && self.can_save_message() => {
+                self.toggle_saved(&chat_id, msg_id, cx);
                 true
             }
             "r" => {
