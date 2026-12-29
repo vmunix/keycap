@@ -405,6 +405,7 @@ impl Inbox {
     }
 
     pub(super) fn flash_hit(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.reveal_bot_row(id, cx);
         self.find_hit = Some(id);
         self.highlight_seq = self.highlight_seq.wrapping_add(1);
         self.flash_active = true;
@@ -493,6 +494,7 @@ impl Inbox {
             self.navigation.recent.truncate(8);
         }
         self.emojis.reset_catalog();
+        self.timeline.expanded_bots.clear();
         let old = self.selected.replace(id.clone());
         if let Some(previous) = old.as_ref()
             && previous != &id
@@ -1333,6 +1335,16 @@ impl Inbox {
                     .child(hint("J/K", "MOVE"))
                     .when(actions, |bar| bar.child(hint("R", "REPLY")))
                     .when(react, |bar| bar.child(hint("E", "REACT")))
+                    .when(msg.can_react() && self.can_save_message(), |bar| {
+                        bar.child(hint(
+                            "S",
+                            if self.attention.is_saved(&chat.id, msg.id) {
+                                "REMOVE"
+                            } else {
+                                "SAVE"
+                            },
+                        ))
+                    })
                     .when(actions, |bar| bar.child(hint("M", "ACTIONS")))
                     .when(!msg.body.is_empty(), |bar| bar.child(hint("C", "COPY")))
                     .when(active_target, |bar| bar.child(hint("ESC", "CANCEL")))
@@ -1576,8 +1588,8 @@ impl Render for Inbox {
                         cx.stop_propagation();
                         return;
                     }
-                    if matches!(key, "r" | "e" | "c" | "m" | "s" | "enter")
-                        && !(key == "s" && e.is_held)
+                    if matches!(key, "r" | "e" | "c" | "m" | "s" | "space" | "enter")
+                        && !(matches!(key, "s" | "space") && e.is_held)
                         && s.cursor_action(key, window, cx)
                     {
                         cx.stop_propagation();
@@ -2422,6 +2434,22 @@ mod tests {
                 Some(expected_body.as_str())
             );
             assert!(entity.read(cx).action_notice.is_some());
+            entity.update(cx, |s, cx| {
+                s.attention_account(vec![7], cx);
+                s.settings.keybind_bar = false;
+                cx.notify();
+            });
+            w.press("s", cx);
+            w.render_frame(cx);
+            assert!(entity.read(cx).attention.is_saved("api", 4));
+            assert!(w.find("action-notice").visible());
+            w.press("m", cx);
+            w.click("save-message", cx);
+            assert!(!entity.read(cx).attention.is_saved("api", 4));
+            entity.update(cx, |s, cx| {
+                s.settings.keybind_bar = true;
+                cx.notify();
+            });
 
             // Focusing composer hides cursor-only hints in keybind_bar.
             input.read(cx).focus_handle(cx).focus(w, cx);

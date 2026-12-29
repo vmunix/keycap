@@ -760,7 +760,9 @@ impl Inbox {
         };
         let i = hits[index];
         let row = self.timeline.galleries.row(i);
-        self.find_hit = Some(chat.messages[i].id);
+        let id = chat.messages[i].id;
+        self.reveal_bot_row(id, cx);
+        self.find_hit = Some(id);
         if matches!(self.status, Status::Preview) {
             self.preview_scroll.scroll_to_item(i);
         }

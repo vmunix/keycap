@@ -506,6 +506,7 @@ impl Inbox {
                         ))
                         .on_click(cx.listener(move |s, _, window, cx| {
                             s.set_mode(&id, None, window, cx);
+                            s.reveal_bot_row(item.message, cx);
                             if s.media.collapsed(&item) {
                                 s.media.toggle_preview(&item);
                             }

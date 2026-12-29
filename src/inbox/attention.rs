@@ -454,6 +454,7 @@ impl Inbox {
             }
         }
         self.persist_settings(cx);
+        self.history.remeasure();
         // Discard a walk using the old account list. Reclassify unread feed posts.
         self.attention.active = None;
         for c in &self.chats {
@@ -1136,18 +1137,21 @@ impl Inbox {
                     .child("Could not save activity. Changes are temporary."),
             );
         }
-        let status = if saved && (matches!(self.status, Status::Preview) || !state.uid.is_empty()) {
-            items.is_empty().then_some(
-                "No saved messages. Use Save for later in message actions or press S in Needs me.",
-            )
-        } else if matches!(self.status, Status::Preview) {
-            items.is_empty().then_some("All caught up")
+        let empty = if saved {
+            "No saved messages. Use Save for later in message actions or press S in Needs me."
+        } else {
+            "All caught up"
+        };
+        let status = if matches!(self.status, Status::Preview) {
+            items.is_empty().then_some(empty)
         } else if self.chats.is_empty() {
             self.notice(None)
         } else if self.inbox_offline {
             Some("Offline · Showing saved activity")
         } else if state.uid.is_empty() {
             Some("Waiting for account details")
+        } else if saved {
+            items.is_empty().then_some(empty)
         } else if state.active.is_some() {
             Some("Checking unread messages…")
         } else if self
@@ -1192,9 +1196,11 @@ impl Inbox {
         let context = selected.and_then(|i| {
             let (_, id, key, name) = &items[i];
             let hit = state.index.get(id)?.items(saved).get(key)?;
-            if hit.summary.is_empty() {
-                return None;
-            }
+            let (sender, text) = if hit.summary.is_empty() {
+                (name.clone(), format!("Message #{key} · Open for context"))
+            } else {
+                (format!("{} · {name}", hit.author), hit.summary.clone())
+            };
             Some(
                 div()
                     .id(SharedString::from(format!("attention-context-{id}-{key}")))
@@ -1203,14 +1209,12 @@ impl Inbox {
                     .border_color(cx.theme().border)
                     .px_3()
                     .py_2()
+                    .h(rems(5.5))
+                    .flex_shrink_0()
                     .max_h(relative(0.32))
                     .overflow_y_scroll()
-                    .child(
-                        metadata(cx)
-                            .truncate()
-                            .child(format!("{} · {name}", hit.author)),
-                    )
-                    .child(div().text_sm().child(hit.summary.clone())),
+                    .child(metadata(cx).truncate().child(sender))
+                    .child(div().text_sm().child(text)),
             )
         });
         shell.child(

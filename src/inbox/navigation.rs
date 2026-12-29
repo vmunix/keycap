@@ -133,7 +133,14 @@ impl Inbox {
                 self.preview_scroll.scroll_to_item(i);
                 self.history.scroll_to(ListOffset {
                     item_ix: self.timeline.galleries.row(i),
-                    offset_in_item: px(p.offset),
+                    offset_in_item: if self
+                        .chat(&id)
+                        .is_some_and(|c| self.folded_bot(c, &c.messages[i]))
+                    {
+                        px(0.)
+                    } else {
+                        px(p.offset)
+                    },
                 });
             } else if dest.position.is_none() {
                 self.history.set_follow_mode(FollowMode::Tail);
