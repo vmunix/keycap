@@ -783,7 +783,9 @@ impl Inbox {
         };
         // Keep the same space through hover and local echo confirmation. Use
         // the sender line when available so long messages keep their full width.
-        let mut actions = (self.has_composer() && !gallery).then(|| {
+        // Galleries with a sender line keep timestamps aligned. Their actions
+        // belong to each tile, never to the whole row.
+        let mut actions = (self.has_composer() && (!gallery || !grouped)).then(|| {
             div()
                 .flex()
                 .justify_end()
@@ -791,7 +793,7 @@ impl Inbox {
                 .min_h_5()
                 .when(icons_only, |slot| slot.w_16())
                 .when(!icons_only, |slot| slot.w_24())
-                .when(local.is_none() && msg.can_react(), |slot| {
+                .when(!gallery && local.is_none() && msg.can_react(), |slot| {
                     slot.when(!is_cursor, |slot| {
                         slot.invisible().group_hover("message-row", |s| s.visible())
                     })

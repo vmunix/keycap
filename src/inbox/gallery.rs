@@ -142,18 +142,7 @@ impl Inbox {
                         );
                     }),
                 )
-            })
-            .when(
-                (self.find_hit == Some(msg.id)
-                    && (self.panel_is(super::PanelKind::Find) || self.flash_active))
-                    || self.timeline.cursor == Some(msg.id)
-                    || self.is_action_target(chat, msg),
-                |el| {
-                    el.border_2()
-                        .border_color(cx.theme().primary)
-                        .rounded(cx.theme().radius)
-                },
-            );
+            });
         let mut frame = div()
             .relative()
             .flex()
@@ -246,6 +235,22 @@ impl Inbox {
         tile.children(self.reaction_highlight(chat, msg, cx))
             .child(frame)
             .children(self.message_footer(chat, msg, cx))
+            .when(
+                (self.find_hit == Some(msg.id)
+                    && (self.panel_is(super::PanelKind::Find) || self.flash_active))
+                    || self.timeline.cursor == Some(msg.id)
+                    || self.is_action_target(chat, msg),
+                |tile| {
+                    tile.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .border_2()
+                            .border_color(cx.theme().primary)
+                            .rounded(cx.theme().radius),
+                    )
+                },
+            )
     }
 }
 
@@ -379,9 +384,11 @@ mod tests {
             );
             w.press("escape", cx);
             w.hover(("tile", 3usize), cx);
+            let photo_size = w.find(("tile", 3usize)).bounds().size;
             w.within(("tile", 3usize)).click("message-reply", cx);
             assert!(w.try_find("slide-counter").is_none());
             assert!(w.find("cancel-action").visible());
+            assert_eq!(w.find(("tile", 3usize)).bounds().size, photo_size);
             w.click("cancel-action", cx);
             w.within(("tile", 3usize)).click("image", cx);
             assert_eq!(w.find("slide-counter").label(), Some("3 / 5"));
