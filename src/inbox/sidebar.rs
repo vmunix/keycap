@@ -966,7 +966,29 @@ impl Inbox {
                     ))
                 },
             )
-            .child(self.chat_lists(chats, active, cx))
+            .child({
+                let recent = self.recents(window, cx);
+                if recent.is_empty() {
+                    self.chat_lists(chats, active, cx).into_any_element()
+                } else {
+                    div()
+                        .id("recent-chats")
+                        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(Self::heading("Recent", recent.len(), cx))
+                        .children(recent.iter().enumerate().map(|(i, index)| {
+                            self.row(
+                                &self.chats[*index],
+                                i == self.navigation.index.min(recent.len() - 1),
+                                cx,
+                            )
+                        }))
+                        .into_any_element()
+                }
+            })
             .when(!self.settings.keybind_bar, |sidebar| {
                 sidebar.child(
                     div()

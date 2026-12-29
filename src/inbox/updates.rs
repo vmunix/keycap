@@ -36,6 +36,9 @@ pub(super) struct ConnectionState {
 
 #[derive(Default)]
 pub(super) struct Updates {
+    // Only the selected conversation owns live messages. Keep a few previous
+    // tails in memory while subscribed, and discard them on change hints.
+    recent: std::collections::VecDeque<(String, u32, Vec<crate::chat::Message>)>,
     listener: Option<Pending>,
     listener_error: Option<&'static str>,
     account: Option<Pending>,
@@ -97,6 +100,12 @@ impl Inbox {
     // The account and inbox requests can finish in either order.
     fn set_username(&mut self, name: Option<String>) {
         if self.username != name {
+            self.updates.recent.clear();
+            if self.username.is_some() {
+                self.navigation = Default::default();
+                self.picker = None;
+                self.emojis.reset_catalog();
+            }
             self.username = name;
             self.reconcile_outgoing();
             self.sort_chats();
@@ -105,6 +114,7 @@ impl Inbox {
 
     fn on_change(&mut self, change: Change, cx: &mut Context<Self>) {
         self.updates.registered = true;
+        self.updates.recent.retain(|(id, _, _)| !change.affects(id));
         let selected = self.selected.as_ref().is_some_and(|id| change.affects(id));
         if self.reads.observe(&change) {
             // Start the next snapshot after the echo or reconnect.
@@ -125,9 +135,12 @@ impl Inbox {
         // Start the first read after subscription so no change can fall between them.
         self.reads.failed.clear();
         self.detail.reset_members();
+        self.picker = None;
+        self.emojis.reset_catalog();
         self.identify(cx);
         self.timeline.loading_older = false;
         self.timeline.seek = None;
+        self.updates.recent.clear();
         self.updates.list = Load::default();
         self.updates.thread = Load::default();
         if let Some(backend) = self.backend.clone()
@@ -157,6 +170,7 @@ impl Inbox {
                                 inbox.reload(true, cx);
                             }
                             inbox.updates.registered = false;
+                            inbox.updates.recent.clear();
                             cx.notify();
                         });
                     })
@@ -277,10 +291,50 @@ impl Inbox {
         }
     }
 
+    pub(super) fn leave_chat(&mut self, id: &str) {
+        let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == id) else {
+            return;
+        };
+        let mut messages = std::mem::take(&mut chat.messages);
+        if !self.updates.registered
+            || self.updates.thread.active.is_some()
+            || !matches!(
+                self.status,
+                Status::Ready {
+                    thread_offline: false
+                }
+            )
+            || messages.is_empty()
+            || self.timeline.newest < chat.latest
+            || self.inbox_offline
+        {
+            return;
+        }
+        let tail = messages.split_off(messages.len().saturating_sub(crate::chat::PAGE_SIZE));
+        self.updates
+            .recent
+            .push_front((id.to_owned(), chat.latest, tail));
+        self.updates.recent.truncate(4);
+    }
+
     pub(super) fn switch_thread(&mut self, cx: &mut Context<Self>) {
         self.updates.thread = Load::default();
         self.reset_history(cx);
         self.status = Status::Loading;
+        if let Some(id) = self.selected.as_ref()
+            && let Some(i) = self.updates.recent.iter().position(|(key, _, _)| key == id)
+            && let Some((_, latest, rows)) = self.updates.recent.remove(i)
+            && !self.timeline.positions.contains_key(id)
+            && !self.inbox_offline
+            && let Some(chat) = self
+                .chats
+                .iter_mut()
+                .find(|c| &c.id == id && c.latest == latest)
+        {
+            self.history.reset(rows.len());
+            self.timeline.galleries.layout(&rows);
+            chat.messages = rows;
+        }
         self.load(true, cx);
     }
 
@@ -519,6 +573,22 @@ impl Inbox {
     }
 
     fn apply(&mut self, result: Result<Page, &'static str>, thread: bool, cx: &mut Context<Self>) {
+        // Replace provisional rows even for an empty offline page or error.
+        if thread
+            && matches!(self.status, Status::Loading)
+            && (result.is_err() || matches!(&result, Ok(Page::Thread(p)) if p.offline))
+            && let Some(chat) = self
+                .chats
+                .iter_mut()
+                .find(|c| Some(&c.id) == self.selected.as_ref())
+            && !chat.messages.is_empty()
+        {
+            chat.messages.clear();
+            self.history.reset(0);
+            self.timeline.galleries = Default::default();
+            self.update_hits(cx);
+            self.timeline.cursor = None;
+        }
         match result {
             Ok(Page::Inbox(mut chats, offline)) => {
                 if offline && chats.is_empty() {
@@ -591,6 +661,9 @@ impl Inbox {
                         self.reset_history(cx);
                     }
                 }
+                self.updates.recent.retain(|(id, latest, _)| {
+                    !offline && chats.iter().any(|c| &c.id == id && c.latest == *latest)
+                });
                 self.chats = chats;
                 self.sort_chats();
                 self.scan_attention(cx);
@@ -1050,6 +1123,54 @@ mod tests {
                 let s = inbox.connection_state();
                 assert_eq!((s.label, s.tone), ("ONLINE", super::LinkTone::Online));
                 assert_eq!(s.detail, "Live updates");
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn warm_switch_paints_before_service_reply(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+        cx.update(crate::init);
+        let mut view = None;
+        let handle = cx.open_window(size(px(980.), px(700.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut s = super::Inbox::new(crate::preview::conversations(), w, cx);
+                s.selected = Some("api".into());
+                s.backend = Some(crate::backend::Backend("unused".into()));
+                s.updates.registered = true;
+                s.timeline.newest = s.chat("api").unwrap().latest;
+                s.status = super::Status::Ready {
+                    thread_offline: false,
+                };
+                s.history.reset(s.chat("api").unwrap().messages.len());
+                s
+            });
+            view = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        let v = view.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            v.update(cx, |s, cx| s.select("builds".into(), w, cx));
+            let start = std::time::Instant::now();
+            v.update(cx, |s, cx| s.select("api".into(), w, cx));
+            w.render_frame(cx);
+            let s = v.read(cx);
+            eprintln!(
+                "switch frame {:?}, rows {}",
+                start.elapsed(),
+                s.history.item_count()
+            );
+            assert!(matches!(s.status, super::Status::Loading));
+            assert!(s.history.item_count() > 0);
+            v.update(cx, |s, cx| {
+                s.panel = Some(super::super::Panel::Find { hits: vec![0] });
+                s.find_hit = Some(s.chat("api").unwrap().messages[0].id);
+                s.apply(Err("offline"), true, cx);
+                assert!(s.find_hit.is_none());
+                assert!(s.chat("api").unwrap().messages.is_empty());
+                assert_eq!(s.history.item_count(), 0);
             });
         })
         .unwrap();

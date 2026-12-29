@@ -121,10 +121,6 @@ impl Draft {
         self.update_flags(&value);
     }
 
-    pub(super) fn insert_emoji(&mut self, glyph: &'static str, window: &mut Window, cx: &mut App) {
-        self.insert_text(glyph, window, cx);
-    }
-
     fn finish(
         &mut self,
         sent_body: Option<&str>,
@@ -230,6 +226,12 @@ impl Inbox {
                             } else {
                                 None
                             };
+                            inbox.emojis.complete_on_load = focused
+                                && !readonly
+                                && emoji::shortcode(&text, state.cursor()).is_some();
+                            if inbox.emojis.complete_on_load {
+                                inbox.ensure_catalog(&id, window, cx);
+                            }
                             let draft = inbox.drafts.get_mut(&id).unwrap();
                             let was_open = draft.completion.is_some();
                             draft.completion = next;
@@ -238,6 +240,7 @@ impl Inbox {
                             }
                         }
                         InputEvent::Blur => {
+                            inbox.emojis.complete_on_load = false;
                             if let Some(draft) = inbox.drafts.get_mut(&id)
                                 && draft.completion.take().is_some()
                             {

@@ -21,6 +21,8 @@ actions!(
     [
         Quit,
         CloseWindow,
+        NavigateBack,
+        NavigateForward,
         FindChat,
         NextChat,
         PreviousChat,
@@ -111,6 +113,24 @@ fn init(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseWindow, Some("ImageViewer")),
         KeyBinding::new("tab", NextEmojiCategory, Some("EmojiPicker")),
         KeyBinding::new("shift-tab", PreviousEmojiCategory, Some("EmojiPicker")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-["
+            } else {
+                "alt-left"
+            },
+            NavigateBack,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-]"
+            } else {
+                "alt-right"
+            },
+            NavigateForward,
+            None,
+        ),
         KeyBinding::new("ctrl-tab", NextChat, None),
         KeyBinding::new("ctrl-shift-tab", PreviousChat, None),
     ]);

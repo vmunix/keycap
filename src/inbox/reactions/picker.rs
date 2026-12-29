@@ -26,6 +26,23 @@ impl Origin {
     }
 }
 
+use crate::actions::CustomEmoji;
+
+#[derive(Clone)]
+enum Tile {
+    Stock(&'static Emoji),
+    Custom(CustomEmoji),
+}
+
+impl Tile {
+    fn code(&self) -> String {
+        match self {
+            Self::Stock(e) => e.code.to_owned(),
+            Self::Custom(e) => format!(":{}:", e.alias),
+        }
+    }
+}
+
 pub(in crate::inbox) struct Picker {
     chat: String,
     pub(super) origin: Origin,
@@ -33,7 +50,7 @@ pub(in crate::inbox) struct Picker {
     input: Entity<InputState>,
     _events: Subscription,
     category: usize,
-    choices: Vec<&'static Emoji>,
+    choices: Vec<Tile>,
     index: usize,
     scroll: UniformListScrollHandle,
 }
@@ -45,19 +62,62 @@ fn browsing(query: &str) -> bool {
 }
 
 impl Picker {
-    fn reset(&mut self, choices: Vec<&'static Emoji>) {
+    fn reset(&mut self, choices: Vec<Tile>) {
         self.choices = choices;
         self.index = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    fn select(&mut self, category: usize, frequent: &[String]) {
+    fn select(&mut self, category: usize, frequent: &[String], custom: &[CustomEmoji]) {
         self.category = category;
-        self.reset(browse(CATEGORIES[category].0, frequent));
+        self.reset(if category == CATEGORIES.len() {
+            custom.iter().cloned().map(Tile::Custom).collect()
+        } else {
+            browse(CATEGORIES[category].0, frequent)
+                .into_iter()
+                .map(Tile::Stock)
+                .collect()
+        });
+    }
+    fn search(&mut self, query: &str, custom: &[CustomEmoji]) {
+        let term = query.trim().trim_matches(':').to_lowercase();
+        let (prefix, rest): (Vec<_>, Vec<_>) = custom
+            .iter()
+            .filter(|e| e.alias.to_lowercase().contains(&term))
+            .partition(|e| e.alias.to_lowercase().starts_with(&term));
+        let mut choices: Vec<_> = prefix
+            .into_iter()
+            .cloned()
+            .map(Tile::Custom)
+            .chain(results(query).into_iter().map(Tile::Stock))
+            .chain(rest.into_iter().cloned().map(Tile::Custom))
+            .collect();
+        let exact = super::exact(&format!(":{term}:"));
+        choices.sort_by_key(|tile| match tile {
+            Tile::Stock(e) => !exact.is_some_and(|v| v.code == e.code),
+            Tile::Custom(e) => !e.alias.eq_ignore_ascii_case(&term),
+        });
+        self.reset(choices);
     }
 }
 
 impl Inbox {
+    pub(in crate::inbox) fn refresh_picker(&mut self, cx: &Context<Self>) {
+        if let Some(p) = &mut self.picker {
+            let query = p.input.read(cx).value();
+            if !browsing(&query) {
+                let keep = p.choices.get(p.index).map(Tile::code);
+                p.search(&query, &self.emojis.catalog);
+                if let Some(key) = keep
+                    && let Some(i) = p.choices.iter().position(|t| t.code() == key)
+                {
+                    p.index = i;
+                    p.scroll
+                        .scroll_to_item(i / COLUMNS, ScrollStrategy::Nearest);
+                }
+            }
+        }
+    }
     pub(in crate::inbox) fn emoji_button(
         &self,
         chat: &str,
@@ -105,6 +165,7 @@ impl Inbox {
         {
             return;
         }
+        self.ensure_catalog(chat, window, cx);
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji or paste one"));
         let events = cx.subscribe_in(&input, window, |inbox, input, event, window, cx| {
@@ -115,14 +176,18 @@ impl Inbox {
                 InputEvent::Change => {
                     let query = input.read(cx).value();
                     if browsing(&query) {
-                        picker.select(picker.category, &inbox.frequent_reactions);
+                        picker.select(
+                            picker.category,
+                            &inbox.frequent_reactions,
+                            &inbox.emojis.catalog,
+                        );
                     } else {
-                        picker.reset(results(&query));
+                        picker.search(&query, &inbox.emojis.catalog);
                     }
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
-                    if let Some(&choice) = picker.choices.get(picker.index) {
+                    if let Some(choice) = picker.choices.get(picker.index).cloned() {
                         inbox.close_picker(Some(choice), window, cx);
                     }
                 }
@@ -138,19 +203,17 @@ impl Inbox {
             input,
             _events: events,
             category: 0,
-            choices: browse(None, &self.frequent_reactions),
+            choices: browse(None, &self.frequent_reactions)
+                .into_iter()
+                .map(Tile::Stock)
+                .collect(),
             index: 0,
             scroll: UniformListScrollHandle::default(),
         });
         cx.notify();
     }
 
-    fn close_picker(
-        &mut self,
-        choice: Option<&Emoji>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn close_picker(&mut self, choice: Option<Tile>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(picker) = self.picker.take() else {
             return;
         };
@@ -160,8 +223,11 @@ impl Inbox {
             draft.input.read(cx).focus_handle(cx).focus(window, cx);
             if let Some(emoji) = choice {
                 match picker.origin.message() {
-                    Some(id) => self.toggle_emoji(&picker.chat, id, emoji.code, window, cx),
-                    None => draft.insert_emoji(emoji.glyph, window, cx),
+                    Some(id) => self.toggle_emoji(&picker.chat, id, &emoji.code(), window, cx),
+                    None => match emoji {
+                        Tile::Stock(e) => draft.insert_text(e.glyph, window, cx),
+                        Tile::Custom(_) => draft.insert_text(&emoji.code(), window, cx),
+                    },
                 }
             }
         }
@@ -172,8 +238,14 @@ impl Inbox {
         if let Some(p) = &mut self.picker
             && browsing(&p.input.read(cx).value())
         {
-            let category = (p.category as isize + step).rem_euclid(CATEGORIES.len() as isize);
-            p.select(category as usize, &self.frequent_reactions);
+            let category = (p.category as isize + step).rem_euclid(
+                (CATEGORIES.len() + usize::from(!self.emojis.catalog.is_empty())) as isize,
+            );
+            p.select(
+                category as usize,
+                &self.frequent_reactions,
+                &self.emojis.catalog,
+            );
             cx.notify();
         }
     }
@@ -285,7 +357,8 @@ impl Inbox {
         let browsing = browsing(&p.input.read(cx).value());
         if browsing {
             let mut tabs = div().flex().flex_shrink_0();
-            for (i, &(_, icon, label)) in CATEGORIES.iter().enumerate() {
+            let custom = (!self.emojis.catalog.is_empty()).then_some((None, "✦", "Custom emoji"));
+            for (i, &(_, icon, label)) in CATEGORIES.iter().chain(custom.iter()).enumerate() {
                 tabs = tabs.child(
                     div()
                         .id(("emoji-category", i))
@@ -312,7 +385,7 @@ impl Inbox {
                         .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
                         .on_click(cx.listener(move |s, _, window, cx| {
                             if let Some(p) = &mut s.picker {
-                                p.select(i, &s.frequent_reactions);
+                                p.select(i, &s.frequent_reactions, &s.emojis.catalog);
                                 p.input.read(cx).focus_handle(cx).focus(window, cx);
                                 cx.notify();
                             }
@@ -340,14 +413,18 @@ impl Inbox {
                             .skip(row * COLUMNS)
                             .take(COLUMNS)
                         {
-                            let emoji = *emoji;
-                            let code = emoji.code;
+                            let icon = match emoji {
+                                Tile::Stock(e) => div().child(e.glyph).into_any_element(),
+                                Tile::Custom(e) => inbox.custom_icon(e, cx),
+                            };
+                            let emoji = emoji.clone();
+                            let code = emoji.code();
                             line = line.child(
                                 div()
                                     .id(("emoji", index))
                                     .test_support()
                                     .role(Role::Button)
-                                    .aria_label(code)
+                                    .aria_label(code.clone())
                                     .aria_selected(index == p.index)
                                     .flex()
                                     .items_center()
@@ -358,10 +435,10 @@ impl Inbox {
                                     .when(index == p.index, |b| b.bg(cx.theme().accent))
                                     .hover(|b| b.bg(cx.theme().muted))
                                     .text_size(px(21.))
-                                    .child(emoji.glyph)
-                                    .tooltip(move |w, cx| Tooltip::new(code).build(w, cx))
+                                    .child(icon)
+                                    .tooltip(move |w, cx| Tooltip::new(code.clone()).build(w, cx))
                                     .on_click(cx.listener(move |s, _, window, cx| {
-                                        s.close_picker(Some(emoji), window, cx)
+                                        s.close_picker(Some(emoji.clone()), window, cx)
                                     })),
                             );
                         }
@@ -381,7 +458,7 @@ impl Inbox {
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
                         "{}   ·   Enter to {}   ·   Esc to close",
-                        p.choices[p.index].code,
+                        p.choices[p.index].code(),
                         if matches!(p.origin, Origin::Composer) {
                             "insert"
                         } else {

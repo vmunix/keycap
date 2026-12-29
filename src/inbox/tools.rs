@@ -90,6 +90,8 @@ impl Panel {
 
 #[derive(Clone, Copy)]
 enum Command {
+    Back,
+    Forward,
     Switch,
     Search,
     SearchInbox,
@@ -118,6 +120,8 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Search, "Find a message"),
     (Command::SearchInbox, "Search across all conversations"),
     (Command::ToggleSidebar, "Toggle conversation sidebar"),
+    (Command::Back, "Go back"),
+    (Command::Forward, "Go forward"),
     (Command::Details, "Toggle conversation inspector"),
     (Command::Latest, "Jump to latest message"),
     (Command::Unread, "Jump to first unread"),
@@ -153,6 +157,20 @@ const COMMANDS: &[(Command, &str)] = &[
 fn command_shortcut(cmd: Command) -> Option<&'static str> {
     let mac = cfg!(target_os = "macos");
     Some(match cmd {
+        Command::Back => {
+            if mac {
+                "⌘["
+            } else {
+                "Alt+←"
+            }
+        }
+        Command::Forward => {
+            if mac {
+                "⌘]"
+            } else {
+                "Alt+→"
+            }
+        }
         Command::Switch => {
             if mac {
                 "⌘K"
@@ -241,6 +259,7 @@ impl Inbox {
                     inbox.update_hits(cx);
                     inbox.find_next(false, cx);
                 } else if inbox.panel_is(PanelKind::SearchInbox) {
+                    inbox.navigation.search_target = None;
                     inbox.schedule_inbox_search(cx);
                 }
                 cx.notify();
@@ -299,7 +318,9 @@ impl Inbox {
                 return;
             };
             if self.selected.as_ref() != Some(&chat.id) {
-                self.open(chat.id.clone(), cx);
+                let id = chat.id.clone();
+                self.record_visit(window, cx);
+                self.open(id, cx);
             }
         }
         self.cancel_seek(cx);
@@ -389,6 +410,7 @@ impl Inbox {
     pub(super) fn dismiss_panel(&mut self, cx: &mut Context<Self>) {
         self.cancel_seek(cx);
         self.panel = None;
+        self.navigation.search_target = None;
         self.find_hit = None;
         self.panel_return_focus = None;
     }
@@ -454,6 +476,9 @@ impl Inbox {
     fn execute(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.close_panel(window, cx);
         match cmd {
+            Command::Back | Command::Forward => {
+                self.navigate(matches!(cmd, Command::Forward), window, cx)
+            }
             Command::Pin => {
                 if let Some(chat) = self.active_chat(cx) {
                     self.toggle_pin(&chat.id.clone(), cx);
@@ -833,6 +858,7 @@ impl Inbox {
         }) = &mut self.panel
             && !hits.is_empty()
         {
+            self.navigation.search_target = None;
             let n = hits.len();
             *selected = (*selected + if up { n - 1 } else { 1 }) % n;
             *error = None;
@@ -866,6 +892,13 @@ impl Inbox {
             }
             cx.notify();
             return;
+        }
+        if let Some(Panel::SearchInbox { hits, selected, .. }) = &mut self.panel
+            && let Some(index) = hits
+                .iter()
+                .position(|h| h.conv_id == conv_id && h.msg_id == msg_id)
+        {
+            *selected = index;
         }
         self.show_hit(conv_id, msg_id, window, cx);
     }
@@ -999,10 +1032,11 @@ impl Inbox {
                 *_pending = None;
             }
         }
+        self.restore_result();
         true
     }
 
-    fn run_inbox_search(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn run_inbox_search(&mut self, cx: &mut Context<Self>) {
         let trimmed = self.tool_input.read(cx).value().trim().to_owned();
         if trimmed.is_empty() {
             return;
@@ -1059,6 +1093,7 @@ impl Inbox {
                 *_debounce = None;
                 scroll.scroll_to_item(0);
             }
+            self.restore_result();
             cx.notify();
             return;
         };
@@ -1796,6 +1831,16 @@ mod tests {
             assert_eq!(entity.read(cx).selected.as_deref(), Some(target.0.as_str()));
             assert_eq!(entity.read(cx).find_hit, Some(target.1));
 
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-["
+                } else {
+                    "alt-left"
+                },
+                cx,
+            );
+            assert_eq!(window.find(("search-hit", 1usize)).selected(), Some(true));
+            window.press("escape", cx);
             // Test streaming events (dedup, pinned selection across sort, stale query, missing chat).
             window.press(shortcut, cx);
             entity.update(cx, |inbox, cx| {

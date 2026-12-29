@@ -58,6 +58,70 @@ impl Harvested {
     }
 }
 
+#[derive(Deserialize)]
+struct Directory {
+    emojis: Groups,
+}
+#[derive(Deserialize)]
+struct Groups {
+    #[serde(deserialize_with = "nullable_list")]
+    emojis: Vec<Group>,
+}
+#[derive(Deserialize)]
+struct Group {
+    #[serde(deserialize_with = "nullable_list")]
+    emojis: Vec<Entry>,
+}
+#[derive(Deserialize)]
+struct Entry {
+    alias: serde_bytes::ByteBuf,
+    #[serde(rename = "remoteSource")]
+    remote: RemoteSource,
+}
+
+fn catalog(data: &[u8]) -> Result<Vec<CustomEmoji>, &'static str> {
+    let directory: Directory = reply(1, data)?;
+    Ok(directory
+        .emojis
+        .emojis
+        .into_iter()
+        .flat_map(|g| g.emojis)
+        .filter_map(|entry| {
+            Harvested {
+                alias: entry.alias,
+                source: entry.remote,
+            }
+            .emoji()
+        })
+        .filter(|e| {
+            !e.alias.is_empty()
+                && !e
+                    .alias
+                    .contains(|c: char| c == ':' || c.is_whitespace() || c.is_control())
+        })
+        .collect())
+}
+
+// A full lookup overwrites Keybase's account-wide send-time alias map.
+// Team-only lookups preserve the current team's names without changing that map.
+pub(crate) async fn user_emojis(path: &Path, chat: &str) -> Result<Vec<CustomEmoji>, &'static str> {
+    #[derive(Serialize)]
+    struct Args {
+        #[serde(rename = "convID")]
+        id: serde_bytes::ByteBuf,
+        opts: serde_json::Value,
+    }
+    let args = Args {
+        id: hex::decode(chat).map_err(|_| INVALID)?.into(),
+        opts: json!({"getAliases":true,"onlyInTeam":true,"getCreationInfo":false}),
+    };
+    let mut socket = Async::<UnixStream>::connect(path)
+        .await
+        .map_err(|_| TRANSPORT)?;
+    let data = call(&mut socket, 1, "chat.1.local.userEmojis", args).await?;
+    catalog(&data)
+}
+
 // A single level is enough for a quote. Don't recursively expand reply chains.
 #[derive(Deserialize)]
 pub(super) struct Reply {
@@ -178,6 +242,24 @@ pub(super) async fn post(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_uses_remote_sources_and_preserves_numbered_aliases() {
+        let value = json!([1,1,null,{"emojis":{"emojis":[{"emojis":null},{"emojis":[
+            {"alias":"ship#2","source":{"str":"unused"},"remoteSource":{"typ":0,"message":{"convID":[171],"msgID":42}}},
+            {"alias":"hello","remoteSource":{"typ":1,"stockalias":{"text":"wave"}}}
+        ]}]}}]);
+        let items = catalog(&rmp_serde::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(items[0].alias, "ship#2");
+        assert_eq!(
+            items[0].source,
+            EmojiSource::Image(EmojiImage {
+                chat: "ab".into(),
+                message: 42
+            })
+        );
+        assert_eq!(items[1].source, EmojiSource::Stock("wave".into()));
+    }
 
     #[test]
     fn metadata_keeps_custom_emoji_sources_but_not_for_hidden_messages() {

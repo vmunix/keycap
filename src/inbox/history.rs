@@ -60,7 +60,7 @@ impl Timeline {
 }
 
 impl Inbox {
-    fn position(&self, chat: &Conversation) -> Option<Position> {
+    pub(super) fn position(&self, chat: &Conversation) -> Option<Position> {
         // An offline cache can end before the saved row. Keep that target
         // until it loads or the reader moves away from the clipped top.
         let top = self.history.logical_scroll_top();
