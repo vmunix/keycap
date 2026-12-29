@@ -32,8 +32,7 @@ pub(super) struct Draft {
     completion: Option<emoji::Completion>,
     enter_sends: bool,
     pub(super) sending: Option<Sending>,
-    outgoing: Vec<outgoing::Outgoing>,
-    outgoing_scroll: ScrollHandle,
+    pub(super) outgoing: Vec<outgoing::Outgoing>,
     pub(super) target: Option<Target>,
     failure: Option<&'static str>,
     action_failure: Option<&'static str>,
@@ -64,7 +63,7 @@ impl Draft {
     }
 
     pub(super) fn label(&self) -> Option<&'static str> {
-        if self.sending.is_some() {
+        if self.readonly() || self.slow_text() {
             Some("Sending…")
         } else if let Some(reason) = self.failure.or_else(|| self.failed_text()) {
             Some(if reason == UNCONFIRMED {
@@ -256,7 +255,6 @@ impl Inbox {
                 enter_sends,
                 sending: None,
                 outgoing: Vec::new(),
-                outgoing_scroll: ScrollHandle::new(),
                 target: None,
                 failure: None,
                 action_failure: None,
@@ -356,7 +354,7 @@ impl Inbox {
         } else {
             draft.action_failure = None;
         }
-        let text = draft.begin_text(&request, window, cx);
+        let text = draft.begin_text(&request, self.username.as_deref(), window, cx);
         let backend = self.backend.clone().expect("live composer");
         let task = Pending::start(
             cx,
@@ -397,6 +395,9 @@ impl Inbox {
             _task: task,
             text: text.is_some(),
         });
+        if text.is_some() {
+            self.jump_latest(cx);
+        }
         cx.notify();
     }
 
@@ -475,8 +476,10 @@ impl Inbox {
         let paste_chat = chat.id.clone();
         let edit_chat = chat.id.clone();
         let view = cx.weak_entity();
-        let send_hint = if !sending && draft.sending.is_some() && draft.has_text {
+        let send_hint = if draft.waiting_to_send() {
             "Waiting for previous send…"
+        } else if draft.slow_text() {
+            "Sending…"
         } else if self.settings.enter_sends {
             "↵ Send · ⇧↵ Newline"
         } else if cfg!(target_os = "macos") {

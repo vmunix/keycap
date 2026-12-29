@@ -1,5 +1,5 @@
 mod identity;
-pub(super) use identity::{OWN, initials, username};
+pub(super) use identity::{initials, username};
 
 use super::*;
 use crate::{
@@ -203,6 +203,17 @@ impl Inbox {
             self.position(chat)
         };
         let adding = self.timeline.loading_older;
+        // A long local message can itself be at the top of the viewport.
+        // Preserve the offset in memory even as the echo replaces that row.
+        let local_anchor = if !adding && !self.history.is_following_tail() {
+            let top = self.history.logical_scroll_top();
+            top.item_ix
+                .checked_sub(chat.messages.len())
+                .and_then(|i| self.drafts.get(id)?.outgoing.get(i))
+                .map(|row| (row.anchor(), top.offset_in_item))
+        } else {
+            None
+        };
         let seek = self.timeline.seek.take();
         self.timeline.loading_older = false;
         if page.offline && (page.events == 0 || (!adding && !first)) {
@@ -267,7 +278,6 @@ impl Inbox {
                 .timeline
                 .cursor
                 .filter(|id| chat.messages.binary_search_by_key(id, |m| m.id).is_ok());
-            self.history.reset(chat.messages.len());
         }
         if galleries {
             self.timeline.galleries.layout(&chat.messages);
@@ -276,10 +286,34 @@ impl Inbox {
             }
         }
         self.timeline.next = page.next;
+        self.reconcile_outgoing();
+        let chat = &self.chats[index];
+        let local = self
+            .drafts
+            .get(&chat.id)
+            .map_or(&[][..], |d| d.outgoing.as_slice());
+        if !adding {
+            self.history.reset(chat.messages.len() + local.len());
+        }
         if let Some(i) = jump {
             self.history.scroll_to(ListOffset {
                 item_ix: self.timeline.galleries.row(i),
                 offset_in_item: px(0.),
+            });
+        } else if let Some(((token, receipt), offset_in_item)) = local_anchor
+            && let Some(item_ix) = local
+                .iter()
+                .position(|row| row.anchor().0 == token)
+                .map(|i| chat.messages.len() + i)
+                .or_else(|| {
+                    chat.messages
+                        .iter()
+                        .position(|m| Some(m.id) == receipt || m.meta.outbox == Some(token))
+                })
+        {
+            self.history.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item,
             });
         } else if let Some(position) = anchor {
             let i = chat.messages.partition_point(|m| m.id < position.message);
@@ -305,7 +339,6 @@ impl Inbox {
         }
         let find_anchor =
             find_anchor.filter(|id| chat.messages.binary_search_by_key(id, |m| m.id).is_ok());
-        self.reconcile_outgoing();
         self.update_hits(cx);
         self.find_hit = self.find_hit.or(find_anchor);
         if let Some(id) = self.timeline.highlight.take()
@@ -620,17 +653,29 @@ impl Inbox {
         index: usize,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let Some(msg) = chat.messages.get(index) else {
+        let draft = self.drafts.get(&chat.id);
+        let outgoing = |i: usize| draft?.outgoing.get(i.checked_sub(chat.messages.len())?);
+        let at = |i| {
+            chat.messages
+                .get(i)
+                .or_else(|| outgoing(i).map(|row| &row.message))
+        };
+        let Some(msg) = at(index) else {
             return div().into_any_element();
         };
+        let local = outgoing(index);
         let range = self.timeline.galleries.range(index);
         if range.start != index {
             return div().h(px(0.)).into_any_element();
         }
         let gallery = range.len() > 1;
-        let last = &chat.messages[range.end - 1];
+        let last = if gallery {
+            &chat.messages[range.end - 1]
+        } else {
+            msg
+        };
         let theme = cx.theme();
-        let prev = index.checked_sub(1).and_then(|i| chat.messages.get(i));
+        let prev = index.checked_sub(1).and_then(at);
         let day = !msg.day.is_empty() && prev.is_none_or(|m| m.day != msg.day);
         let read = self.timeline.read_boundary(chat);
         let unread = read < last.id
@@ -642,9 +687,10 @@ impl Inbox {
         let grouped = !day && !unread && prev.is_some_and(|m| msg.grouped_with(m));
         let compact = self.settings.compact;
         let size = px(if compact { 24. } else { 28. });
-        let is_cursor = chat.messages[range.clone()]
-            .iter()
-            .any(|m| self.timeline.cursor == Some(m.id));
+        let is_cursor = local.is_none()
+            && chat.messages[range.clone()]
+                .iter()
+                .any(|m| self.timeline.cursor == Some(m.id));
         let mut gutter = if grouped {
             div()
                 .w(size)
@@ -675,8 +721,11 @@ impl Inbox {
             } else {
                 self.username.as_deref()
             };
-            let (ink, tint) =
-                self.timeline.senders[&chat.id].colors(name, account, theme.mode.is_dark());
+            let (ink, tint) = if local.is_some() {
+                identity::OWN[usize::from(theme.mode.is_dark())]
+            } else {
+                self.timeline.senders[&chat.id].colors(name, account, theme.mode.is_dark())
+            };
             gutter = self.message_badge(name, (ink, tint), cx);
             let is_me = account.is_some_and(|me| me.eq_ignore_ascii_case(name));
             let in_bot_list =
@@ -777,9 +826,14 @@ impl Inbox {
             )
             .child(self.media_row(chat, msg, cx))
             .children(self.message_footer(chat, msg, cx))
+            .children(local.and_then(|row| row.failure(chat, draft?, cx)))
         };
+        let row_id = local.map_or_else(
+            || ElementId::from(("message", msg.id as usize)),
+            |row| row.element_id(),
+        );
         div()
-            .id(("message", msg.id as usize))
+            .id(row_id)
             .when(
                 self.has_composer()
                     && self.settings.mark_read
@@ -890,12 +944,25 @@ impl Inbox {
                         div()
                             .w_5()
                             .flex_shrink_0()
-                            .when(!is_target && !is_cursor, |slot| {
+                            // Match the xsmall action button even at the smallest text size.
+                            .when(local.is_some(), |slot| slot.min_h_5())
+                            .when(local.is_none() && !is_target && !is_cursor, |slot| {
                                 slot.opacity(0.35)
                                     .group_hover("message-row", |s| s.opacity(1.))
                             })
-                            .when(!gallery, |slot| {
+                            .when(!gallery && local.is_none(), |slot| {
                                 slot.child(self.message_actions(chat, msg, cx))
+                            })
+                            .when(local.is_some_and(|row| row.slow()), |slot| {
+                                slot.child(
+                                    div()
+                                        .id("sending")
+                                        .test_support()
+                                        .aria_label("Sending…")
+                                        .child(
+                                            gpui_kit::component::spinner::Spinner::new().xsmall(),
+                                        ),
+                                )
                             }),
                     );
                 if is_hit && !in_find && self.flash_active {
@@ -930,6 +997,17 @@ impl Inbox {
         }
         if self.selected.as_ref() != Some(&chat.id) {
             return container.into_any_element();
+        }
+        // Only the visual list includes the draft's local suffix. Keep the
+        // confirmed prefix intact for read tracking, paging and scroll anchors.
+        let confirmed = chat.messages.len();
+        let local = self
+            .drafts
+            .get(&chat.id)
+            .map_or(0, |draft| draft.outgoing.len());
+        let count = self.history.item_count();
+        if count >= confirmed && count != confirmed + local {
+            self.history.splice(confirmed..count, local);
         }
         let this = cx.entity();
         let id = chat.id.clone();

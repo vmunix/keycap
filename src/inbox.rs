@@ -472,7 +472,10 @@ impl Inbox {
         if let Some(previous) = old.as_ref()
             && previous != &id
             && self.drafts.get(previous).is_some_and(|draft| {
-                draft.label().is_none() && draft.input.read(cx).value().is_empty()
+                draft.sending.is_none()
+                    && !draft.has_outgoing()
+                    && draft.label().is_none()
+                    && draft.input.read(cx).value().is_empty()
             })
         {
             self.drafts.remove(previous);
@@ -997,8 +1000,7 @@ impl Inbox {
                     )
                     .when(self.selected.as_ref() == Some(&chat.id), |view| {
                         if let Some(draft) = self.drafts.get(&chat.id) {
-                            view.children(draft.outgoing_rows(chat, self, cx))
-                                .child(self.composer(chat, draft, window, cx))
+                            view.child(self.composer(chat, draft, window, cx))
                         } else {
                             view
                         }
@@ -1407,7 +1409,10 @@ impl Inbox {
             }
             Status::Loading => Some("Loading messages…"),
             Status::Failed(reason) => Some(reason),
-            _ if chat.is_some_and(|c| c.messages.is_empty()) => {
+            _ if chat.is_some_and(|c| {
+                c.messages.is_empty() && !self.drafts.get(&c.id).is_some_and(Draft::has_outgoing)
+            }) =>
+            {
                 Some("No displayable messages on this page.")
             }
             _ => None,

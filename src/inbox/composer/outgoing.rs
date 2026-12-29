@@ -1,17 +1,21 @@
-//! Local text rows live outside the server history and its read cursor.
+//! Local rows share the message list, but never enter server history or its read cursor.
 use super::*;
 use crate::inbox::history;
-use crate::{actions::Action, chat::OutboxId};
+use crate::{
+    actions::Action,
+    chat::{Message, OutboxId},
+};
 
 enum State {
-    Sending,
+    Sending { _delay: Task<()> },
+    Slow,
     Sent(u32),
     Failed(&'static str),
 }
 
-pub(super) struct Outgoing {
+pub(in crate::inbox) struct Outgoing {
     token: OutboxId,
-    body: SharedString,
+    pub message: Message,
     reply: Option<Target>,
     state: State,
 }
@@ -32,24 +36,64 @@ impl Draft {
     pub(super) fn begin_text(
         &mut self,
         request: &Request,
+        author: Option<&str>,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Inbox>,
     ) -> Option<OutboxId> {
-        let (token, body) = match request {
-            Request::Send { outbox, body, .. }
+        let (id, token, body) = match request {
+            Request::Send { id, outbox, body }
             | Request::Action {
+                id,
                 action: Action::Reply(_, body, outbox),
-                ..
-            } => (*outbox, body),
+            } => (id.clone(), *outbox, body),
             _ => return None,
         };
-        self.outgoing.push(Outgoing {
-            token,
-            body: body.clone().into(),
-            reply: self.target.take(),
-            state: State::Sending,
+        // Dropping the row or receiving the receipt cancels this UI timer.
+        let wait = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(1));
+        let delay = cx.spawn(async move |inbox, cx| {
+            wait.await;
+            let _ = inbox.update(cx, |inbox, cx| {
+                if let Some(row) = inbox
+                    .drafts
+                    .get_mut(&id)
+                    .and_then(|draft| draft.outgoing.iter_mut().find(|row| row.token == token))
+                    && matches!(row.state, State::Sending { .. })
+                {
+                    row.state = State::Slow;
+                    cx.notify();
+                }
+            });
         });
-        self.outgoing_scroll.scroll_to_bottom();
+        let now = jiff::Timestamp::now();
+        let local = now.to_zoned_datetime(jiff::tz::TimeZone::system());
+        let reply = self.target.take();
+        // Confirmed posts precede failed drafts. Keep the same order while
+        // we wait for the receipt, so a new send won't swap places on echo.
+        let slot = self
+            .outgoing
+            .partition_point(|row| !matches!(row.state, State::Failed(_)));
+        self.outgoing.insert(
+            slot,
+            Outgoing {
+                token,
+                message: Message {
+                    author: author.unwrap_or("You").into(),
+                    body: body.clone(),
+                    timestamp: now.as_millisecond(),
+                    day: local.strftime("%a, %b %d, %Y").to_string(),
+                    time: local.strftime("%H:%M").to_string(),
+                    meta: crate::actions::Meta {
+                        quote: reply.as_ref().map(|target| target.label.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                reply,
+                state: State::Sending { _delay: delay },
+            },
+        );
         self.replace("", window, cx);
         Some(token)
     }
@@ -81,12 +125,14 @@ impl Draft {
         self.outgoing.retain(|row| match row.state {
             // A fresh page can also have passed a deleted or expired post.
             State::Sent(id) => id > newest,
-            State::Sending | State::Failed(UNCONFIRMED) => !chat.messages.iter().any(|msg| {
-                msg.meta.outbox == Some(row.token)
-                    && me.is_some_and(|name| {
-                        name.eq_ignore_ascii_case(history::username(&msg.author))
-                    })
-            }),
+            State::Sending { .. } | State::Slow | State::Failed(UNCONFIRMED) => {
+                !chat.messages.iter().any(|msg| {
+                    msg.meta.outbox == Some(row.token)
+                        && me.is_some_and(|name| {
+                            name.eq_ignore_ascii_case(history::username(&msg.author))
+                        })
+                })
+            }
             State::Failed(_) => true,
         });
     }
@@ -108,129 +154,76 @@ impl Draft {
         {
             let row = self.outgoing.remove(i);
             self.target = row.reply;
-            self.replace(&row.body, window, cx);
+            self.replace(&row.message.body, window, cx);
             self.input.read(cx).focus_handle(cx).focus(window, cx);
         }
     }
 
-    pub(in crate::inbox) fn outgoing_rows(
-        &self,
-        chat: &Conversation,
-        inbox: &Inbox,
-        cx: &Context<Inbox>,
-    ) -> Option<impl IntoElement + use<>> {
-        if self.outgoing.is_empty() {
+    // The echo can remove its row before the RPC releases the composer.
+    pub(super) fn waiting_to_send(&self) -> bool {
+        self.has_text
+            && self.sending.as_ref().is_some_and(|send| send.text)
+            && !self
+                .outgoing
+                .iter()
+                .any(|row| matches!(row.state, State::Sending { .. }))
+    }
+
+    pub(super) fn slow_text(&self) -> bool {
+        self.outgoing.iter().any(Outgoing::slow)
+    }
+}
+
+impl Outgoing {
+    pub fn slow(&self) -> bool {
+        matches!(self.state, State::Slow)
+    }
+
+    pub fn anchor(&self) -> (OutboxId, Option<u32>) {
+        let receipt = match self.state {
+            State::Sent(id) => Some(id),
+            _ => None,
+        };
+        (self.token, receipt)
+    }
+
+    pub fn element_id(&self) -> ElementId {
+        SharedString::from(format!("outgoing-{}", hex::encode(self.token))).into()
+    }
+
+    pub fn failure(&self, chat: &Conversation, draft: &Draft, cx: &Context<Inbox>) -> Option<Div> {
+        let State::Failed(reason) = self.state else {
             return None;
-        }
-        let theme = cx.theme();
-        let me = inbox.username.as_deref().unwrap_or("You");
-        let colors = history::OWN[usize::from(theme.mode.is_dark())];
-        let compact = inbox.settings.compact;
-        let restore = self.can_restore(cx);
-        let rows = self.outgoing.iter().map(|row| {
-            let (label, color) = match row.state {
-                State::Sending => ("Sending…", theme.muted_foreground),
-                State::Sent(_) => ("Sent", theme.muted_foreground),
-                State::Failed(UNCONFIRMED) => ("Unconfirmed", theme.danger),
-                State::Failed(_) => ("Not sent", theme.danger),
-            };
-            let token = row.token;
-            let id = chat.id.clone();
-            let header = div()
+        };
+        let restore = draft.can_restore(cx);
+        let id = chat.id.clone();
+        let token = self.token;
+        Some(
+            div()
                 .flex()
                 .items_center()
                 .gap_2()
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .child(div().min_w_0().flex_1().child(reason))
                 .child(
-                    div()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(colors.0))
-                        .truncate()
-                        .child(me.to_owned()),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(color)
-                        .child(label),
-                )
-                .when(matches!(row.state, State::Failed(_)), |line| {
-                    line.child(
-                        Button::new("restore-text")
-                            .ghost()
-                            .xsmall()
-                            .label("Restore")
-                            .disabled(!restore)
-                            .tooltip(if restore {
-                                "Move back to the composer without sending"
-                            } else {
-                                "Finish the current draft first"
-                            })
-                            .on_click(cx.listener(move |inbox, _, window, cx| {
-                                if let Some(draft) = inbox.drafts.get_mut(&id) {
-                                    draft.restore(token, window, cx);
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                });
-            let content = div()
-                .flex_1()
-                .min_w_0()
-                .child(header)
-                .when_some(row.reply.as_ref(), |body, target| {
-                    body.child(
-                        div()
-                            .text_xs()
-                            .truncate()
-                            .text_color(theme.muted_foreground)
-                            .child(target.label.clone()),
-                    )
-                })
-                .when_some(
-                    match row.state {
-                        State::Failed(reason) => Some(reason),
-                        _ => None,
-                    },
-                    |body, reason| {
-                        body.child(div().text_xs().text_color(theme.danger).child(reason))
-                    },
-                )
-                .child(
-                    div()
-                        .line_clamp(3)
-                        .overflow_hidden()
-                        .child(row.body.clone()),
-                );
-            div()
-                .id(SharedString::from(format!(
-                    "outgoing-{}",
-                    hex::encode(token)
-                )))
-                .test_support()
-                .aria_label(format!("{label} · {}", row.body))
-                .w_full()
-                .flex()
-                .items_start()
-                .gap(px(if compact { 8. } else { 12. }))
-                .pl(px(if compact { 12. } else { 16. }))
-                .pr_4()
-                .py_1()
-                .text_size(inbox.settings.message_size())
-                .when_some(inbox.username.as_deref(), |line, name| {
-                    line.child(inbox.message_badge(name, colors, cx))
-                })
-                .child(content)
-        });
-        Some(
-            div()
-                .id("outgoing")
-                .test_support()
-                .max_h(rems(10.))
-                .overflow_y_scroll()
-                .track_scroll(&self.outgoing_scroll)
-                .children(rows),
+                    Button::new("restore-text")
+                        .ghost()
+                        .xsmall()
+                        .label("Restore")
+                        .disabled(!restore)
+                        .tooltip(if restore {
+                            "Move back to the composer without sending"
+                        } else {
+                            "Finish the current draft first"
+                        })
+                        .on_click(cx.listener(move |inbox, _, window, cx| {
+                            if let Some(draft) = inbox.drafts.get_mut(&id) {
+                                draft.restore(token, window, cx);
+                                cx.notify();
+                            }
+                        })),
+                ),
         )
     }
 }
@@ -253,10 +246,12 @@ mod tests {
         let mut view = None;
         let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
             let inbox = cx.new(|cx| {
-                let mut s = Inbox::new(preview::conversations(), window, cx);
+                let mut chats = preview::conversations();
+                chats[0].id = "aa".into();
+                let mut s = Inbox::new(chats, window, cx);
                 s.backend = Some(Backend(path));
                 s.username = Some("you".into());
-                s.selected = Some("api".into());
+                s.selected = Some("aa".into());
                 s.status = Status::Ready {
                     thread_offline: false,
                 };
@@ -279,19 +274,22 @@ mod tests {
         .unwrap();
         cx.update_window(handle.into(), |_, w, cx| {
             w.render_frame(cx);
-            assert!(w.find("outgoing").visible());
-            let draft = &view.read(cx).drafts["api"];
+            let draft = &view.read(cx).drafts["aa"];
+            assert!(w.find(draft.outgoing[0].element_id()).visible());
+            assert!(w.try_find("sending").is_none());
+            assert!(draft.label().is_none());
             assert!(draft.input.read(cx).value().is_empty());
             assert!(draft.sending.is_some() && !draft.readonly());
-            assert_eq!(draft.outgoing[0].body, "first");
+            assert_eq!(draft.outgoing[0].message.body, "first");
             assert_eq!(view.read(cx).chats[0].messages.len(), 5);
             w.input("second", cx);
         })
         .unwrap();
         cx.update_window(handle.into(), |_, w, cx| {
+            let row = view.read(cx).drafts["aa"].outgoing[0].element_id();
             view.update(cx, |s, cx| {
-                let token = s.drafts["api"].outgoing[0].token;
-                let draft = s.drafts.get_mut("api").unwrap();
+                let token = s.drafts["aa"].outgoing[0].token;
+                let draft = s.drafts.get_mut("aa").unwrap();
                 draft.finish_text(token, Ok(Page::Sent(6)));
                 assert_eq!(draft.input.read(cx).value(), "second");
                 draft.reconcile_text(&s.chats[0], Some("you"), 5);
@@ -301,7 +299,7 @@ mod tests {
                 cx.notify();
             });
             w.render_frame(cx);
-            assert!(w.try_find("outgoing").is_none());
+            assert!(w.try_find(row).is_none());
             w.press("enter", cx);
         })
         .unwrap();
@@ -309,7 +307,7 @@ mod tests {
         // the next draft must still work while the socket is blocked.
         cx.update_window(handle.into(), |_, w, cx| {
             view.update(cx, |s, cx| {
-                let token = s.drafts["api"].outgoing[0].token;
+                let token = s.drafts["aa"].outgoing[0].token;
                 let mut echo = Message {
                     id: 7,
                     author: "you".into(),
@@ -319,21 +317,253 @@ mod tests {
                 echo.meta.outbox = Some(token);
                 s.chats[0].messages.push(echo);
                 s.reconcile_outgoing();
-                assert!(!s.drafts["api"].readonly());
-                assert!(!s.drafts["api"].has_outgoing());
+                assert!(!s.drafts["aa"].readonly());
+                assert!(!s.drafts["aa"].has_outgoing());
                 cx.notify();
             });
             w.render_frame(cx);
             w.input("third", cx);
-            assert_eq!(view.read(cx).drafts["api"].input.read(cx).value(), "third");
+            assert_eq!(view.read(cx).drafts["aa"].input.read(cx).value(), "third");
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, _, cx| {
+            assert!(view.read(cx).drafts["aa"].waiting_to_send());
             let file = dir.path().join("notes.txt");
             std::fs::write(&file, "notes").unwrap();
             view.update(cx, |s, cx| {
-                s.stage_files("api", vec![file], cx);
-                assert!(!s.drafts["api"].files.empty());
+                s.stage_files("aa", vec![file], cx);
+                assert!(!s.drafts["aa"].files.empty());
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn consecutive_text_keeps_its_position_through_delay_and_confirmation(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        cx.update(init);
+        let mut view = None;
+        let handle = cx.open_window(size(px(830.), px(620.)), |w, cx| {
+            let inbox = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[0].id = "aa".into();
+                let mut s = Inbox::new(chats, w, cx);
+                s.backend = Some(Backend("unused".into()));
+                s.username = Some("you".into());
+                s.selected = Some("aa".into());
+                s.status = Status::Ready {
+                    thread_offline: false,
+                };
+                s.settings.font_size = 12;
+                s.settings.compact = true;
+                s.history.reset(5);
+                s
+            });
+            view = Some(inbox.clone());
+            Root::new(inbox, w, cx)
+        });
+        let view = view.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            view.update(cx, |s, cx| {
+                let d = s.drafts.get_mut("aa").unwrap();
+                d.begin_text(
+                    &Request::Send {
+                        id: "aa".into(),
+                        body: "and another **message**".into(),
+                        outbox: [1; 8],
+                    },
+                    Some("you"),
+                    w,
+                    cx,
+                );
+                let local = &d.outgoing[0].message;
+                let last = s.chats[0].messages.last_mut().unwrap();
+                last.author = local.author.clone();
+                last.timestamp = local.timestamp - 1000;
+                last.day = local.day.clone();
+                s.jump_latest(cx);
+            });
+        })
+        .unwrap();
+        let (row, previous, pending) = cx
+            .update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                let row = view.read(cx).drafts["aa"].outgoing[0].element_id();
+                assert!(w.within(row.clone()).try_find("message-actions").is_none());
+                assert!(
+                    w.within(row.clone())
+                        .try_find(("sender-name", 0usize))
+                        .is_none()
+                );
+                let pending = w.find(row.clone()).bounds();
+                (row, w.find(("message", 5usize)).bounds(), pending)
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(900));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("sending").is_none());
+            assert_eq!(view.read(cx).drafts["aa"].label(), None);
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("sending").visible());
+            assert_eq!(view.read(cx).drafts["aa"].label(), Some("Sending…"));
+            assert_eq!(w.find(row.clone()).bounds(), pending);
+            view.update(cx, |s, cx| {
+                let d = s.drafts.get_mut("aa").unwrap();
+                d.finish_text(d.outgoing[0].token, Ok(Page::Sent(6)));
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("sending").is_none());
+            assert_eq!(w.find(row.clone()).bounds(), pending);
+            view.update(cx, |s, cx| {
+                let mut messages = std::mem::take(&mut s.chats[0].messages);
+                let local = &s.drafts["aa"].outgoing[0].message;
+                messages.push(Message {
+                    id: 6,
+                    body: local.body.clone(),
+                    author: "you".into(),
+                    day: local.day.clone(),
+                    timestamp: local.timestamp,
+                    meta: crate::actions::Meta {
+                        text: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                s.accept_history(
+                    crate::chat::ThreadPage {
+                        messages,
+                        newest: 6,
+                        events: 6,
+                        next: None,
+                        offline: false,
+                    },
+                    cx,
+                );
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(row).is_none());
+            assert_eq!(w.find(("message", 5usize)).bounds(), previous);
+            assert_eq!(w.find(("message", 6usize)).bounds(), pending);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn refresh_keeps_scroll_offset_in_a_long_local_post(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |w, cx| {
+            let view = cx.new(|cx| {
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.selected = Some("api".into());
+                s.draft("api", w, cx);
+                let d = s.drafts.get_mut("api").unwrap();
+                let request = Request::Send {
+                    id: "api".into(),
+                    body: "long line\n".repeat(100),
+                    outbox: [1; 8],
+                };
+                d.begin_text(&request, Some("you"), w, cx);
+                s.history.reset(6);
+                s.history.scroll_to(gpui_kit::ListOffset {
+                    item_ix: 5,
+                    offset_in_item: px(72.),
+                });
+                for confirmed in [false, true] {
+                    let mut messages = preview::conversations().remove(0).messages;
+                    if confirmed {
+                        s.drafts
+                            .get_mut("api")
+                            .unwrap()
+                            .finish_text([1; 8], Ok(Page::Sent(6)));
+                        messages.push(Message {
+                            id: 6,
+                            author: "you".into(),
+                            body: "long line\n".repeat(100),
+                            ..Default::default()
+                        });
+                    }
+                    s.accept_history(
+                        crate::chat::ThreadPage {
+                            newest: messages.len() as u32,
+                            events: messages.len(),
+                            messages,
+                            next: None,
+                            offline: false,
+                        },
+                        cx,
+                    );
+                    let top = s.history.logical_scroll_top();
+                    assert_eq!(top.item_ix, 5);
+                    assert_eq!(top.offset_in_item, px(72.));
+                }
+                s
+            });
+            Root::new(view, w, cx)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_send_stays_above_failed_drafts(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |w, cx| {
+            let view = cx.new(|cx| {
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.draft("api", w, cx);
+                let d = s.drafts.get_mut("api").unwrap();
+                for n in 1..=2 {
+                    let request = Request::Send {
+                        id: "api".into(),
+                        body: n.to_string(),
+                        outbox: [n; 8],
+                    };
+                    d.begin_text(&request, Some("you"), w, cx);
+                    if n == 1 {
+                        d.finish_text([n; 8], Err("Offline"));
+                    }
+                }
+                assert_eq!(d.outgoing[0].message.body, "2");
+                assert_eq!(d.outgoing[1].message.body, "1");
+                s
+            });
+            Root::new(view, w, cx)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn switching_chats_keeps_a_send_before_its_indicator_appears(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |w, cx| {
+            let view = cx.new(|cx| {
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.draft("api", w, cx);
+                let d = s.drafts.get_mut("api").unwrap();
+                d.begin_text(
+                    &Request::Send {
+                        id: "api".into(),
+                        outbox: [1; 8],
+                        body: "test".into(),
+                    },
+                    Some("you"),
+                    w,
+                    cx,
+                );
+                assert_eq!(d.label(), None);
+                s.open("builds".into(), cx);
+                assert!(s.drafts["api"].has_outgoing());
+                s
+            });
+            Root::new(view, w, cx)
+        });
     }
 
     #[gpui_kit::test]
@@ -353,6 +583,7 @@ mod tests {
                             body: "yes".into(),
                             outbox: token,
                         },
+                        Some("you"),
                         w,
                         cx,
                     );
@@ -404,7 +635,7 @@ mod tests {
                     .unwrap()
                     .request("api", "yes".into())
                     .unwrap();
-                let token = d.begin_text(&request, w, cx).unwrap();
+                let token = d.begin_text(&request, Some("you"), w, cx).unwrap();
                 assert!(d.target.is_none());
                 d.finish_text(token, Err("Keybase is offline."));
                 assert_eq!(d.label(), Some("Not sent"));
