@@ -307,6 +307,7 @@ impl Inbox {
         {
             video.pause(cx);
         }
+        self.panel_return_focus = self.panel_origin(window, cx);
         self.panel = Some(Panel::open(panel));
         self.find_hit = None;
         let value = if panel == PanelKind::Settings {
@@ -355,17 +356,51 @@ impl Inbox {
         cx.notify();
     }
 
-    pub(super) fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn panel_origin(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        // Find leaves the chat interactive. The user may have moved back to
+        // the composer or sidebar since opening it.
+        if (self.panel.is_none() || self.panel_is(PanelKind::Find))
+            && let Some(input) = window.focused(cx).filter(|h| self.visible_input(h, cx))
+        {
+            return Some(input);
+        }
+        self.panel_return_focus
+            .clone()
+            .filter(|h| self.visible_input(h, cx))
+    }
+
+    fn visible_input(&self, handle: &FocusHandle, cx: &App) -> bool {
+        if *handle == self.search.read(cx).focus_handle(cx) {
+            return !self.sidebar_collapsed;
+        }
+        let Some(chat) = self.active_chat(cx) else {
+            return false;
+        };
+        (self.detail.open && *handle == self.detail.repo_input.read(cx).focus_handle(cx))
+            || (self.selected.as_ref() == Some(&chat.id)
+                && self
+                    .drafts
+                    .get(&chat.id)
+                    .is_some_and(|draft| *handle == draft.input.read(cx).focus_handle(cx)))
+    }
+
+    pub(super) fn dismiss_panel(&mut self, cx: &mut Context<Self>) {
         self.cancel_seek(cx);
         self.panel = None;
+        self.find_hit = None;
+        self.panel_return_focus = None;
+    }
+
+    pub(super) fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.panel_origin(window, cx);
+        self.dismiss_panel(cx);
         if self.settings_error != Some(crate::settings::SAVE_ERROR) {
             self.settings_error = self
                 .settings
                 .read_only
                 .then_some(crate::settings::SAVE_ERROR);
         }
-        self.find_hit = None;
-        self.focus.focus(window, cx);
+        previous.as_ref().unwrap_or(&self.focus).focus(window, cx);
         cx.notify();
     }
 
@@ -473,6 +508,8 @@ impl Inbox {
             Command::Refresh => self.refresh(&Refresh, window, cx),
             Command::NextUnread => self.step_unread(window, cx),
             Command::Next | Command::Previous => {
+                // Commit the choice even if the palette opened from the sidebar filter.
+                self.focus.focus(window, cx);
                 self.step(matches!(cmd, Command::Previous), window, cx)
             }
             Command::Switch => self.focus_sidebar_search(window, cx),
@@ -1286,7 +1323,144 @@ impl Inbox {
 mod tests {
     use super::{Inbox, PanelKind};
     use crate::{init, preview};
-    use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+    use gpui_kit::{
+        AppContext, Focusable, TestAppContext, base::Root, px, size, test::TestWindowExt,
+    };
+
+    fn composer_window(
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::WindowHandle<Root>, gpui_kit::Entity<Inbox>) {
+        let mut entity = None;
+        let window = cx.open_window(size(px(1120.), px(760.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.backend = Some(crate::backend::Backend("unused".into()));
+                inbox.selected = Some("api".into());
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (window, entity.unwrap())
+    }
+
+    #[gpui_kit::test]
+    fn closing_panels_returns_to_the_draft_or_keyboard_navigation(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = composer_window(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.input("draft", cx);
+            let input = view.read(cx).drafts["api"].input.clone();
+            for panel in [
+                "kb-find",
+                "kb-search",
+                "kb-settings",
+                "kb-commands",
+                "kb-needs-me",
+            ] {
+                w.click(panel, cx);
+                assert!(!input.read(cx).focus_handle(cx).is_focused(w), "{panel}");
+                w.press("escape", cx);
+                assert!(input.read(cx).focus_handle(cx).is_focused(w), "{panel}");
+            }
+            w.click("kb-settings", cx);
+            w.click("kb-needs-me", cx);
+            w.click("kb-chat", cx);
+            w.input("j", cx);
+            assert_eq!(input.read(cx).value(), "draftj");
+
+            w.click("search", cx);
+            w.click("kb-find", cx);
+            w.click("composer", cx);
+            w.press("escape", cx);
+            assert!(input.read(cx).focus_handle(cx).is_focused(w));
+
+            w.press("escape", cx);
+            w.click("kb-needs-me", cx);
+            w.press("escape", cx);
+            assert!(view.read(cx).focus.is_focused(w));
+            w.press("j", cx);
+            assert!(view.read(cx).timeline.cursor.is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn organizer_and_commands_restore_only_visible_inputs(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (window, view) = composer_window(cx);
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.click("organize", cx);
+            w.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).panel_is(PanelKind::Sections));
+            w.press("escape", cx);
+            assert!(
+                view.read(cx).drafts["api"]
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            );
+
+            // The filter can hide the original draft while a panel is open.
+            w.click("kb-needs-me", cx);
+            w.click("search", cx);
+            w.input("maya", cx);
+            w.click("kb-chat", cx);
+            assert!(w.try_find("composer").is_none());
+            assert!(view.read(cx).focus.is_focused(w));
+
+            // Choosing a conversation from Commands commits the selection.
+            w.click("search", cx);
+            w.click("kb-commands", cx);
+            view.update(cx, |s, cx| s.execute(super::Command::Next, w, cx));
+            assert!(view.read(cx).search.read(cx).value().is_empty());
+            assert_eq!(view.read(cx).selected.as_deref(), Some("dm-1"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn panel_focus_returns_only_to_visible_inputs(cx: &mut TestAppContext) {
+        cx.update(init);
+        let window = cx.open_window(size(px(1120.), px(760.)), |window, cx| {
+            let view = cx.new(|cx| Inbox::new(preview::conversations(), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("kb-details", cx);
+            assert_eq!(
+                w.find("channel-repo").label(),
+                Some("Conversation GitHub repository")
+            );
+            w.click("channel-repo", cx);
+            w.click("kb-settings", cx);
+            w.press("escape", cx);
+            assert_eq!(w.find("channel-repo").focused(), Some(true));
+            w.click("search", cx);
+            w.click("kb-settings", cx);
+            w.press("escape", cx);
+            assert_eq!(w.find("search").focused(), Some(true));
+            w.click("kb-settings", cx);
+            w.click("toggle-sidebar", cx);
+            w.press("escape", cx);
+            assert!(w.try_find("sidebar").is_none());
+            w.press("j", cx);
+            assert!(w.find("cursor-rail").visible());
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn find_minimap_marker_keeps_keyboard_navigation(cx: &mut TestAppContext) {

@@ -392,6 +392,13 @@ mod tests {
         assert!(!settings.sections[0].chats.contains("api"));
     }
 
+    fn open_organizer(w: &mut gpui_kit::Window, cx: &mut gpui_kit::App, item: usize) {
+        w.click("organize", cx);
+        w.within("popup-menu").click(item, cx);
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+    }
+
     #[gpui_kit::test]
     fn manage_collapse_search_and_dissolve(cx: &mut TestAppContext) {
         cx.update(init);
@@ -404,8 +411,7 @@ mod tests {
         let view = view.unwrap();
         cx.update_window(window.into(), |_, w, cx| {
             w.render_frame(cx);
-            w.click("organize", cx);
-            w.within("popup-menu").click(0usize, cx);
+            open_organizer(w, cx, 0);
         })
         .unwrap();
         cx.update_window(window.into(), |_, w, cx| {
@@ -444,8 +450,7 @@ mod tests {
             w.render_frame(cx);
             w.click("dm-1", cx);
             assert!(!view.read(cx).settings.sections[0].collapsed);
-            w.click("organize", cx);
-            w.within("popup-menu").click(0usize, cx);
+            open_organizer(w, cx, 0);
             w.click(("edit-section", 0usize), cx);
             w.click("remove-section", cx);
             assert_eq!(view.read(cx).settings.sections.len(), 1);
@@ -497,8 +502,7 @@ mod tests {
         let view = view.unwrap();
         cx.update_window(window.into(), |_, w, cx| {
             w.render_frame(cx);
-            w.click("organize", cx);
-            w.within("popup-menu").click(1usize, cx);
+            open_organizer(w, cx, 1);
             w.click("member-builds", cx);
             assert!(w.find("feeds-heading").visible());
             assert!(w.find("member-builds").visible());
@@ -513,8 +517,7 @@ mod tests {
             w.click("builds", cx);
             assert!(w.find("builds").visible());
             assert_eq!(w.find("thread").label(), Some("forge #builds"));
-            w.click("organize", cx);
-            w.within("popup-menu").click(1usize, cx);
+            open_organizer(w, cx, 1);
             w.click("member-builds", cx);
             assert!(view.read(cx).settings.quiet.is_empty());
             assert!(w.try_find("feeds-heading").is_none());

@@ -228,8 +228,12 @@ impl Inbox {
             .dropdown_menu(move |menu, window, cx| {
                 let open = |label: &'static str, panel| {
                     let view = view.clone();
-                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |s, cx| s.show_panel(panel, window, cx));
+                    PopupMenuItem::new(label).on_click(move |_, window, _| {
+                        // Let the menu dismiss and restore its caller's focus first.
+                        let view = view.clone();
+                        window.on_next_frame(move |window, cx| {
+                            let _ = view.update(cx, |s, cx| s.show_panel(panel, window, cx));
+                        });
                     })
                 };
                 menu.item(open("Sections", PanelKind::Sections))

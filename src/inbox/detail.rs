@@ -421,7 +421,7 @@ impl Inbox {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(super::panel_label("Channel settings", cx))
+                            .child(super::panel_label("Conversation settings", cx))
                             .child(
                                 div()
                                     .flex()
@@ -442,7 +442,7 @@ impl Inbox {
                                                 div().flex_1().min_w_0().child(
                                                     Input::new(&self.detail.repo_input)
                                                         .id("channel-repo")
-                                                        .aria_label("Channel GitHub repository"),
+                                                        .aria_label("Conversation GitHub repository"),
                                                 ),
                                             )
                                             .child(
