@@ -1595,6 +1595,12 @@ mod tests {
                 image.origin,
                 w.find("image-viewport").bounds().origin - delta * 0.5
             );
+            w.set_scale_factor(1.);
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("viewer-image").bounds().origin,
+                w.find("image-viewport").bounds().origin - delta
+            );
         })
         .unwrap();
     }

@@ -177,12 +177,11 @@ struct Viewport {
 }
 
 impl Viewport {
-    fn apply(self, viewer: &mut Viewer, window: &Window) {
+    fn apply(self, viewer: &mut Viewer) {
         viewer.zoom = self.zoom;
-        let scale = window.scale_factor();
         viewer
             .scroll
-            .set_offset(self.offset.map(|v| px(v.as_f32() / scale)));
+            .set_offset(self.offset.map(|v| px(v.as_f32() / viewer.scroll_scale)));
     }
 }
 
@@ -196,6 +195,7 @@ pub(in crate::inbox) struct Viewer {
     _observers: Vec<Subscription>,
     zoom: Option<u8>,
     scroll: ScrollHandle,
+    scroll_scale: f32,
     drag: Option<Point<Pixels>>,
     notice: Option<String>,
     _notice_timer: Option<Task<()>>,
@@ -223,6 +223,7 @@ impl Viewer {
             _observers: Vec::new(),
             zoom: None,
             scroll: ScrollHandle::new(),
+            scroll_scale: window.scale_factor(),
             drag: None,
             notice: None,
             _notice_timer: None,
@@ -247,7 +248,7 @@ impl Viewer {
     pub(super) fn detach(&self, window: &mut Window, cx: &mut Context<Self>) {
         let viewport = Viewport {
             zoom: self.zoom,
-            offset: self.scroll.offset().scale(window.scale_factor()),
+            offset: self.scroll.offset().scale(self.scroll_scale),
         };
         open(self.slides.clone(), self.index, viewport, window, cx);
         self.close(window, cx);
@@ -465,7 +466,7 @@ fn open(slides: Vec<Slide>, index: usize, viewport: Viewport, window: &Window, c
                             if let Some(viewer) = weak_viewer.upgrade() {
                                 viewer.update(cx, |v, cx| {
                                     v.sync_slides(slides_update, index, window, cx);
-                                    viewport.apply(v, window);
+                                    viewport.apply(v);
                                 });
                             }
                         })
@@ -513,7 +514,7 @@ fn open(slides: Vec<Slide>, index: usize, viewport: Viewport, window: &Window, c
             })
             .detach();
             let mut viewer = Viewer::new(slides, index, None, window, cx);
-            viewport.apply(&mut viewer, window);
+            viewport.apply(&mut viewer);
             viewer
         });
         if !track.is_empty() {
@@ -653,7 +654,15 @@ impl Render for Viewer {
             .inset_0()
             .bg(cx.theme().muted);
         let viewport = if let Some(zoom) = self.zoom {
-            let dimensions = zoomed_size(pixels, zoom, window.scale_factor());
+            // Wayland can supply the display scale after the first frame.
+            let scale = window.scale_factor();
+            if scale != self.scroll_scale {
+                self.scroll
+                    .set_offset(self.scroll.offset() * (self.scroll_scale / scale));
+                self.scroll_scale = scale;
+                self.drag = None;
+            }
+            let dimensions = zoomed_size(pixels, zoom, scale);
             viewport
                 .overflow_scroll()
                 .track_scroll(&self.scroll)
@@ -900,14 +909,16 @@ mod tests {
         let s2 = ("".into(), "aa".into(), 11, false);
         let mut grown = slides();
         grown.push(Slide {
-            preview: thumbnail(),
+            preview: Arc::new(RenderImage::new(vec![image::Frame::new(
+                image::RgbaImage::new(1800, 1000),
+            )])),
             source: Some(s2.clone()),
             filename: Some("third.png".into()),
         });
         cx.update_window(main.into(), |_, window, cx| {
             let viewport = super::Viewport {
                 zoom: Some(2),
-                ..Default::default()
+                offset: gpui_kit::point(px(-90.), px(-60.)).scale(2.),
             };
             super::open(grown, 2, viewport, window, cx);
         })
@@ -921,6 +932,7 @@ mod tests {
             .find(|w| w.window_id() != main.window_id())
             .unwrap();
         cx.update_window(viewer, |_, window, cx| {
+            window.set_scale_factor(1.);
             window.render_frame(cx);
             assert_eq!(window.find("slide-counter").label(), Some("3 / 3"));
             let (_, weak) = cx.default_global::<Originals>().windows[&s2]
@@ -928,8 +940,13 @@ mod tests {
                 .unwrap();
             let view = weak.upgrade().unwrap();
             assert_eq!(view.read(cx).zoom, Some(2));
+            assert_eq!(
+                view.read(cx).scroll.offset(),
+                gpui_kit::point(px(-180.), px(-120.))
+            );
             window.press("left", cx);
             assert_eq!(view.read(cx).zoom, None);
+            assert_eq!(view.read(cx).scroll.offset(), Default::default());
             window.remove_window();
         })
         .unwrap();
