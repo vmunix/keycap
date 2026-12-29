@@ -105,6 +105,12 @@ impl Inbox {
         self.picker = None;
         let id = dest.chat;
         let same = self.selected.as_ref() == Some(&id);
+        // A failed refresh may leave confirmed rows on screen. Opening the
+        // same chat retries the load and must not save over our destination.
+        let retry = same && matches!(self.status, Status::Failed(_));
+        if retry {
+            self.leave_chat(&id);
+        }
         if let Some(position) = dest.position {
             self.timeline.positions.insert(id.clone(), position);
         } else {
@@ -119,7 +125,7 @@ impl Inbox {
                 .map(|i| (i, p))
         });
         self.select_destination(id.clone(), window, cx);
-        if same || preview {
+        if (same && !retry) || preview {
             if let Some((i, p)) = loaded {
                 self.preview_scroll.scroll_to_item(i);
                 self.history.scroll_to(ListOffset {
@@ -199,6 +205,36 @@ impl Inbox {
 mod tests {
     use super::Inbox;
     use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    #[gpui_kit::test]
+    fn back_retries_a_failed_same_chat_without_losing_the_target(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(crate::init);
+        cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            let v = cx.new(|cx| Inbox::new(crate::preview::conversations(), w, cx));
+            v.update(cx, |s, cx| {
+                s.selected = Some("api".into());
+                s.backend = Some(crate::backend::Backend("unused".into()));
+                s.status = super::Status::Failed("refresh failed");
+                let msg = s.chat("api").unwrap().messages[1].id;
+                s.navigation.back.push_front(super::Visit {
+                    chat: "api".into(),
+                    position: Some(super::Position {
+                        message: msg,
+                        offset: 3.,
+                    }),
+                    cursor: None,
+                    compose: false,
+                    panel: None,
+                });
+                s.navigate(false, w, cx);
+                assert_eq!(s.timeline.positions["api"].message, msg);
+                assert!(s.chat("api").unwrap().messages.is_empty());
+                assert!(matches!(s.status, super::Status::Loading));
+            });
+            Root::new(v, w, cx)
+        });
+    }
     #[gpui_kit::test]
     fn back_forward_recents_and_new_branch(cx: &mut gpui_kit::TestAppContext) {
         cx.update(crate::init);
