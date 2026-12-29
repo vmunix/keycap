@@ -1,5 +1,5 @@
 mod syntaxes;
-use super::Inbox;
+use super::{Inbox, emoji::Glyph};
 use crate::{
     chat::Message,
     content::{self, Block, InlineKind, InlineSpan, Link},
@@ -30,7 +30,7 @@ impl Inbox {
         &self,
         chat: &crate::chat::Conversation,
         msg: &Message,
-        cx: &App,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let settings = &self.settings;
         let repository = settings.repository_for(&chat.id);
@@ -40,7 +40,14 @@ impl Inbox {
             .filter(|q| !q.is_empty());
         let highlight_color = cx.theme().primary.opacity(0.28);
         let mention_color = cx.theme().primary.opacity(0.20);
-        let me = self.username.as_deref();
+        let style = Prose {
+            inbox: self,
+            msg,
+            repository,
+            query: query.as_deref(),
+            highlight_color,
+            mention_color,
+        };
         let blocks = if settings.code_blocks {
             content::blocks(&msg.body)
         } else {
@@ -51,6 +58,7 @@ impl Inbox {
             .flex_col()
             .gap_2()
             .min_w_0()
+            .children(self.emoji_loader(msg, cx))
             .when(!settings.font_family.is_empty(), |view| {
                 view.font_family(settings.font_family.clone())
             });
@@ -67,15 +75,7 @@ impl Inbox {
                     highlight_color,
                     cx,
                 )),
-                Block::Prose(text) => row.child(render_prose(
-                    text,
-                    settings,
-                    repository,
-                    query.as_deref(),
-                    highlight_color,
-                    me,
-                    mention_color,
-                )),
+                Block::Prose(text) => row.child(style.render(text)),
                 Block::Quote(raw) => {
                     let text = content::strip_quote_markers(raw);
                     row.child(
@@ -87,15 +87,7 @@ impl Inbox {
                             .border_l_2()
                             .border_color(cx.theme().border)
                             .text_color(cx.theme().muted_foreground)
-                            .child(render_prose(
-                                &text,
-                                settings,
-                                repository,
-                                query.as_deref(),
-                                highlight_color,
-                                me,
-                                mention_color,
-                            )),
+                            .child(style.render(&text)),
                     )
                 }
             });
@@ -187,93 +179,193 @@ fn find_self_mentions(
     ranges
 }
 
-fn render_prose(
-    text: &str,
-    settings: &crate::settings::Settings,
-    repository: &str,
-    query: Option<&str>,
+/// Settings shared by the text blocks of one message.
+struct Prose<'a> {
+    inbox: &'a Inbox,
+    msg: &'a Message,
+    repository: &'a str,
+    query: Option<&'a str>,
     highlight_color: Hsla,
-    me: Option<&str>,
     mention_color: Hsla,
-) -> AnyElement {
-    let links = if settings.links {
-        content::links(text, repository)
-    } else {
-        Vec::new()
-    };
-    let spans = if aligned(text) {
-        Vec::new()
-    } else {
-        content::inline_spans(text, &links)
-    };
-    let raw_matches = query.map(|q| find_ranges(text, q)).unwrap_or_default();
-    let self_mentions = me
-        .map(|u| find_self_mentions(text, u, &links, &spans))
-        .unwrap_or_default();
-    let mention_styles: Highlights = self_mentions
-        .iter()
-        .map(|range| {
-            (
-                range.clone(),
-                HighlightStyle {
-                    background_color: Some(mention_color),
-                    font_weight: Some(FontWeight::SEMIBOLD),
-                    ..Default::default()
-                },
-            )
-        })
-        .collect();
-    let matches = merge_highlights(&mention_styles, &raw_matches, highlight_color);
-    if links.is_empty() && spans.is_empty() {
-        if matches.is_empty() {
-            Label::new(text.to_owned())
-                .selectable(true)
-                .into_any_element()
+}
+
+/// Generated markup that replaces a `:name:` in the text.
+struct InlineEmoji {
+    range: Range<usize>,
+    html: String,
+    picture: Option<(String, Arc<RenderImage>)>,
+}
+
+impl Prose<'_> {
+    fn emojis(
+        &self,
+        text: &str,
+        links: &[Link],
+        spans: &[InlineSpan],
+        matches: &[Range<usize>],
+    ) -> Vec<InlineEmoji> {
+        if self.msg.meta.emojis.is_empty() {
+            return Vec::new();
+        }
+        let overlaps = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
+        let settings = &self.inbox.settings;
+        let ui_scale = f32::from(settings.ui_scale) / 100.;
+        // Like Keybase, enlarge an emoji sent on its own.
+        let scale = |range: &Range<usize>| {
+            if self.msg.body.trim() == &text[range.clone()] {
+                2.4
+            } else {
+                1.4
+            }
+        };
+        content::shortcodes(text)
+            .into_iter()
+            .filter(|range| {
+                !links.iter().any(|l| overlaps(range, &l.range))
+                    && !spans
+                        .iter()
+                        .any(|s| s.kind == InlineKind::Code && overlaps(range, &s.outer))
+                    // Keep the name readable where Find matched it.
+                    && !matches.iter().any(|m| overlaps(range, m))
+            })
+            .filter_map(|range| {
+                let name = &text[range.clone()];
+                let glyph = self
+                    .inbox
+                    .custom_emoji(&self.msg.meta, name.trim_matches(':'))?;
+                let mut html = String::new();
+                let mut picture = None;
+                match glyph {
+                    Glyph::Text(glyph) => escape(&mut html, glyph),
+                    Glyph::Picture(key, image) => {
+                        let height = f32::from(settings.font_size) * ui_scale * scale(&range);
+                        let size = image.size(0);
+                        let aspect = size.width.0 as f32 / size.height.0.max(1) as f32;
+                        let width = height * aspect.clamp(0.25, 4.);
+                        let url = format!("keycap-emoji:{}/{}", key.chat, key.message);
+                        html.push_str("<img src=\"");
+                        escape(&mut html, &url);
+                        html.push_str("\" alt=\"");
+                        escape(&mut html, name);
+                        html.push_str(&format!(
+                            "\" width=\"{width:.1}\" height=\"{height:.1}\" align=\"middle\">"
+                        ));
+                        picture = Some((url, image.clone()));
+                    }
+                }
+                Some(InlineEmoji {
+                    range,
+                    html,
+                    picture,
+                })
+            })
+            .collect()
+    }
+
+    fn render(&self, text: &str) -> AnyElement {
+        let Self {
+            repository,
+            query,
+            highlight_color,
+            mention_color,
+            ..
+        } = *self;
+        let settings = &self.inbox.settings;
+        let me = self.inbox.username.as_deref();
+        let links = if settings.links {
+            content::links(text, repository)
         } else {
+            Vec::new()
+        };
+        let spans = if aligned(text) {
+            Vec::new()
+        } else {
+            content::inline_spans(text, &links)
+        };
+        let raw_matches = query.map(|q| find_ranges(text, q)).unwrap_or_default();
+        let self_mentions = me
+            .map(|u| find_self_mentions(text, u, &links, &spans))
+            .unwrap_or_default();
+        let mention_styles: Highlights = self_mentions
+            .iter()
+            .map(|range| {
+                (
+                    range.clone(),
+                    HighlightStyle {
+                        background_color: Some(mention_color),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let matches = merge_highlights(&mention_styles, &raw_matches, highlight_color);
+        let emojis = self.emojis(text, &links, &spans, &raw_matches);
+        if links.is_empty() && spans.is_empty() && emojis.is_empty() {
+            if matches.is_empty() {
+                Label::new(text.to_owned())
+                    .selectable(true)
+                    .into_any_element()
+            } else {
+                div()
+                    .line_height(rems(1.25))
+                    .child(
+                        SelectableText::new("prose", text.to_owned())
+                            .in_paint_order()
+                            .highlights(matches),
+                    )
+                    .into_any_element()
+            }
+        } else if aligned(text) {
+            // TextView collapses whitespace. Keep the original log selectable
+            // and put its clickable references on a separate line.
+            let targets = links.iter().enumerate().map(|(i, link)| {
+                let url = link.url.clone();
+                Button::new(("log-link", i))
+                    .xsmall()
+                    .label(text[link.range.clone()].to_owned())
+                    .on_click(move |_, _, cx| cx.open_url(url.as_str()))
+            });
             div()
-                .line_height(rems(1.25))
+                .flex()
+                .flex_col()
+                .gap_1()
                 .child(
-                    SelectableText::new("prose", text.to_owned())
+                    SelectableText::new("log", text.to_owned())
                         .in_paint_order()
                         .highlights(matches),
                 )
+                .child(div().flex().flex_wrap().gap_1().children(targets))
                 .into_any_element()
-        }
-    } else if aligned(text) {
-        // TextView collapses whitespace. Keep the original log selectable
-        // and put its clickable references on a separate line.
-        let targets = links.iter().enumerate().map(|(i, link)| {
-            let url = link.url.clone();
-            Button::new(("log-link", i))
-                .xsmall()
-                .label(text[link.range.clone()].to_owned())
-                .on_click(move |_, _, cx| cx.open_url(url.as_str()))
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                SelectableText::new("log", text.to_owned())
-                    .in_paint_order()
-                    .highlights(matches),
-            )
-            .child(div().flex().flex_wrap().gap_1().children(targets))
-            .into_any_element()
-    } else {
-        let (active_ranges, mark_color) = if !raw_matches.is_empty() {
-            (raw_matches.as_slice(), Some(hex_color(highlight_color)))
-        } else if !self_mentions.is_empty() {
-            (self_mentions.as_slice(), Some(hex_color(mention_color)))
         } else {
-            (&[][..], None)
-        };
-        TextView::html(
-            "links",
-            rich_text(text, &links, &spans, active_ranges, mark_color.as_deref()),
-        )
-        .selectable(true)
-        .into_any_element()
+            let (active_ranges, mark_color) = if !raw_matches.is_empty() {
+                (raw_matches.as_slice(), Some(hex_color(highlight_color)))
+            } else if !self_mentions.is_empty() {
+                (self_mentions.as_slice(), Some(hex_color(mention_color)))
+            } else {
+                (&[][..], None)
+            };
+            let pictures: HashMap<String, Arc<RenderImage>> =
+                emojis.iter().filter_map(|e| e.picture.clone()).collect();
+            TextView::html(
+                "links",
+                rich_text(
+                    text,
+                    &links,
+                    &spans,
+                    &emojis,
+                    active_ranges,
+                    mark_color.as_deref(),
+                ),
+            )
+            .selectable(true)
+            .image_source(move |uri| match pictures.get(uri.as_ref()) {
+                Some(image) => image.clone().into(),
+                // Never let the view fetch a URL by itself.
+                None => ImageSource::Custom(Arc::new(|_, _| None)),
+            })
+            .into_any_element()
+        }
     }
 }
 
@@ -329,28 +421,31 @@ fn aligned(text: &str) -> bool {
     text.contains("  ") || text.contains('\t') || text.lines().any(|line| line.starts_with(' '))
 }
 
-/// Build only text, validated web anchors, inline formatting, and internal
-/// Find marks. User markup must stay literal, in particular image tags.
+fn escape(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' => out.push_str("<br>"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Build only text, validated web anchors, inline formatting, loaded custom
+/// emoji, and internal Find marks. User markup must stay literal, in
+/// particular image tags.
 fn rich_text(
     text: &str,
     links: &[Link],
     spans: &[InlineSpan],
+    emojis: &[InlineEmoji],
     matches: &[Range<usize>],
     mark_color: Option<&str>,
 ) -> String {
-    fn escape(out: &mut String, value: &str) {
-        for ch in value.chars() {
-            match ch {
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                '"' => out.push_str("&quot;"),
-                '\n' => out.push_str("<br>"),
-                _ => out.push(ch),
-            }
-        }
-    }
-    fn emit_segment(
+    fn emit_text(
         out: &mut String,
         text: &str,
         segment: Range<usize>,
@@ -385,6 +480,19 @@ fn rich_text(
             escape(out, &text[pos..segment.end]);
         }
     }
+    let emit_segment = |out: &mut String, segment: Range<usize>| {
+        let mut pos = segment.start;
+        // Formatting can split a name. Only replace a whole one.
+        for emoji in emojis
+            .iter()
+            .filter(|e| segment.start <= e.range.start && e.range.end <= segment.end)
+        {
+            emit_text(out, text, pos..emoji.range.start, matches, mark_color);
+            out.push_str(&emoji.html);
+            pos = emoji.range.end;
+        }
+        emit_text(out, text, pos..segment.end, matches, mark_color);
+    };
     let mut out = String::from("<p>");
     let mut offset = 0;
     let mut li = 0;
@@ -402,17 +510,11 @@ fn rich_text(
             if link.range.start < offset {
                 continue;
             }
-            emit_segment(
-                &mut out,
-                text,
-                offset..link.range.start,
-                matches,
-                mark_color,
-            );
+            emit_segment(&mut out, offset..link.range.start);
             out.push_str("<a href=\"");
             escape(&mut out, link.url.as_str());
             out.push_str("\">");
-            emit_segment(&mut out, text, link.range.clone(), matches, mark_color);
+            emit_segment(&mut out, link.range.clone());
             out.push_str("</a>");
             offset = link.range.end;
         } else {
@@ -421,13 +523,7 @@ fn rich_text(
             if span.outer.start < offset {
                 continue;
             }
-            emit_segment(
-                &mut out,
-                text,
-                offset..span.outer.start,
-                matches,
-                mark_color,
-            );
+            emit_segment(&mut out, offset..span.outer.start);
             let (open, close) = match span.kind {
                 InlineKind::Code => ("<code>", "</code>"),
                 InlineKind::Bold => ("<b>", "</b>"),
@@ -435,12 +531,12 @@ fn rich_text(
                 InlineKind::Strike => ("<s>", "</s>"),
             };
             out.push_str(open);
-            emit_segment(&mut out, text, span.inner.clone(), matches, mark_color);
+            emit_segment(&mut out, span.inner.clone());
             out.push_str(close);
             offset = span.outer.end;
         }
     }
-    emit_segment(&mut out, text, offset..text.len(), matches, mark_color);
+    emit_segment(&mut out, offset..text.len());
     out.push_str("</p>");
     out
 }
@@ -1036,12 +1132,37 @@ mod tests {
         let text = "https://example.org/?a=1&b=2\n<img src=\"hidden\">";
         let found = links(text, "");
         let spans = inline_spans(text, &found);
-        let html = rich_text(text, &found, &spans, &[], None);
+        let html = rich_text(text, &found, &spans, &[], &[], None);
         assert!(html.contains("href=\"https://example.org/?a=1&amp;b=2\""));
         assert!(html.contains("<br>&lt;img src=&quot;hidden&quot;&gt;"));
         let matches = super::find_ranges(text, "example");
-        let marked = rich_text(text, &found, &spans, &matches, Some("#11223344"));
+        let marked = rich_text(text, &found, &spans, &[], &matches, Some("#11223344"));
         assert!(marked.contains("<mark color=\"#11223344\">example</mark>"));
+    }
+
+    #[test]
+    fn emoji_images_fit_inside_formatting_and_keep_split_names_literal() {
+        let text = "*:a: b* :c_d: <img>";
+        let spans = inline_spans(text, &[]);
+        let emoji = |name: &str| {
+            let start = text.find(name).unwrap();
+            super::InlineEmoji {
+                range: start..start + name.len(),
+                html: "<img src=\"x\">".into(),
+                picture: None,
+            }
+        };
+        let emojis = [emoji(":a:"), emoji(":c_d:")];
+        assert_eq!(
+            rich_text(text, &[], &spans, &emojis, &[], None),
+            "<p><b><img src=\"x\"> b</b> <img src=\"x\"> &lt;img&gt;</p>"
+        );
+        // The bold span ends inside this name.
+        let split = [emoji("b* :c")];
+        assert_eq!(
+            rich_text(text, &[], &spans, &split, &[], None),
+            "<p><b>:a: b</b> :c_d: &lt;img&gt;</p>"
+        );
     }
 
     #[test]
@@ -1266,7 +1387,7 @@ mod tests {
         let text = "run `ls <dir>` and *bold* _it_ ~old~ <img src=\"x\"> https://example.org";
         let found = links(text, "");
         let spans = inline_spans(text, &found);
-        let html = rich_text(text, &found, &spans, &[], None);
+        let html = rich_text(text, &found, &spans, &[], &[], None);
         assert!(html.contains("<code>ls &lt;dir&gt;</code>"));
         assert!(html.contains("<b>bold</b>"));
         assert!(html.contains("<i>it</i>"));

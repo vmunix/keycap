@@ -7,6 +7,28 @@ pub enum Action {
     Delete(u32),
 }
 
+/// The attachment holding a custom emoji. It usually lives in another
+/// conversation, and Keybase never changes it in place.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EmojiImage {
+    pub chat: String,
+    pub message: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EmojiSource {
+    Image(EmojiImage),
+    /// A team's own name for a stock emoji, as its shortcode.
+    Stock(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomEmoji {
+    // Without colons.
+    pub alias: String,
+    pub source: EmojiSource,
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Meta {
     pub outbox: Option<crate::chat::OutboxId>,
@@ -19,6 +41,19 @@ pub struct Meta {
     pub reply_to: Option<u32>,
     pub quote: Option<String>,
     pub reactions: Vec<(String, Vec<String>)>,
+    /// Custom emoji used by the text and its reactions.
+    pub emojis: Vec<CustomEmoji>,
+}
+
+impl Meta {
+    /// Look up a name without colons. Like Keybase, prefer the first of any
+    /// conflicting sources, so later reactions can't replace an emoji.
+    pub fn emoji(&self, alias: &str) -> Option<&EmojiSource> {
+        self.emojis
+            .iter()
+            .find(|e| e.alias == alias)
+            .map(|e| &e.source)
+    }
 }
 
 pub fn excerpt(author: &str, body: &str) -> String {

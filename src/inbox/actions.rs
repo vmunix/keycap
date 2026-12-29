@@ -1,4 +1,4 @@
-use super::{Draft, Inbox};
+use super::{Draft, Inbox, emoji::Glyph};
 use crate::{
     actions::{Action, excerpt},
     chat::{Conversation, Message, Request},
@@ -124,13 +124,17 @@ impl Inbox {
                 .gap_1()
                 .mt(px(2.))
                 .mb_1()
+                // Gallery tiles have a footer but no message content.
+                .children(self.emoji_loader(msg, cx))
                 .children(
                     msg.meta
                         .reactions
                         .iter()
                         .enumerate()
                         .map(|(i, (name, users))| {
-                            let label = format!("{} {}", glyph(name), users.len());
+                            let custom = self.custom_emoji(&msg.meta, name.trim_matches(':'));
+                            let count = users.len();
+                            let label = format!("{name} {count}");
                             let mine = self
                                 .username
                                 .as_deref()
@@ -140,7 +144,29 @@ impl Inbox {
                             Button::new(("reaction", i))
                                 .xsmall()
                                 .compact()
-                                .label(label)
+                                .map(|chip| match custom {
+                                    Some(Glyph::Picture(_, image)) => {
+                                        chip.accessibility_label(label).child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    img(image.clone())
+                                                        .object_fit(ObjectFit::Contain)
+                                                        .id("custom-emoji")
+                                                        .test_support()
+                                                        .h(px(16.))
+                                                        .max_w(px(48.)),
+                                                )
+                                                .child(count.to_string()),
+                                        )
+                                    }
+                                    Some(Glyph::Text(text)) => {
+                                        chip.label(format!("{text} {count}"))
+                                    }
+                                    None => chip.label(format!("{} {count}", glyph(&name))),
+                                })
                                 .selected(mine)
                                 .tooltip(format!("Toggle {name} · {}", users.join(", ")))
                                 .disabled(!active)

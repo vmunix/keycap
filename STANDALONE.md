@@ -76,6 +76,9 @@ message ID. Keycap reads the account name and frequently used emoji from
 `getBootstrapStatus`. The bundled service ranks emoji for each account and
 sends the updated list with reaction notifications. Media downloads use
 `DownloadAttachmentLocal` and stream callbacks on a separate socket.
+Custom emoji in messages and reactions use the same call. The service
+names the attachment that holds each image. Keycap shows the emoji's name
+until the image loads, or when inline Keybase images are off.
 
 ## Verification
 

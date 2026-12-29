@@ -1,6 +1,7 @@
 //! Inline media and optional link cards.
 pub(crate) mod avatar;
 mod cache;
+pub(crate) mod emoji;
 pub use cache::{CacheKey, Media};
 mod image;
 mod preview;

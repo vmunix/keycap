@@ -299,6 +299,34 @@ pub fn inline_spans(text: &str, links: &[Link]) -> Vec<InlineSpan> {
     spans
 }
 
+/// Find `:name:` tokens the way Keybase does when it attaches custom emoji.
+/// Every token consumes its colons, so `:a:b:` contains only `:a:`.
+pub fn shortcodes(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find(':') {
+        let start = pos + rel;
+        let name = start + 1;
+        pos = name;
+        // URL paths are literal even when clickable links are disabled or
+        // formatting surrounds the address. Skip ports and path colons too.
+        if text[name..].starts_with("//") {
+            pos += text[name..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`'))
+                .unwrap_or(text.len() - name);
+            continue;
+        }
+        if let Some(len) = text[name..].find(|c: char| c == ':' || c.is_ascii_whitespace())
+            && len > 0
+            && text.as_bytes()[name + len] == b':'
+        {
+            pos = name + len + 1;
+            found.push(start..pos);
+        }
+    }
+    found
+}
+
 #[derive(Debug)]
 pub struct Link {
     pub range: Range<usize>,
@@ -438,6 +466,28 @@ pub fn links(text: &str, repository: &str) -> Vec<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcodes_match_keybase_tokens() {
+        let names = |text: &'static str| -> Vec<_> {
+            shortcodes(text).into_iter().map(|r| &text[r]).collect()
+        };
+        assert_eq!(
+            names("hi :party: 🎉:ship-it#2:!"),
+            [":party:", ":ship-it#2:"]
+        );
+        // A token consumes both colons, and never spans whitespace.
+        assert_eq!(names(":a:b:c:"), [":a:", ":c:"]);
+        assert_eq!(names("::a: at 10:30 :no pe: :"), [":a:"]);
+    }
+
+    #[test]
+    fn emoji_scan_leaves_urls_literal_without_link_detection() {
+        let text = ":party: https://example.org:8443/:party:/details \
+                    *https://example.org:8443/:party:/details* :wave:";
+        let names: Vec<_> = shortcodes(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(names, [":party:", ":wave:"]);
+    }
 
     #[test]
     fn mixed_blocks_preserve_indentation_and_keep_links_in_code_inert() {

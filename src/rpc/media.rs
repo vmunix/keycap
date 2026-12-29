@@ -10,10 +10,20 @@ pub(crate) async fn download(
     message: u32,
     preview: bool,
 ) -> Result<Vec<u8>, &'static str> {
+    download_limited(path, chat, message, preview, MAX_BYTES).await
+}
+
+pub(crate) async fn download_limited(
+    path: &Path,
+    chat: &str,
+    message: u32,
+    preview: bool,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
     let mut socket = Async::<UnixStream>::connect(path)
         .await
         .map_err(|_| TRANSPORT)?;
-    receive(&mut socket, chat, message, preview).await
+    receive(&mut socket, chat, message, preview, limit).await
 }
 
 #[derive(Serialize)]
@@ -53,6 +63,7 @@ async fn receive(
     chat: &str,
     message: u32,
     preview: bool,
+    limit: usize,
 ) -> Result<Vec<u8>, &'static str> {
     let args = Download {
         chat: hex::decode(chat).map_err(|_| INVALID)?.into(),
@@ -74,7 +85,7 @@ async fn receive(
         let result = match method.as_str() {
             "keybase.1.streamUi.write" => {
                 let bytes = chunk.buf.ok_or(INVALID)?;
-                if bytes.len() > MAX_BYTES - data.len() {
+                if bytes.len() > limit - data.len() {
                     return Err("Attachment too large for an inline preview.");
                 }
                 data.extend_from_slice(&bytes);
@@ -174,7 +185,7 @@ mod tests {
         });
         let mut socket = Async::new(client).unwrap();
         assert_eq!(
-            futures_lite::future::block_on(receive(&mut socket, "aa", 5, true)).unwrap(),
+            futures_lite::future::block_on(receive(&mut socket, "aa", 5, true, MAX_BYTES)).unwrap(),
             b"onetwo"
         );
         server.join().unwrap();
@@ -189,7 +200,8 @@ mod tests {
                 write_test_frame(&mut peer, &frame_bytes);
             });
             let mut socket = Async::new(client).unwrap();
-            let result = futures_lite::future::block_on(receive(&mut socket, "aa", 5, true));
+            let result =
+                futures_lite::future::block_on(receive(&mut socket, "aa", 5, true, MAX_BYTES));
             server.join().unwrap();
             result
         };
