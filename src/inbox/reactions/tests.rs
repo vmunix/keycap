@@ -846,7 +846,9 @@ fn action_strip_aligns_with_text_below_the_timestamp(cx: &mut TestAppContext) {
             assert!(strip.left() > text.right());
             let part = w.find(("part", 0usize)).bounds();
             assert!((strip.center().y - part.center().y).abs() <= px(1.));
-            assert_eq!(strip.size.height, px(if compact { 24. } else { 26. }));
+            assert!(part.size.height >= px(f32::from(font_size)));
+            let expected = part.size.height.max(px(if compact { 24. } else { 26. }));
+            assert!((strip.size.height - expected).abs() <= px(1.));
             assert!(reply.right() < react.left() && react.right() < more.left());
             assert!(more.right() <= strip.right());
             if width == 720. {
@@ -854,6 +856,17 @@ fn action_strip_aligns_with_text_below_the_timestamp(cx: &mut TestAppContext) {
             } else {
                 assert!(reply.size.width > react.size.width * 2.);
             }
+            view.update(cx, |s, cx| {
+                s.chats[0].messages[0].body = "https://example.org".into();
+                s.history.remeasure();
+                cx.notify();
+            });
+            w.hover("reaction-target", cx);
+            let link = w.find(("part", 0usize)).bounds();
+            assert_eq!(link.size.height, part.size.height);
+            assert!(
+                (w.find("message-strip").bounds().center().y - link.center().y).abs() <= px(1.)
+            );
             view.update(cx, |s, cx| {
                 s.chats[0].messages[0].body =
                     "A longer message that wraps over several lines. ".repeat(4);

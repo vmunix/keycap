@@ -26,6 +26,11 @@ use syntect::{
 type Highlights = Vec<(Range<usize>, HighlightStyle)>;
 
 impl Inbox {
+    // Match the default label height, with room for larger message fonts.
+    pub(super) fn prose_line_height(&self) -> Rems {
+        rems(1.25 * self.settings.message_size().0.max(1.))
+    }
+
     pub(super) fn message_content(
         &self,
         chat: &crate::chat::Conversation,
@@ -304,11 +309,12 @@ impl Prose<'_> {
         if links.is_empty() && spans.is_empty() && emojis.is_empty() {
             if matches.is_empty() {
                 Label::new(text.to_owned())
+                    .line_height(self.inbox.prose_line_height())
                     .selectable(true)
                     .into_any_element()
             } else {
                 div()
-                    .line_height(rems(1.25))
+                    .line_height(self.inbox.prose_line_height())
                     .child(
                         SelectableText::new("prose", text.to_owned())
                             .in_paint_order()
@@ -330,6 +336,7 @@ impl Prose<'_> {
                 .flex()
                 .flex_col()
                 .gap_1()
+                .line_height(self.inbox.prose_line_height())
                 .child(
                     SelectableText::new("log", text.to_owned())
                         .in_paint_order()
@@ -358,6 +365,7 @@ impl Prose<'_> {
                     mark_color.as_deref(),
                 ),
             )
+            .line_height(self.inbox.prose_line_height())
             .selectable(true)
             .image_source(move |uri| match pictures.get(uri.as_ref()) {
                 Some(image) => image.clone().into(),

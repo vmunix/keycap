@@ -764,9 +764,9 @@ impl Inbox {
                 .any(|m| self.timeline.cursor == Some(m.id));
         // Reserve the same space beside the text through hover and local echo
         // confirmation. Gallery actions belong to the individual photos.
-        let strip_height =
-            (self.has_composer() && !gallery).then_some(rems(if compact { 1.5 } else { 1.625 }));
-        let line_height = rems(1.25);
+        let line_height = self.prose_line_height();
+        let strip_height = (self.has_composer() && !gallery)
+            .then_some(rems(line_height.0.max(if compact { 1.5 } else { 1.625 })));
         let mut gutter = if grouped {
             div()
                 .id("message-time")
