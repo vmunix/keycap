@@ -1,6 +1,9 @@
 //! Keep each attachment's own Keybase ID for search, reads and message actions.
 //! A gallery is a presentation range. Only its first row takes vertical space.
-use super::{media::Intent, *};
+use super::{
+    media::{IMAGE_HINT, Intent},
+    *,
+};
 use crate::{
     chat::{MAX_UPLOADS, Message},
     media::{Card, Item, State},
@@ -173,10 +176,10 @@ impl Inbox {
             Some(State::Ready(Card::Picture(image))) => {
                 let id = chat.id.clone();
                 let key = item.clone();
-                let hint = format!(
-                    "{} · Double-click to enlarge",
-                    msg.attachment.as_ref().unwrap().filename()
-                );
+                let hint = match msg.attachment.as_ref().unwrap().filename() {
+                    "" => IMAGE_HINT.to_owned(),
+                    name => format!("{name} · {IMAGE_HINT}"),
+                };
                 frame = frame.child(
                     img(image.clone())
                         .id("image")
@@ -185,10 +188,8 @@ impl Inbox {
                         .cursor_pointer()
                         .size_full()
                         .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
-                        .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
-                            if event.click_count() == 2 {
-                                s.open_image(&id, &key, w, cx);
-                            }
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.open_image(&id, &key, w, cx);
                         })),
                 );
                 if item.motion() {
@@ -327,6 +328,7 @@ mod tests {
                     })
                     .collect();
                 messages[1].meta.reactions = vec![(":+1:".into(), vec!["eli".into()])];
+                let third = super::Item::for_message(&messages[2], "").remove(0);
                 s.accept_history(
                     ThreadPage {
                         newest: 5,
@@ -338,6 +340,13 @@ mod tests {
                     cx,
                 );
                 assert_eq!(s.timeline.galleries.row(4), 0);
+                let frame = image::Frame::new(image::RgbaImage::new(100, 200));
+                let picture = std::sync::Arc::new(gpui_kit::RenderImage::new(vec![frame]));
+                s.media.set(
+                    crate::media::CacheKey::Once(third),
+                    super::State::Ready(super::Card::Picture(picture)),
+                    cx,
+                );
                 s
             });
             Root::new(view, window, cx)
@@ -360,6 +369,36 @@ mod tests {
             assert_eq!(chip.left(), second.left());
             assert!(chip.top() >= photo.find("Load image").bounds().bottom());
             assert!(chip.bottom() <= second.bottom());
+            w.within(("tile", 3usize)).click("image", cx);
+            assert_eq!(w.find("slide-counter").label(), Some("3 / 5"));
+            for key in ["shift-tab", "tab", "tab"] {
+                w.press(key, cx);
+                assert!(gpui_kit::base::active_focus_trap(w, cx).is_some());
+            }
+            w.press("right", cx);
+            assert_eq!(w.find("slide-counter").label(), Some("4 / 5"));
+            w.click("prev-slide", cx);
+            assert_eq!(w.find("slide-counter").label(), Some("3 / 5"));
+            w.click("pop-out", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("slide-counter").is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+        let popped = cx
+            .windows()
+            .into_iter()
+            .find(|w| w.window_id() != window.window_id())
+            .unwrap();
+        cx.update_window(popped, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("slide-counter").label(), Some("3 / 5"));
+            w.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, w, cx| {
             w.right_click(("tile", 2usize), cx);
             w.render_frame(cx);
             assert!(w.find("emoji-picker").visible());

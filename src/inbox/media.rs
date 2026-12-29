@@ -1,6 +1,7 @@
 mod video;
 mod viewer;
 pub(super) use video::Video;
+pub(super) use viewer::Viewer;
 
 use super::{Backend, Conversation, Inbox};
 use crate::chat::{ChatKind, Message};
@@ -16,6 +17,7 @@ use gpui_kit::{
 };
 use std::{collections::HashMap, fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
 
+pub(super) const IMAGE_HINT: &str = "Click to preview · Double-click for a separate window";
 pub(super) const MAX_MEDIA_LOADS: usize = 5;
 
 pub(super) enum FileOp {
@@ -135,10 +137,10 @@ impl Inbox {
     }
 
     pub(super) fn open_image(
-        &self,
+        &mut self,
         chat: &str,
         item: &Item,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(Backend(path)) = &self.backend else {
@@ -197,7 +199,12 @@ impl Inbox {
             });
         }
         if !slides.is_empty() {
-            viewer::open(slides, current, window, cx);
+            if let Some(video) = &self.video {
+                video.pause(cx);
+            }
+            let host = cx.weak_entity();
+            self.lightbox = Some(cx.new(|cx| Viewer::new(slides, current, Some(host), window, cx)));
+            cx.notify();
         }
     }
 
@@ -830,16 +837,11 @@ impl Inbox {
                                 |el| {
                                     el.cursor_pointer()
                                         .tooltip(|window, cx| {
-                                            Tooltip::new("Double-click to enlarge")
-                                                .build(window, cx)
+                                            Tooltip::new(IMAGE_HINT).build(window, cx)
                                         })
-                                        .on_click(cx.listener(
-                                            move |inbox, event: &ClickEvent, window, cx| {
-                                                if event.click_count() == 2 {
-                                                    inbox.open_image(&chat_id, &key, window, cx);
-                                                }
-                                            },
-                                        ))
+                                        .on_click(cx.listener(move |inbox, _, window, cx| {
+                                            inbox.open_image(&chat_id, &key, window, cx);
+                                        }))
                                 },
                             )
                             .h(px(h * scale))
@@ -1396,6 +1398,10 @@ mod tests {
         cx.update_window(main.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click("image", cx);
+            assert!(window.find("viewer-image").visible());
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("viewer-image").is_none());
         })
         .unwrap();
         cx.run_until_parked();

@@ -149,6 +149,7 @@ pub struct Inbox {
     media: crate::media::Media,
     file_ops: media::FileOps,
     video: Option<media::Video>,
+    lightbox: Option<Entity<media::Viewer>>,
     avatars: avatars::Avatars,
     settings: Settings,
     font_picker: Option<Entity<tools::SelectPicker>>,
@@ -255,6 +256,7 @@ impl Inbox {
             media: Default::default(),
             file_ops: Default::default(),
             video: None,
+            lightbox: None,
             avatars: Default::default(),
             settings,
             font_picker: None,
@@ -1415,6 +1417,9 @@ impl Inbox {
 impl Render for Inbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let building = (!self.samples.is_empty()).then(Instant::now);
+        if self.confirm_quit && self.lightbox.take().is_some() {
+            self.focus.focus(window, cx);
+        }
         self.finish_prepend(window, cx);
         self.check_dwell(window, cx);
         self.sync_detail(window, cx);
@@ -1678,6 +1683,27 @@ impl Render for Inbox {
                             .child(menu.popup.clone()),
                     )
                     .with_priority(1),
+                )
+            })
+            .when_some(self.lightbox.as_ref(), |root, viewer| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(black().opacity(0.74))
+                        .px_4()
+                        .pt(px(40.))
+                        .pb_4()
+                        .child(
+                            div()
+                                .size_full()
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(theme.radius)
+                                .overflow_hidden()
+                                .child(viewer.clone()),
+                        ),
                 )
             });
         #[cfg(target_os = "macos")]

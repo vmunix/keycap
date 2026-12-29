@@ -374,6 +374,7 @@ impl Inbox {
         cx.active_window()
             .is_some_and(|w| w.window_id() == self.window_id)
             && matches!(self.panel, None | Some(super::Panel::Find { .. }))
+            && self.lightbox.is_none()
             && self.showing_thread(cx)
             && self.history.is_following_tail()
             && self.selected.as_deref() == Some(chat_id)

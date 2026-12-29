@@ -97,6 +97,7 @@ impl Inbox {
                     thread_offline: false
                 }
             )
+            || self.lightbox.is_some()
             || self.panel.is_some()
             || !self.search.read(cx).value().trim().is_empty()
             || !window.is_window_active()

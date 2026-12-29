@@ -1,6 +1,9 @@
 use super::*;
 use crate::{CloseWindow, media};
-use gpui_kit::base::Selectable;
+use gpui_kit::{
+    base::{FocusTrapElement, Selectable},
+    component::scroll::{Scrollbar, ScrollbarMode},
+};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
@@ -166,7 +169,9 @@ fn suggested_save_name(raw_name: Option<&str>, bytes: &[u8]) -> String {
     }
 }
 
-struct Viewer {
+pub(in crate::inbox) struct Viewer {
+    host: Option<(WeakEntity<Inbox>, Option<FocusHandle>)>,
+    first_mouse_down: bool,
     focus: FocusHandle,
     slides: Vec<Slide>,
     index: usize,
@@ -180,11 +185,20 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn new(slides: Vec<Slide>, index: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        slides: Vec<Slide>,
+        index: usize,
+        host: Option<WeakEntity<Inbox>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let host = host.map(|owner| (owner, window.focused(cx)));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let len = slides.len();
         let mut viewer = Self {
+            host,
+            first_mouse_down: true,
             focus,
             slides,
             index: index.min(len.saturating_sub(1)),
@@ -201,7 +215,27 @@ impl Viewer {
         viewer
     }
 
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((host, previous)) = &self.host {
+            let _ = host.update(cx, |inbox, cx| {
+                inbox.lightbox = None;
+                previous.as_ref().unwrap_or(&inbox.focus).focus(window, cx);
+                cx.notify();
+            });
+        } else {
+            window.remove_window();
+        }
+    }
+
+    fn detach(&self, window: &mut Window, cx: &mut Context<Self>) {
+        open(self.slides.clone(), self.index, window, cx);
+        self.close(window, cx);
+    }
+
     fn update_title(&self, window: &mut Window) {
+        if self.host.is_some() {
+            return;
+        }
         let name = self.slides[self.index]
             .filename
             .as_deref()
@@ -441,7 +475,14 @@ pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut A
     };
     let track = keys.clone();
     let cleanup = keys;
+    // Keep an in-flight download alive between closing the lightbox and
+    // constructing the new window. The active cache holds only weak handles.
+    let current = slides[index]
+        .source
+        .as_ref()
+        .and_then(|key| cx.default_global::<Originals>().lookup(key));
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        let _current = current;
         let handle = window.window_handle();
         let view = cx.new(|cx: &mut Context<Viewer>| {
             cx.on_release(move |_, cx| {
@@ -449,7 +490,7 @@ pub(super) fn open(slides: Vec<Slide>, index: usize, window: &Window, cx: &mut A
                 windows.retain(|_, slot| !matches!(slot, Some((h, _)) if *h == handle));
             })
             .detach();
-            Viewer::new(slides, index, window, cx)
+            Viewer::new(slides, index, None, window, cx)
         });
         if !track.is_empty() {
             let weak = view.downgrade();
@@ -499,6 +540,8 @@ impl Render for Viewer {
             .object_fit(ObjectFit::Contain)
             .test_support();
         let toolbar = div()
+            .flex_shrink_0()
+            .flex_wrap()
             .flex()
             .items_center()
             .gap_2()
@@ -557,6 +600,15 @@ impl Render for Viewer {
                 .on_click(cx.listener(|v, _, _, cx| v.copy_image(cx))),
         );
         let toolbar = toolbar
+            .when(self.host.is_some(), |bar| {
+                bar.child(
+                    Button::new("pop-out")
+                        .small()
+                        .label("Pop out")
+                        .tooltip("Open this image in a separate window")
+                        .on_click(cx.listener(|viewer, _, window, cx| viewer.detach(window, cx))),
+                )
+            })
             .child(
                 Button::new("save-image")
                     .small()
@@ -568,14 +620,13 @@ impl Render for Viewer {
                 Button::new("Close")
                     .small()
                     .label("Close")
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(cx.listener(|v, _, window, cx| v.close(window, cx))),
             );
         let viewport = div()
             .id("image-viewport")
             .test_support()
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .absolute()
+            .inset_0()
             .bg(cx.theme().muted);
         let viewport = if let Some(zoom) = self.zoom {
             let dimensions = zoomed_size(pixels, zoom, window.scale_factor());
@@ -609,12 +660,16 @@ impl Render for Viewer {
                 }))
                 .child(image.w(dimensions.width).h(dimensions.height))
         } else {
-            viewport.child(image.size_full())
+            // Keep the intrinsic image ratio out of the flex layout. Contain
+            // scales the image inside this exact viewport after layout.
+            viewport
+                .overflow_hidden()
+                .child(image.absolute().inset_0().size_full())
         };
         let view = div();
         #[cfg(target_os = "macos")]
         let view = crate::macos::window_actions(view);
-        view.track_focus(&self.focus)
+        view.focus_trap("image-viewer", &self.focus)
             .key_context("ImageViewer")
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.modifiers != Modifiers::default() {
@@ -630,19 +685,63 @@ impl Render for Viewer {
                         cx.stop_propagation();
                     }
                     "escape" => {
-                        window.remove_window();
+                        v.close(window, cx);
                         cx.stop_propagation();
                     }
                     _ => {}
                 }
             }))
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|v, _: &CloseWindow, window, cx| v.close(window, cx)))
+            .when(self.host.is_some(), |view| {
+                view.capture_any_mouse_down(cx.listener(|v, e: &MouseDownEvent, w, cx| {
+                    // The lightbox covers the thumbnail after click one. Only
+                    // intercept its second click, not rapid gallery navigation.
+                    if std::mem::take(&mut v.first_mouse_down)
+                        && e.button == MouseButton::Left
+                        && e.click_count == 2
+                    {
+                        v.detach(w, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_mouse_down_out(cx.listener(
+                    |v, e: &MouseDownEvent, w, cx| {
+                        if e.button == MouseButton::Left {
+                            if e.click_count == 2 && v.first_mouse_down {
+                                v.detach(w, cx);
+                            } else {
+                                v.close(w, cx);
+                            }
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+            })
             .size_full()
             .flex()
             .flex_col()
             .bg(cx.theme().background)
             .child(toolbar)
-            .child(viewport)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(viewport)
+                    .when(self.zoom.is_some(), |pane| {
+                        let theme = cx.theme();
+                        pane.child(
+                            Scrollbar::new(&self.scroll)
+                                .mode(ScrollbarMode::Always)
+                                .styles(|style| {
+                                    style
+                                        .track(|t| t.bg(theme.background.opacity(0.85)))
+                                        .thumb(|t| t.bg(theme.foreground.opacity(0.75)))
+                                }),
+                        )
+                    }),
+            )
     }
 }
 
@@ -810,6 +909,40 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn portrait_fits_the_viewport_and_zoom_scrolls_on_both_axes(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let window = cx.open_window(size(px(800.), px(480.)), |window, cx| {
+            let frame = image::Frame::new(image::RgbaImage::new(600, 1400));
+            let slide = Slide {
+                preview: Arc::new(RenderImage::new(vec![frame])),
+                source: None,
+                filename: None,
+            };
+            let view = cx.new(|cx| Viewer::new(vec![slide], 0, None, window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, w, cx| {
+            use gpui_kit::point;
+            w.set_scale_factor(1.);
+            w.render_frame(cx);
+            let area = w.find("image-viewport").bounds();
+            assert!(area.bottom() <= px(480.));
+            assert_eq!(w.find("viewer-image").bounds(), area);
+            w.click("200%", cx);
+            let vertical = point(area.right() - px(6.), area.top() + px(15.));
+            w.drag(vertical, vertical + point(px(0.), px(80.)), cx);
+            let horizontal = point(area.left() + px(16.), area.bottom() - px(6.));
+            w.drag(horizontal, horizontal + point(px(100.), px(0.)), cx);
+            w.render_frame(cx);
+            let zoomed = w.find("viewer-image").bounds();
+            assert!(zoomed.top() < area.top() && zoomed.left() < area.left());
+            w.click("Fit", cx);
+            assert_eq!(w.find("viewer-image").bounds(), area);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn viewer_steps_gallery_with_arrows_and_handles_copy_and_oversized_state(
         cx: &mut TestAppContext,
     ) {
@@ -828,7 +961,7 @@ mod tests {
                     filename: Some("second.jpg".into()),
                 },
             ];
-            let view = cx.new(|cx| Viewer::new(slides, 0, window, cx));
+            let view = cx.new(|cx| Viewer::new(slides, 0, None, window, cx));
             entity = Some(view.clone());
             Root::new(view, window, cx)
         });
