@@ -16,6 +16,7 @@ pub(super) struct Timeline {
     pub newest: u32,
     pub highlight: Option<u32>,
     pub cursor: Option<u32>,
+    pub expanded_bots: std::collections::BTreeSet<u32>,
     pub galleries: gallery::Galleries,
     opening_read: Option<u32>,
     pub loading_older: bool,
@@ -215,6 +216,7 @@ impl Inbox {
             None
         };
         let seek = self.timeline.seek.take();
+        let searching = matches!(seek, Some(Goal::Find(_)));
         self.timeline.loading_older = false;
         if page.offline && (page.events == 0 || (!adding && !first)) {
             self.timeline.highlight = None;
@@ -323,6 +325,7 @@ impl Inbox {
                     item_ix: self.timeline.galleries.row(i),
                     offset_in_item: if self.timeline.galleries.row(i) == i
                         && chat.messages[i].id == position.message
+                        && !self.folded_bot(chat, &chat.messages[i])
                     {
                         px(position.offset)
                     } else {
@@ -342,6 +345,9 @@ impl Inbox {
             find_anchor.filter(|id| chat.messages.binary_search_by_key(id, |m| m.id).is_ok());
         self.update_hits(cx);
         self.find_hit = self.find_hit.or(find_anchor);
+        if searching && let Some(id) = self.find_hit {
+            self.reveal_bot_row(id, cx);
+        }
         if let Some(id) = self.timeline.highlight.take()
             && self.panel.is_none()
         {
@@ -415,6 +421,59 @@ impl Inbox {
         Some((chat, index))
     }
 
+    fn can_fold_bot(&self, chat: &Conversation, msg: &crate::chat::Message) -> bool {
+        self.settings
+            .channels
+            .get(&chat.id)
+            .is_some_and(|c| c.compact_bots)
+            && msg.id != 0
+            && msg.meta.text
+            && !msg.meta.attachment
+            && msg.attachment.is_none()
+            && msg.meta.mentions.is_empty()
+            && !msg.meta.channel_mention
+            && msg.meta.reply_uid.is_none()
+            && msg.meta.reply_to.is_none()
+            && msg.meta.quote.is_none()
+            && msg.meta.reactions.is_empty()
+            && (msg.meta.bot
+                || self
+                    .settings
+                    .bots
+                    .contains(&username(&msg.author).to_ascii_lowercase()))
+    }
+
+    // An offset inside an expanded post is invalid once it folds again.
+    pub(super) fn folded_bot(&self, chat: &Conversation, msg: &crate::chat::Message) -> bool {
+        !self.timeline.expanded_bots.contains(&msg.id) && self.can_fold_bot(chat, msg)
+    }
+
+    pub(super) fn reveal_bot_row(&mut self, id: u32, cx: &mut Context<Self>) {
+        if !self.timeline.expanded_bots.contains(&id)
+            && let Some(chat) = self.active_chat(cx)
+            && let Ok(i) = chat.messages.binary_search_by_key(&id, |m| m.id)
+            && self.can_fold_bot(chat, &chat.messages[i])
+        {
+            self.toggle_bot_row(id, cx);
+        }
+    }
+
+    fn toggle_bot_row(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(chat) = self.active_chat(cx) else {
+            return;
+        };
+        let Ok(i) = chat.messages.binary_search_by_key(&id, |m| m.id) else {
+            return;
+        };
+        if !self.timeline.expanded_bots.remove(&id) {
+            self.timeline.expanded_bots.insert(id);
+        }
+        if !matches!(self.status, Status::Preview) {
+            self.history.remeasure_items(i..i + 1);
+        }
+        cx.notify();
+    }
+
     pub(super) fn cursor_action(
         &mut self,
         key: &str,
@@ -439,7 +498,15 @@ impl Inbox {
                     return false;
                 }
                 cx.write_to_clipboard(ClipboardItem::new_string(msg.body.clone()));
-                self.flash_copied(cx);
+                self.flash_action("COPIED", cx);
+                true
+            }
+            "space" if self.can_fold_bot(chat, msg) => {
+                self.toggle_bot_row(msg_id, cx);
+                true
+            }
+            "s" if msg.can_react() && self.can_save_message() => {
+                self.toggle_saved(&chat_id, msg_id, cx);
                 true
             }
             "r" => {
@@ -689,7 +756,12 @@ impl Inbox {
                 self.timeline.next.is_none() || msg.id <= read.saturating_add(1),
                 |m| m.id <= read,
             );
-        let grouped = !day && !unread && prev.is_some_and(|m| msg.grouped_with(m));
+        let foldable = local.is_none() && !gallery && self.can_fold_bot(chat, msg);
+        let folded = foldable && !self.timeline.expanded_bots.contains(&msg.id);
+        let grouped = !day
+            && !unread
+            && !foldable
+            && prev.is_some_and(|m| msg.grouped_with(m) && !self.can_fold_bot(chat, m));
         let compact = self.settings.compact;
         let size = px(if compact { 24. } else { 28. });
         let is_cursor = local.is_none()
@@ -719,7 +791,7 @@ impl Inbox {
         if !gallery {
             body = body.children(self.reaction_highlight(chat, msg, cx));
         }
-        if !grouped {
+        if !grouped && !folded {
             let name = identity::username(&msg.author);
             let account = if matches!(self.status, Status::Preview) {
                 Some("you")
@@ -770,6 +842,19 @@ impl Inbox {
                     .items_center()
                     .gap_2()
                     .child(sender_el)
+                    .when(foldable, |row| {
+                        let id = msg.id;
+                        row.child(
+                            Button::new("collapse-bot")
+                                .ghost()
+                                .xsmall()
+                                .compact()
+                                .icon(IconName::ChevronDown)
+                                .accessibility_label("Collapse bot post")
+                                .tooltip("Collapse bot post · Space")
+                                .on_click(cx.listener(move |s, _, _, cx| s.toggle_bot_row(id, cx))),
+                        )
+                    })
                     .when(is_bot, |row| {
                         row.child(Inbox::bot_badge(
                             Some(("sender-bot-badge", msg.id as usize).into()),
@@ -804,33 +889,62 @@ impl Inbox {
                     .child(quote.clone()),
             );
         }
-        let body = if gallery {
+        let react = |area: Stateful<Div>| {
+            let chat_id = chat.id.clone();
+            let id = msg.id;
+            area.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    s.pick_emoji(&chat_id, reactions::Origin::Message(id, e.position), w, cx);
+                }),
+            )
+        };
+        let body = if folded {
+            let id = msg.id;
+            let summary = crate::actions::attention_preview(&msg.body);
+            gutter = div().into_any_element();
+            body.id("compact-post")
+                .when(self.has_composer(), react)
+                .test_support()
+                .role(Role::Button)
+                .aria_label(format!(
+                    "Expand bot post · {} · {} · {summary}",
+                    msg.time, msg.author
+                ))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_2()
+                .tooltip(|w, cx| {
+                    component::tooltip::Tooltip::new("Expand bot post · Space").build(w, cx)
+                })
+                .on_click(cx.listener(move |s, _, _, cx| s.toggle_bot_row(id, cx)))
+                .child(Icon::new(IconName::ChevronRight).xsmall())
+                .child(super::metadata(cx).flex_shrink_0().child(msg.time.clone()))
+                .child(
+                    div()
+                        .max_w(relative(0.27))
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(msg.author.clone()),
+                )
+                .child(div().min_w_0().flex_1().truncate().child(summary))
+                .into_any_element()
+        } else if gallery {
             body.child(self.gallery(chat, &chat.messages[range.clone()], cx))
+                .into_any_element()
         } else {
             body.child(
                 div()
                     .id("reaction-target")
+                    .when(msg.can_react() && self.has_composer(), react)
                     .test_support()
-                    .when(msg.can_react() && self.has_composer(), |area| {
-                        let chat = chat.id.clone();
-                        let target = msg.id;
-                        area.on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                s.pick_emoji(
-                                    &chat,
-                                    reactions::Origin::Message(target, e.position),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        )
-                    })
                     .child(self.message_content(chat, msg, cx)),
             )
             .child(self.media_row(chat, msg, cx))
             .children(self.message_footer(chat, msg, cx))
+            .into_any_element()
         };
         let row_id = local.map_or_else(
             || ElementId::from(("message", msg.id as usize)),
@@ -916,7 +1030,7 @@ impl Inbox {
                     .rounded(theme.radius)
                     .px_1()
                     .mx(px(-4.))
-                    .pt(px(if grouped {
+                    .pt(px(if grouped || folded {
                         1.
                     } else if compact {
                         4.
@@ -1060,6 +1174,69 @@ mod tests {
         AppContext, ListOffset, TestAppContext, base::Root, px, size, test::TestWindowExt,
     };
 
+    #[gpui_kit::test]
+    fn compact_bots_keep_people_and_attention_visible(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(1150.), px(732.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                chats[0].read = 0;
+                let msgs = &mut chats[0].messages;
+                msgs[0].meta.bot = true;
+                msgs[2].meta.bot = true;
+                msgs[2]
+                    .meta
+                    .reactions
+                    .push((":wave:".into(), vec!["eli".into()]));
+                msgs[3].meta.bot = true;
+                msgs[3].meta.mentions.push(vec![1]);
+                msgs[4].meta.bot = true;
+                Inbox::new(chats, w, cx)
+            });
+            entity = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        let v = entity.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let original = w.find(("message", 1usize)).bounds().size.height;
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-."
+                } else {
+                    "ctrl-."
+                },
+                cx,
+            );
+            w.click("detail-compact-bots", cx);
+            w.render_frame(cx);
+            assert!(w.find("unread").visible());
+            assert!(w.find(("message", 1usize)).bounds().size.height < original);
+            assert!(w.within(("message", 1usize)).find("compact-post").visible());
+            for i in 2usize..=5 {
+                assert!(w.within(("message", i)).try_find("compact-post").is_none());
+            }
+            w.click("compact-post", cx);
+            w.render_frame(cx);
+            assert!(w.find("collapse-bot").visible());
+            w.click("collapse-bot", cx);
+            v.update(cx, |s, cx| {
+                s.timeline.cursor = Some(1);
+                s.focus.focus(w, cx);
+            });
+            w.press("space", cx);
+            w.render_frame(cx);
+            assert!(w.find("collapse-bot").visible());
+            w.press("space", cx);
+            v.update(cx, |s, cx| s.jump_to_message("api", 1, cx));
+            w.render_frame(cx);
+            assert!(w.find("collapse-bot").visible());
+            w.click("detail-compact-bots", cx);
+            assert!(!v.read(cx).settings.channels.contains_key("api"));
+        })
+        .unwrap();
+    }
     fn page(range: std::ops::RangeInclusive<u32>) -> ThreadPage {
         let first = *range.start();
         let messages: Vec<_> = range
@@ -1080,6 +1257,62 @@ mod tests {
             next: (first > 1).then(|| first.to_be_bytes().to_vec()),
             offline: false,
         }
+    }
+
+    #[gpui_kit::test]
+    fn restoring_a_folded_anchor_discards_its_expanded_offset(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(920.), px(620.)), |w, cx| {
+            let v = cx.new(|cx| Inbox::new(preview::conversations(), w, cx));
+            v.update(cx, |s, cx| {
+                s.selected = Some("api".into());
+                s.chats[0].messages.clear();
+                s.reset_history(cx);
+                s.settings.update_channel("api", |c| c.compact_bots = true);
+                s.timeline.positions.insert(
+                    "api".into(),
+                    super::Position {
+                        message: 2,
+                        offset: 280.,
+                    },
+                );
+                let mut data = page(1..=100);
+                data.messages[1].meta.text = true;
+                data.messages[1].meta.bot = true;
+                s.accept_history(data, cx);
+                let top = s.history.logical_scroll_top();
+                assert_eq!(top.item_ix, 1);
+                assert_eq!(top.offset_in_item, px(0.));
+            });
+            Root::new(v, w, cx)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn older_search_expands_compact_posts_beyond_the_excerpt(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |w, cx| {
+            let v = cx.new(|cx| Inbox::new(preview::conversations(), w, cx));
+            v.update(cx, |s, cx| {
+                s.selected = Some("api".into());
+                s.settings.update_channel("api", |c| c.compact_bots = true);
+                s.chats[0].messages.clear();
+                s.accept_history(page(5..=8), cx);
+                s.panel = Some(super::Panel::Find { hits: vec![] });
+                s.tool_input
+                    .update(cx, |i, cx| i.set_value("needle", w, cx));
+                s.timeline.loading_older = true;
+                s.timeline.seek = Some(Goal::Find("needle".into()));
+                let mut older = page(1..=4);
+                older.messages[1].body = format!("{}needle", "long ".repeat(130));
+                older.messages[1].meta.text = true;
+                older.messages[1].meta.bot = true;
+                s.accept_history(older, cx);
+                assert_eq!(s.find_hit, Some(2));
+                assert!(s.timeline.expanded_bots.contains(&2));
+            });
+            Root::new(v, w, cx)
+        });
     }
 
     #[gpui_kit::test]

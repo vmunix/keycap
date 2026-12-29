@@ -39,11 +39,16 @@ pub struct ChannelSettings {
     pub github: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_bots: bool,
 }
 
 impl ChannelSettings {
     pub fn is_empty(&self) -> bool {
-        self.repository.is_empty() && self.github.is_none() && self.linear.is_none()
+        self.repository.is_empty()
+            && self.github.is_none()
+            && self.linear.is_none()
+            && !self.compact_bots
     }
 }
 

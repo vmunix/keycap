@@ -143,7 +143,7 @@ pub struct Inbox {
     frequent_reactions: Vec<String>,
     confirm_quit: bool,
     sidebar_collapsed: bool,
-    copied_notice: Option<Task<()>>,
+    action_notice: Option<(&'static str, Task<()>)>,
     #[cfg(target_os = "macos")]
     titlebar_drag: bool,
     samples: Vec<Sample>,
@@ -252,7 +252,7 @@ impl Inbox {
             frequent_reactions: Vec::new(),
             confirm_quit: false,
             sidebar_collapsed: false,
-            copied_notice: None,
+            action_notice: None,
             #[cfg(target_os = "macos")]
             titlebar_drag: false,
             samples: Vec::new(),
@@ -291,17 +291,20 @@ impl Inbox {
         }
     }
 
-    pub(super) fn flash_copied(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn flash_action(&mut self, label: &'static str, cx: &mut Context<Self>) {
         let delay = cx
             .background_executor()
             .timer(std::time::Duration::from_millis(1500));
-        self.copied_notice = Some(cx.spawn(async move |this, cx| {
-            delay.await;
-            let _ = this.update(cx, |s, cx| {
-                s.copied_notice = None;
-                cx.notify();
-            });
-        }));
+        self.action_notice = Some((
+            label,
+            cx.spawn(async move |this, cx| {
+                delay.await;
+                let _ = this.update(cx, |s, cx| {
+                    s.action_notice = None;
+                    cx.notify();
+                });
+            }),
+        ));
         cx.notify();
     }
 
@@ -402,6 +405,7 @@ impl Inbox {
     }
 
     pub(super) fn flash_hit(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.reveal_bot_row(id, cx);
         self.find_hit = Some(id);
         self.highlight_seq = self.highlight_seq.wrapping_add(1);
         self.flash_active = true;
@@ -490,6 +494,7 @@ impl Inbox {
             self.navigation.recent.truncate(8);
         }
         self.emojis.reset_catalog();
+        self.timeline.expanded_bots.clear();
         let old = self.selected.replace(id.clone());
         if let Some(previous) = old.as_ref()
             && previous != &id
@@ -1268,11 +1273,26 @@ impl Inbox {
                 )),
             Some(PanelKind::Attention) => middle
                 .when(
-                    attention_count > 0 && self.focus.is_focused(window),
+                    (if self.attention.viewing_saved {
+                        self.attention.saved_count(&self.chats)
+                    } else {
+                        attention_count
+                    }) > 0
+                        && self.focus.is_focused(window),
                     |bar| {
                         bar.child(hint("↑↓", "MOVE"))
                             .child(hint("⏎", "OPEN"))
-                            .child(hint("D", "DONE"))
+                            .child(hint(
+                                "S",
+                                if self.attention.viewing_saved {
+                                    "REMOVE"
+                                } else {
+                                    "SAVE"
+                                },
+                            ))
+                            .when(!self.attention.viewing_saved, |bar| {
+                                bar.child(hint("D", "DONE"))
+                            })
                     },
                 )
                 .child(item(
@@ -1315,6 +1335,16 @@ impl Inbox {
                     .child(hint("J/K", "MOVE"))
                     .when(actions, |bar| bar.child(hint("R", "REPLY")))
                     .when(react, |bar| bar.child(hint("E", "REACT")))
+                    .when(msg.can_react() && self.can_save_message(), |bar| {
+                        bar.child(hint(
+                            "S",
+                            if self.attention.is_saved(&chat.id, msg.id) {
+                                "REMOVE"
+                            } else {
+                                "SAVE"
+                            },
+                        ))
+                    })
                     .when(actions, |bar| bar.child(hint("M", "ACTIONS")))
                     .when(!msg.body.is_empty(), |bar| bar.child(hint("C", "COPY")))
                     .when(active_target, |bar| bar.child(hint("ESC", "CANCEL")))
@@ -1394,7 +1424,7 @@ impl Inbox {
                 needs_me_label,
                 panel_kind == Some(PanelKind::Attention),
                 if mac { "⇧⌘I" } else { "^⇧I" },
-                |s, window, cx| s.show_panel(PanelKind::Attention, window, cx),
+                |s, window, cx| s.show_attention(false, window, cx),
             ))
             .when(wide || panel_kind == Some(PanelKind::SearchInbox), |bar| {
                 bar.child(mode_tab(
@@ -1414,8 +1444,8 @@ impl Inbox {
             ))
             .child(sep())
             .child(middle)
-            .when(self.copied_notice.is_some(), |bar| {
-                bar.child(status_chip("COPIED", Some(theme.green), cx))
+            .when_some(self.action_notice.as_ref(), |bar, (label, _)| {
+                bar.child(status_chip(*label, Some(theme.foreground), cx))
             })
             .when(loading_media > 0, |bar| {
                 bar.child(status_chip(
@@ -1533,7 +1563,7 @@ impl Render for Inbox {
                 }
                 if s.panel_is(PanelKind::Attention)
                     && s.focus.is_focused(window)
-                    && ((e.is_held && matches!(key, "enter" | "d"))
+                    && ((e.is_held && matches!(key, "enter" | "d" | "s" | "v"))
                         || s.attention_key(key, window, cx))
                 {
                     cx.stop_propagation();
@@ -1558,7 +1588,8 @@ impl Render for Inbox {
                         cx.stop_propagation();
                         return;
                     }
-                    if matches!(key, "r" | "e" | "c" | "m" | "enter")
+                    if matches!(key, "r" | "e" | "c" | "m" | "s" | "space" | "enter")
+                        && !(matches!(key, "s" | "space") && e.is_held)
                         && s.cursor_action(key, window, cx)
                     {
                         cx.stop_propagation();
@@ -1635,9 +1666,11 @@ impl Render for Inbox {
                     inbox.find_next(true, cx);
                 }
             }))
-            .on_action(cx.listener(|inbox, _: &NeedsMe, window, cx| {
-                inbox.show_panel(PanelKind::Attention, window, cx)
-            }))
+            .on_action(
+                cx.listener(|inbox, _: &NeedsMe, window, cx| {
+                    inbox.show_attention(false, window, cx)
+                }),
+            )
             .on_action(
                 cx.listener(|inbox, _: &NextUnread, window, cx| inbox.step_unread(window, cx)),
             )
@@ -1731,6 +1764,24 @@ impl Render for Inbox {
             .child(view.min_h_0().flex_1())
             .when(self.settings.keybind_bar, |root| {
                 root.child(self.keybind_bar(viewport_width, rem, window, cx))
+            })
+            .when(!self.settings.keybind_bar, |root| {
+                root.when_some(self.action_notice.as_ref(), |root, (label, _)| {
+                    root.child(
+                        div()
+                            .id("action-notice")
+                            .test_support()
+                            .absolute()
+                            .bottom_2()
+                            .right_3()
+                            .bg(cx.theme().background)
+                            .text_color(cx.theme().foreground)
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .child(*label),
+                    )
+                })
             })
             .children(self.picker_view(cx))
             .when_some(self.context_menu.as_ref(), |root, menu| {
@@ -2382,7 +2433,23 @@ mod tests {
                 cx.read_from_clipboard().unwrap().text().as_deref(),
                 Some(expected_body.as_str())
             );
-            assert!(entity.read(cx).copied_notice.is_some());
+            assert!(entity.read(cx).action_notice.is_some());
+            entity.update(cx, |s, cx| {
+                s.attention_account(vec![7], cx);
+                s.settings.keybind_bar = false;
+                cx.notify();
+            });
+            w.press("s", cx);
+            w.render_frame(cx);
+            assert!(entity.read(cx).attention.is_saved("api", 4));
+            assert!(w.find("action-notice").visible());
+            w.press("m", cx);
+            w.click("save-message", cx);
+            assert!(!entity.read(cx).attention.is_saved("api", 4));
+            entity.update(cx, |s, cx| {
+                s.settings.keybind_bar = true;
+                cx.notify();
+            });
 
             // Focusing composer hides cursor-only hints in keybind_bar.
             input.read(cx).focus_handle(cx).focus(w, cx);

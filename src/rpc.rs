@@ -361,6 +361,8 @@ struct Entry {
 struct Valid {
     #[serde(default, deserialize_with = "nullable_list")]
     at_mentions: Vec<serde_bytes::ByteBuf>,
+    #[serde(default)]
+    channel_mention: i32,
     reactions: Option<actions::Reactions>,
     #[serde(default, deserialize_with = "nullable_list")]
     emojis: Vec<actions::Harvested>,

@@ -33,6 +33,7 @@ pub struct CustomEmoji {
 pub struct Meta {
     pub outbox: Option<crate::chat::OutboxId>,
     pub mentions: Vec<Vec<u8>>,
+    pub channel_mention: bool,
     pub reply_uid: Option<Vec<u8>>,
     pub bot: bool,
     pub text: bool,

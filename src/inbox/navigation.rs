@@ -12,7 +12,7 @@ struct Visit {
 }
 
 enum Destination {
-    Attention(Option<attention::AttentionItem>),
+    Attention(bool, Option<attention::AttentionItem>),
     Search(String, Option<(String, u32)>),
 }
 
@@ -46,7 +46,10 @@ impl Inbox {
             self.position(chat)
         };
         let panel = match &self.panel {
-            Some(Panel::Attention) => Some(Destination::Attention(self.attention.selected.clone())),
+            Some(Panel::Attention) => Some(Destination::Attention(
+                self.attention.viewing_saved,
+                self.attention.selected.clone(),
+            )),
             Some(Panel::SearchInbox { hits, selected, .. }) => Some(Destination::Search(
                 self.tool_input.read(cx).value().to_string(),
                 hits.get(*selected).map(|h| (h.conv_id.clone(), h.msg_id)),
@@ -130,7 +133,14 @@ impl Inbox {
                 self.preview_scroll.scroll_to_item(i);
                 self.history.scroll_to(ListOffset {
                     item_ix: self.timeline.galleries.row(i),
-                    offset_in_item: px(p.offset),
+                    offset_in_item: if self
+                        .chat(&id)
+                        .is_some_and(|c| self.folded_bot(c, &c.messages[i]))
+                    {
+                        px(0.)
+                    } else {
+                        px(p.offset)
+                    },
                 });
             } else if dest.position.is_none() {
                 self.history.set_follow_mode(FollowMode::Tail);
@@ -150,9 +160,10 @@ impl Inbox {
             self.focus.focus(window, cx);
         }
         match dest.panel {
-            Some(Destination::Attention(selected)) => {
+            Some(Destination::Attention(saved, selected)) => {
+                self.show_attention(saved, window, cx);
                 self.attention.selected = selected;
-                self.show_panel(PanelKind::Attention, window, cx);
+                self.resume_attention();
             }
             Some(Destination::Search(query, target)) => {
                 self.show_panel(PanelKind::SearchInbox, window, cx);

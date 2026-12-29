@@ -199,6 +199,7 @@ pub(super) fn meta(valid: &Valid) -> Meta {
         });
     Meta {
         outbox,
+        channel_mention: valid.channel_mention != 0,
         mentions: valid.at_mentions.iter().map(|uid| uid.to_vec()).collect(),
         reply_uid: reply_uid.map(|uid| uid.to_vec()),
         // A human can also address a bot. Only a matching sender is a bot.
@@ -301,7 +302,7 @@ mod tests {
     #[test]
     fn metadata_uses_resolved_quote_and_reaction_users() {
         let mut value = json!({
-            "senderUsername":"sam","clientHeader":{},"serverHeader":{"ctime":1,"messageID":5,"supersededBy":7},
+            "senderUsername":"sam","channelMention":2,"clientHeader":{},"serverHeader":{"ctime":1,"messageID":5,"supersededBy":7},
             "messageBody":{"messageType":1,"text":{"body":[97],"replyTo":2}},
             "reactions":{"reactions":{":+1:":{"sam":{},"eli":{}}}},
             "replyTo":{"valid":{"senderUsername":"eli","clientHeader":{},
@@ -328,6 +329,7 @@ mod tests {
         let m = decode(&value);
         assert!(!m.bot);
         assert_eq!(m.mentions, [vec![4], vec![5]]);
+        assert!(m.channel_mention);
         assert_eq!(m.reply_uid, Some(vec![4]));
         value["clientHeader"]["b"] = json!([2]);
         assert!(decode(&value).bot);

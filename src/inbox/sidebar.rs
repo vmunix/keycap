@@ -947,9 +947,9 @@ impl Inbox {
                                     _ => "Needs me · 99+".to_owned(),
                                 })
                                 .tooltip("Mentions, replies and people in quiet feeds")
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    s.show_panel(PanelKind::Attention, w, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|s, _, w, cx| s.show_attention(false, w, cx)),
+                                ),
                         )
                         .child(self.organize(compact, cx)),
                 )

@@ -294,6 +294,7 @@ impl Inbox {
 
         let pin_id = id.clone();
         let quiet_id = id.clone();
+        let feed_id = id.clone();
         let me = self.username.as_deref();
         let participants = chat.participants.clone();
         let bots = self.settings.bots.clone();
@@ -409,6 +410,21 @@ impl Inbox {
                                             .label(if quiet { "Quiet feed" } else { "Make quiet" })
                                             .on_click(cx.listener(move |s, _, _, cx| {
                                                 s.toggle_quiet(&quiet_id, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("detail-compact-bots")
+                                            .xsmall()
+                                            .outline()
+                                            .selected(channel_cfg.is_some_and(|c| c.compact_bots))
+                                            .label("Compact bots")
+                                            .tooltip("Show routine bot posts on one line. Click or press Space to expand.")
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                s.settings.update_channel(&feed_id, |c| {
+                                                    c.compact_bots = !c.compact_bots;
+                                                });
+                                                s.timeline.expanded_bots.clear();
+                                                s.save_settings(cx);
                                             })),
                                     ),
                             ),

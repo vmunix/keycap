@@ -404,6 +404,22 @@ impl Inbox {
                     .items_center()
                     .gap_1()
                     .child(button("reply", "Reply", Some(Mode::Reply)).primary())
+                    .child({
+                        let id = chat.id.clone();
+                        let saved = self.attention.is_saved(&id, message);
+                        Button::new("save-message")
+                            .disabled(
+                                !self.can_save_message()
+                                    || (!saved && !selected_msg.is_some_and(Message::can_react)),
+                            )
+                            .small()
+                            .ghost()
+                            .label(if saved { "Unsave" } else { "Save for later" })
+                            .on_click(cx.listener(move |inbox, _, w, cx| {
+                                inbox.toggle_saved(&id, message, cx);
+                                inbox.set_mode(&id, None, w, cx);
+                            }))
+                    })
                     .when_some(copy_body, |row, body| {
                         let id = chat.id.clone();
                         row.child(
@@ -490,6 +506,7 @@ impl Inbox {
                         ))
                         .on_click(cx.listener(move |s, _, window, cx| {
                             s.set_mode(&id, None, window, cx);
+                            s.reveal_bot_row(item.message, cx);
                             if s.media.collapsed(&item) {
                                 s.media.toggle_preview(&item);
                             }

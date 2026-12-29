@@ -101,6 +101,7 @@ enum Command {
     Sections,
     Feeds,
     Attention,
+    Saved,
     Latest,
     Unread,
     MarkRead,
@@ -133,6 +134,7 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Previous, "Previous conversation"),
     (Command::Preferences, "Preferences and capabilities"),
     (Command::Attention, "Needs me · mentions and replies"),
+    (Command::Saved, "Saved messages · read later"),
     (Command::Feeds, "Manage quiet feeds"),
     (Command::Sections, "Organize personal sections"),
     (Command::Refresh, "Refresh inbox and thread"),
@@ -492,7 +494,8 @@ impl Inbox {
                 self.settings.order = order;
                 self.arrange(cx);
             }
-            Command::Attention => self.show_panel(PanelKind::Attention, window, cx),
+            Command::Attention => self.show_attention(false, window, cx),
+            Command::Saved => self.show_attention(true, window, cx),
             Command::Feeds => self.show_panel(PanelKind::Feeds, window, cx),
             Command::Sections => self.show_panel(PanelKind::Sections, window, cx),
             Command::Preferences => self.show_panel(PanelKind::Settings, window, cx),
@@ -757,7 +760,9 @@ impl Inbox {
         };
         let i = hits[index];
         let row = self.timeline.galleries.row(i);
-        self.find_hit = Some(chat.messages[i].id);
+        let id = chat.messages[i].id;
+        self.reveal_bot_row(id, cx);
+        self.find_hit = Some(id);
         if matches!(self.status, Status::Preview) {
             self.preview_scroll.scroll_to_item(i);
         }

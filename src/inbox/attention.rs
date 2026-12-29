@@ -15,9 +15,10 @@ enum Reason {
     Reply,
     Mention,
     Feed,
+    Saved,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Hit {
     reason: Reason,
     time: i64,
@@ -65,12 +66,18 @@ struct Progress {
     target: u32,
     quiet: bool,
     pending: BTreeMap<u32, Hit>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    saved: BTreeMap<u32, Hit>,
     dismissed: BTreeSet<u32>,
     #[serde(skip)]
     walk: Option<Scan>,
 }
 
 impl Progress {
+    fn items(&self, saved: bool) -> &BTreeMap<u32, Hit> {
+        if saved { &self.saved } else { &self.pending }
+    }
+
     fn observe(&mut self, read: u32, latest: u32, quiet: bool) -> bool {
         let scanning = self.through < self.target;
         let changed = self.read != read || self.quiet != quiet;
@@ -204,7 +211,9 @@ pub(super) struct Attention {
     failed: BTreeSet<String>,
     read_only: bool,
     save_failed: bool,
+    pub(super) viewing_saved: bool,
     pub(super) selected: Option<AttentionItem>,
+    other_selection: Option<AttentionItem>,
     visible_selection: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     scroll: UniformListScrollHandle,
 }
@@ -271,6 +280,20 @@ impl Attention {
         }
     }
 
+    pub(super) fn is_saved(&self, id: &str, key: u32) -> bool {
+        self.index
+            .get(id)
+            .is_some_and(|p| p.saved.contains_key(&key))
+    }
+
+    pub(super) fn saved_count(&self, chats: &[Conversation]) -> usize {
+        chats
+            .iter()
+            .filter_map(|c| self.index.get(&c.id))
+            .map(|p| p.saved.len())
+            .sum()
+    }
+
     pub(super) fn count_for(&self, id: &str) -> usize {
         self.index.get(id).map_or(0, |p| p.pending.len())
     }
@@ -331,6 +354,7 @@ impl Inbox {
         let changed = uid != self.attention.uid;
         if changed {
             let mut state = Attention {
+                viewing_saved: self.attention.viewing_saved,
                 uid,
                 ..Default::default()
             };
@@ -430,6 +454,7 @@ impl Inbox {
             }
         }
         self.persist_settings(cx);
+        self.history.remeasure();
         // Discard a walk using the old account list. Reclassify unread feed posts.
         self.attention.active = None;
         for c in &self.chats {
@@ -507,12 +532,14 @@ impl Inbox {
             return;
         }
         for c in &self.chats {
-            if !c.muted
+            let saved = self.attention.viewing_saved;
+            if (!c.muted || saved)
                 && change.affects(&c.id)
                 && let Some(p) = self.attention.index.get_mut(&c.id)
-                && !p.pending.is_empty()
+                && !p.items(saved).is_empty()
             {
-                for hit in p.pending.values_mut() {
+                let items = if saved { &mut p.saved } else { &mut p.pending };
+                for hit in items.values_mut() {
                     hit.summary.clear();
                 }
                 self.attention.dirty_summaries.insert(c.id.clone());
@@ -532,7 +559,7 @@ impl Inbox {
         let mut batches = Vec::new();
         for id in std::mem::take(&mut self.attention.dirty_summaries) {
             let ids = self.attention.index[&id]
-                .pending
+                .items(self.attention.viewing_saved)
                 .keys()
                 .copied()
                 .collect::<Vec<_>>();
@@ -569,6 +596,10 @@ impl Inbox {
                                             author,
                                             excerpt,
                                         } => {
+                                            if let Some(hit) = p.saved.get_mut(&key) {
+                                                hit.summary.clone_from(&excerpt);
+                                                hit.author.clone_from(&author);
+                                            }
                                             if let Some(hit) = p.pending.get_mut(&key) {
                                                 hit.summary = excerpt;
                                                 hit.author = author;
@@ -576,6 +607,7 @@ impl Inbox {
                                         }
                                         crate::rpc::Summary::Deleted(key) => {
                                             changed |= p.pending.remove(&key).is_some();
+                                            changed |= p.saved.remove(&key).is_some();
                                         }
                                     }
                                 }
@@ -646,14 +678,95 @@ impl Inbox {
         cx.notify();
     }
 
+    pub(super) fn can_save_message(&self) -> bool {
+        matches!(self.status, Status::Preview)
+            || (!self.attention.uid.is_empty() && !matches!(self.status, Status::Loading))
+    }
+
+    pub(super) fn toggle_saved(&mut self, id: &str, key: u32, cx: &mut Context<Self>) {
+        if self.attention.uid.is_empty() && !matches!(self.status, Status::Preview) {
+            return;
+        }
+        let removing = self.attention.is_saved(id, key);
+        if removing {
+            self.attention.index.get_mut(id).unwrap().saved.remove(&key);
+        } else {
+            let hit = if self.panel_is(PanelKind::Attention) {
+                let Some(hit) = self
+                    .attention
+                    .index
+                    .get(id)
+                    .and_then(|p| p.pending.get(&key))
+                else {
+                    return;
+                };
+                Hit {
+                    reason: Reason::Saved,
+                    ..hit.clone()
+                }
+            } else {
+                let Some(msg) = self
+                    .chat(id)
+                    .and_then(|c| c.messages.iter().find(|m| m.id == key && m.can_react()))
+                else {
+                    return;
+                };
+                Hit {
+                    reason: Reason::Saved,
+                    time: msg.timestamp,
+                    author: msg.author.clone(),
+                    summary: crate::actions::attention_preview(&msg.body),
+                }
+            };
+            self.attention
+                .index
+                .entry(id.into())
+                .or_default()
+                .saved
+                .insert(key, hit);
+        }
+        self.attention.save();
+        if !self.panel_is(PanelKind::Attention) {
+            self.flash_action(
+                if self.attention.read_only || self.attention.save_failed {
+                    "TEMPORARY ONLY"
+                } else if removing {
+                    "REMOVED"
+                } else {
+                    "SAVED"
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn show_attention(&mut self, saved: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.attention.viewing_saved != saved {
+            let state = &mut self.attention;
+            state.close_summaries();
+            state.viewing_saved = saved;
+            std::mem::swap(&mut state.selected, &mut state.other_selection);
+            state.visible_selection.set(None);
+            if self.panel_is(PanelKind::Attention) {
+                self.resume_attention();
+                self.focus.focus(w, cx);
+                self.load_summaries(cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.show_panel(PanelKind::Attention, w, cx);
+    }
+
     pub(super) fn attention_items(&self) -> Vec<AttentionItem> {
         let mut items = Vec::new();
         for chat in &self.chats {
-            if chat.muted {
+            if chat.muted && !self.attention.viewing_saved {
                 continue;
             }
             if let Some(p) = self.attention.index.get(&chat.id) {
-                for (&key, hit) in &p.pending {
+                for (&key, hit) in p.items(self.attention.viewing_saved) {
                     items.push((
                         std::cmp::Reverse(hit.time),
                         chat.id.clone(),
@@ -688,6 +801,10 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if key == "v" {
+            self.show_attention(!self.attention.viewing_saved, window, cx);
+            return true;
+        }
         let items = self.attention_items();
         let Some(current) = self.attention_selected_index(&items) else {
             return false;
@@ -696,15 +813,15 @@ impl Inbox {
         match key {
             // Scrolling with the mouse can leave the keyboard selection offscreen.
             // Reveal it before acting, even when a new hit moved it out of view.
-            "enter" | "d" if self.attention.visible_selection.get() != Some(current) => {
+            "enter" | "d" | "s" if self.attention.visible_selection.get() != Some(current) => {
                 self.attention
                     .scroll
                     .scroll_to_item(current, ScrollStrategy::Nearest);
                 cx.notify();
                 true
             }
-            "up" | "down" => {
-                let next = if key == "up" {
+            "up" | "down" | "j" | "k" => {
+                let next = if matches!(key, "up" | "k") {
                     (current + len - 1) % len
                 } else {
                     (current + 1) % len
@@ -721,7 +838,12 @@ impl Inbox {
                 self.show_hit(id.clone(), *msg, window, cx);
                 true
             }
-            "d" => {
+            "s" => {
+                let (_, id, msg, _) = &items[current];
+                self.toggle_saved(id, *msg, cx);
+                true
+            }
+            "d" if !self.attention.viewing_saved => {
                 let (_, id, msg, _) = &items[current];
                 self.dismiss_attention(id, *msg, cx);
                 true
@@ -748,9 +870,16 @@ impl Inbox {
         let (_, id, key, name) = item;
         let key = *key;
         let name = name.as_str();
-        let hit = self.attention.index.get(id)?.pending.get(&key)?;
+        let saved = self.attention.is_saved(id, key);
+        let hit = self
+            .attention
+            .index
+            .get(id)?
+            .items(self.attention.viewing_saved)
+            .get(&key)?;
         let theme = cx.theme();
         let (reason, detail, color) = match hit.reason {
+            Reason::Saved => ("SAVED", "Saved for later", theme.info),
             Reason::Mention => ("MENTION", "Mention", theme.info),
             Reason::Reply => ("REPLY", "Reply to you", theme.green),
             Reason::Feed => ("FEED", "Person in a quiet feed", theme.muted_foreground),
@@ -796,6 +925,7 @@ impl Inbox {
             preview.clone()
         };
         let open = item.clone();
+        let mark = id.to_owned();
         let done = id.to_owned();
         let heading = div()
             .flex()
@@ -920,17 +1050,43 @@ impl Inbox {
                 .when(!selected, |row| row.hover(|s| s.bg(theme.list_hover)))
                 .child(content)
                 .child(
-                    Button::new(SharedString::from(format!("done-{id}-{key}")))
+                    Button::new(SharedString::from(format!("save-{id}-{key}")))
                         .xsmall()
                         .ghost()
-                        .icon(IconName::Check)
-                        .accessibility_label("Done")
-                        .tooltip("Done · D · Dismiss without marking the chat read")
+                        .icon(if saved {
+                            IconName::StarFill
+                        } else {
+                            IconName::Star
+                        })
+                        .accessibility_label(if saved {
+                            "Remove from saved"
+                        } else {
+                            "Save for later"
+                        })
+                        .tooltip(if saved {
+                            "Remove from saved · S"
+                        } else {
+                            "Save for later · S"
+                        })
                         .on_click(cx.listener(move |s, _, w, cx| {
-                            s.dismiss_attention(&done, key, cx);
+                            s.toggle_saved(&mark, key, cx);
                             s.focus.focus(w, cx);
                         })),
-                ),
+                )
+                .when(!self.attention.viewing_saved, |row| {
+                    row.child(
+                        Button::new(SharedString::from(format!("done-{id}-{key}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Check)
+                            .accessibility_label("Done")
+                            .tooltip("Done · D · Dismiss without marking the chat read")
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.dismiss_attention(&done, key, cx);
+                                s.focus.focus(w, cx);
+                            })),
+                    )
+                }),
         )
     }
 
@@ -960,16 +1116,16 @@ impl Inbox {
             self.attention.selected = None;
         }
         let state = &self.attention;
+        let saved = state.viewing_saved;
         let muted = cx.theme().muted_foreground;
         let mut body = div().flex_1().min_h_0().flex().flex_col().when(
             !self.settings.keybind_bar && !items.is_empty() && self.focus.is_focused(window),
             |body| {
-                body.child(
-                    metadata(cx)
-                        .px_3()
-                        .py_1()
-                        .child("↑↓ Move   Enter Open   D Done"),
-                )
+                body.child(metadata(cx).px_3().py_1().child(if saved {
+                    "↑↓ Move   Enter Open   S Remove"
+                } else {
+                    "↑↓ Move   Enter Open   S Save   D Done"
+                }))
             },
         );
         if state.read_only || state.save_failed {
@@ -978,17 +1134,24 @@ impl Inbox {
                     .px_3()
                     .py_1()
                     .text_color(cx.theme().danger)
-                    .child("Could not save Needs me. Changes are temporary."),
+                    .child("Could not save activity. Changes are temporary."),
             );
         }
+        let empty = if saved {
+            "No saved messages. Use Save for later in message actions or press S in Needs me."
+        } else {
+            "All caught up"
+        };
         let status = if matches!(self.status, Status::Preview) {
-            items.is_empty().then_some("All caught up")
+            items.is_empty().then_some(empty)
         } else if self.chats.is_empty() {
             self.notice(None)
         } else if self.inbox_offline {
             Some("Offline · Showing saved activity")
         } else if state.uid.is_empty() {
             Some("Waiting for account details")
+        } else if saved {
+            items.is_empty().then_some(empty)
         } else if state.active.is_some() {
             Some("Checking unread messages…")
         } else if self
@@ -1005,16 +1168,55 @@ impl Inbox {
         if let Some(text) = status {
             body = body.child(div().px_3().py_2().text_sm().text_color(muted).child(text));
         }
-        let header = self.panel_rail(
-            "attention-header",
-            &format!("Needs me · {}", items.len()),
-            window,
-            cx,
-        );
+        let title = if saved { "Saved" } else { "Needs me" };
+        let other = if saved {
+            format!("Needs me · {}", state.count(&self.chats))
+        } else {
+            format!("Saved · {}", state.saved_count(&self.chats))
+        };
+        let header = self
+            .panel_rail(
+                "attention-header",
+                &format!("{title} · {}", items.len()),
+                window,
+                cx,
+            )
+            .child(
+                Button::new("switch-attention")
+                    .xsmall()
+                    .ghost()
+                    .label(other)
+                    .tooltip("Switch between Needs me and Saved · V")
+                    .on_click(cx.listener(move |s, _, w, cx| s.show_attention(!saved, w, cx))),
+            );
         let shell = div().flex_1().min_w_0().flex().flex_col().child(header);
         if items.is_empty() {
             return shell.child(body);
         }
+        let context = selected.and_then(|i| {
+            let (_, id, key, name) = &items[i];
+            let hit = state.index.get(id)?.items(saved).get(key)?;
+            let (sender, text) = if hit.summary.is_empty() {
+                (name.clone(), format!("Message #{key} · Open for context"))
+            } else {
+                (format!("{} · {name}", hit.author), hit.summary.clone())
+            };
+            Some(
+                div()
+                    .id(SharedString::from(format!("attention-context-{id}-{key}")))
+                    .test_support()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .px_3()
+                    .py_2()
+                    .h(rems(5.5))
+                    .flex_shrink_0()
+                    .max_h(relative(0.32))
+                    .overflow_y_scroll()
+                    .child(metadata(cx).truncate().child(sender))
+                    .child(div().text_sm().child(text)),
+            )
+        });
         shell.child(
             body.child(
                 uniform_list(
@@ -1040,7 +1242,8 @@ impl Inbox {
                 .track_scroll(&state.scroll)
                 .flex_1()
                 .min_h_0(),
-            ),
+            )
+            .children(context),
         )
     }
 }

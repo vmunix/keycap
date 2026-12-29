@@ -1232,6 +1232,10 @@ mod tests {
                 };
                 inbox.settings.github = true;
                 inbox.settings.repository = repo.into();
+                inbox.settings.bots.insert("maya".into());
+                inbox
+                    .settings
+                    .update_channel("api", |c| c.compact_bots = true);
                 inbox.settings.sidebar_width_rem = 19.25;
                 inbox.detail.members_loaded.insert("api".into());
                 inbox.detail.open = true;
@@ -1284,8 +1288,10 @@ mod tests {
                     );
                 }
             });
+            assert!(w.try_find("compact-post").is_some());
             w.click(("preview-once", 1usize), cx);
             w.render_frame(cx);
+            assert!(w.try_find("collapse-bot").is_some());
             let first = ("message", 1usize);
             assert!(w.try_find(("preview-once", 1usize)).is_none());
             assert!(w.within(first).try_find(("media", 0usize)).is_none());
