@@ -864,7 +864,8 @@ fn action_strip_aligns_with_text_below_the_timestamp(cx: &mut TestAppContext) {
             let wrapped = w.find(("part", 0usize)).bounds();
             let strip = w.find("message-strip").bounds();
             assert!(wrapped.size.height > strip.size.height);
-            assert_eq!(strip.top(), wrapped.top());
+            let first_line = wrapped.top() + part.size.height / 2.;
+            assert!((strip.center().y - first_line).abs() <= px(1.));
             assert!(strip.left() > wrapped.right());
         })
         .unwrap();

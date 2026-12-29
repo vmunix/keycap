@@ -765,15 +765,15 @@ impl Inbox {
         // Reserve the same space beside the text through hover and local echo
         // confirmation. Gallery actions belong to the individual photos.
         let strip_height =
-            (self.has_composer() && !gallery && (local.is_some() || msg.can_react()))
-                .then_some(rems(if compact { 1.5 } else { 1.625 }));
+            (self.has_composer() && !gallery).then_some(rems(if compact { 1.5 } else { 1.625 }));
+        let line_height = rems(1.25);
         let mut gutter = if grouped {
             div()
                 .id("message-time")
                 .test_support()
                 .w(size)
                 .flex_shrink_0()
-                .h(strip_height.unwrap_or(rems(1.25)))
+                .h(strip_height.unwrap_or(line_height))
                 .flex()
                 .items_center()
                 .justify_end()
@@ -797,7 +797,7 @@ impl Inbox {
                 .flex_shrink_0()
                 .w(rems(if icons_only { 5. } else { 8. }))
                 .h(height)
-                .when(local.is_none(), |slot| {
+                .when(local.is_none() && msg.can_react(), |slot| {
                     slot.when(!is_cursor, |slot| {
                         slot.invisible().group_hover("message-row", |s| s.visible())
                     })
@@ -978,9 +978,11 @@ impl Inbox {
                             .test_support()
                             .min_w_0()
                             .flex_1()
-                            .flex()
-                            .flex_col()
-                            .justify_center()
+                            // Keep the first line centered on the controls even
+                            // when more lines follow it.
+                            .when_some(strip_height, |text, height| {
+                                text.pt((height - line_height) / 2.)
+                            })
                             .child(self.message_content(chat, msg, cx)),
                     )
                     .children(actions.take()),
