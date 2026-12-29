@@ -811,6 +811,67 @@ fn picker_shrinks_for_one_result_and_expands_on_clear(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn action_strip_aligns_with_text_below_the_timestamp(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    for (width, compact, font_size) in [
+        (940., false, 14),
+        (720., false, 14),
+        (940., true, 12),
+        (720., true, 22),
+    ] {
+        cx.simulate_window_resize(window.into(), size(px(width), px(520.)));
+        cx.update_window(window.into(), |_, w, cx| {
+            view.update(cx, |s, cx| {
+                s.settings.compact = compact;
+                s.settings.font_size = font_size;
+                s.settings.sidebar_width_rem = 17.;
+                s.chats[0].messages[0].body = "Short message".into();
+                s.history.remeasure();
+                cx.notify();
+            });
+            w.hover("composer", cx);
+            let time = w.find("message-time").bounds();
+            let text = w.find("reaction-target").bounds();
+            assert!(!w.find("message-strip").visible());
+            w.hover("reaction-target", cx);
+            assert_eq!(time, w.find("message-time").bounds());
+            assert_eq!(text, w.find("reaction-target").bounds());
+            let strip = w.find("message-strip").bounds();
+            let reply = w.find("message-reply").bounds();
+            let react = w.find("message-react").bounds();
+            let more = w.find("message-actions").bounds();
+            assert_eq!(strip.right(), time.right());
+            assert!(strip.top() >= time.bottom());
+            assert!(strip.left() > text.right());
+            let part = w.find(("part", 0usize)).bounds();
+            assert!((strip.center().y - part.center().y).abs() <= px(1.));
+            assert_eq!(strip.size.height, px(if compact { 24. } else { 26. }));
+            assert!(reply.right() < react.left() && react.right() < more.left());
+            assert!(more.right() <= strip.right());
+            if width == 720. {
+                assert!((reply.size.width - react.size.width).abs() <= px(1.));
+            } else {
+                assert!(reply.size.width > react.size.width * 2.);
+            }
+            view.update(cx, |s, cx| {
+                s.chats[0].messages[0].body =
+                    "A longer message that wraps over several lines. ".repeat(4);
+                s.history.remeasure();
+                cx.notify();
+            });
+            w.hover("reaction-target", cx);
+            let wrapped = w.find(("part", 0usize)).bounds();
+            let strip = w.find("message-strip").bounds();
+            assert!(wrapped.size.height > strip.size.height);
+            assert_eq!(strip.top(), wrapped.top());
+            assert!(strip.left() > wrapped.right());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn hover_actions_target_individual_grouped_messages_without_moving_them(cx: &mut TestAppContext) {
     cx.update(init);
     let (window, view) = fixture(cx);
@@ -840,6 +901,10 @@ fn hover_actions_target_individual_grouped_messages_without_moving_them(cx: &mut
         let after_reply = w.find(second).bounds();
         w.within(second).hover("reaction-target", cx);
         assert!(!w.within(first).find("message-reply").visible());
+        let grouped = w.within(second);
+        let part = grouped.find(("part", 0usize)).bounds();
+        let strip = grouped.find("message-strip").bounds();
+        assert!((strip.center().y - part.center().y).abs() <= px(1.));
         assert_eq!(w.find(second).bounds(), after_reply);
         assert_eq!(before.size, after_reply.size);
         w.within(second).click("message-reply", cx);

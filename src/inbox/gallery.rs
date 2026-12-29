@@ -222,8 +222,8 @@ impl Inbox {
                     .absolute()
                     .top_1()
                     .right_1()
-                    .bg(cx.theme().background)
-                    .rounded_md()
+                    .w_16()
+                    .h_6()
                     // Don't also open the photo beneath the strip.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(self.timeline.cursor != Some(msg.id), |el| {

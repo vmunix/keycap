@@ -781,34 +781,33 @@ impl Inbox {
         } else {
             div().w(size).flex_shrink_0().into_any_element()
         };
-        // Keep the same space through hover and local echo confirmation. Use
-        // the sender line when available so long messages keep their full width.
-        // Galleries with a sender line keep timestamps aligned. Their actions
-        // belong to each tile, never to the whole row.
-        let mut actions = (self.has_composer() && (!gallery || !grouped)).then(|| {
-            div()
-                .flex()
-                .justify_end()
-                .flex_shrink_0()
-                .min_h_5()
-                .when(icons_only, |slot| slot.w_16())
-                .when(!icons_only, |slot| slot.w_24())
-                .when(!gallery && local.is_none() && msg.can_react(), |slot| {
-                    slot.when(!is_cursor, |slot| {
-                        slot.invisible().group_hover("message-row", |s| s.visible())
+        // Reserve the same space beside the text through hover and local echo
+        // confirmation. Gallery actions belong to the individual photos.
+        let mut actions = (self.has_composer() && !gallery && (local.is_some() || msg.can_react()))
+            .then(|| {
+                div()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .flex_shrink_0()
+                    .w(rems(if icons_only { 5. } else { 8. }))
+                    .h(rems(if compact { 1.5 } else { 1.625 }))
+                    .when(local.is_none(), |slot| {
+                        slot.when(!is_cursor, |slot| {
+                            slot.invisible().group_hover("message-row", |s| s.visible())
+                        })
+                        .child(self.message_actions(chat, msg, icons_only, cx))
                     })
-                    .child(self.message_actions(chat, msg, icons_only, cx))
-                })
-                .when(local.is_some_and(|row| row.slow()), |slot| {
-                    slot.child(
-                        div()
-                            .id("sending")
-                            .test_support()
-                            .aria_label("Sending…")
-                            .child(gpui_kit::component::spinner::Spinner::new().xsmall()),
-                    )
-                })
-        });
+                    .when(local.is_some_and(|row| row.slow()), |slot| {
+                        slot.child(
+                            div()
+                                .id("sending")
+                                .test_support()
+                                .aria_label("Sending…")
+                                .child(gpui_kit::component::spinner::Spinner::new().xsmall()),
+                        )
+                    })
+            });
         let mut body = div().min_w_0().flex_1();
         if !gallery {
             body = body.children(self.reaction_highlight(chat, msg, cx));
@@ -885,8 +884,13 @@ impl Inbox {
                         ))
                     })
                     .child(div().flex_1())
-                    .child(super::metadata(cx).flex_shrink_0().child(msg.time.clone()))
-                    .children(actions.take()),
+                    .child(
+                        super::metadata(cx)
+                            .id("message-time")
+                            .test_support()
+                            .flex_shrink_0()
+                            .child(msg.time.clone()),
+                    ),
             );
         }
         if let Some(quote) = &msg.meta.quote {
@@ -960,10 +964,21 @@ impl Inbox {
         } else {
             body.child(
                 div()
-                    .id("reaction-target")
-                    .when(msg.can_react() && self.has_composer(), react)
-                    .test_support()
-                    .child(self.message_content(chat, msg, cx)),
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("reaction-target")
+                            .when(msg.can_react() && self.has_composer(), react)
+                            .test_support()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .child(self.message_content(chat, msg, cx)),
+                    )
+                    .children(actions.take()),
             )
             .child(self.media_row(chat, msg, cx))
             .children(self.message_footer(chat, msg, cx))
@@ -1046,6 +1061,7 @@ impl Inbox {
                     .when(is_target, |row| row.bg(theme.primary.opacity(0.07)))
                     .flex()
                     .items_start()
+                    .when(folded, |row| row.items_center())
                     .gap(px(if compact { 8. } else { 12. }))
                     .rounded(theme.radius)
                     .px_1()
