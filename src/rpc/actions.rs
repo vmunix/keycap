@@ -23,8 +23,21 @@ struct QuotedMessage {
 }
 
 pub(super) fn meta(valid: &Valid) -> Meta {
-    if valid.client_header.ephemeral.is_some() || valid.sender_device_revoked_at.is_some() {
+    if valid.sender_device_revoked_at.is_some() {
         return Meta::default();
+    }
+    let header = &valid.client_header;
+    let outbox = header
+        .outbox
+        .as_deref()
+        .and_then(|id| id.as_slice().try_into().ok());
+    if header.ephemeral.is_some() {
+        // A conversation policy can make our own send ephemeral. Match its
+        // echo even when the receipt was lost, without exposing its content.
+        return Meta {
+            outbox,
+            ..Meta::default()
+        };
     }
     let text = valid.message_body.kind == 1;
     let reply_to = valid.message_body.text.as_ref().and_then(|t| t.reply_to);
@@ -69,12 +82,8 @@ pub(super) fn meta(valid: &Valid) -> Meta {
                 .sender
                 .as_ref()
         });
-    let header = &valid.client_header;
     Meta {
-        outbox: header
-            .outbox
-            .as_deref()
-            .and_then(|id| id.as_slice().try_into().ok()),
+        outbox,
         mentions: valid.at_mentions.iter().map(|uid| uid.to_vec()).collect(),
         reply_uid: reply_uid.map(|uid| uid.to_vec()),
         // A human can also address a bot. Only a matching sender is a bot.
