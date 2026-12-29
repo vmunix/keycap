@@ -904,6 +904,8 @@ fn hover_actions_target_individual_grouped_messages_without_moving_them(cx: &mut
         let grouped = w.within(second);
         let part = grouped.find(("part", 0usize)).bounds();
         let strip = grouped.find("message-strip").bounds();
+        let time = grouped.find("message-time").bounds();
+        assert_eq!(time.center().y, strip.center().y);
         assert!((strip.center().y - part.center().y).abs() <= px(1.));
         assert_eq!(w.find(second).bounds(), after_reply);
         assert_eq!(before.size, after_reply.size);

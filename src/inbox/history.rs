@@ -762,12 +762,20 @@ impl Inbox {
             && chat.messages[range.clone()]
                 .iter()
                 .any(|m| self.timeline.cursor == Some(m.id));
+        // Reserve the same space beside the text through hover and local echo
+        // confirmation. Gallery actions belong to the individual photos.
+        let strip_height =
+            (self.has_composer() && !gallery && (local.is_some() || msg.can_react()))
+                .then_some(rems(if compact { 1.5 } else { 1.625 }));
         let mut gutter = if grouped {
             div()
+                .id("message-time")
+                .test_support()
                 .w(size)
                 .flex_shrink_0()
-                .pt(px(2.))
+                .h(strip_height.unwrap_or(rems(1.25)))
                 .flex()
+                .items_center()
                 .justify_end()
                 .when(!is_cursor, |el| {
                     el.opacity(0.).group_hover("message-row", |s| s.opacity(1.))
@@ -781,33 +789,30 @@ impl Inbox {
         } else {
             div().w(size).flex_shrink_0().into_any_element()
         };
-        // Reserve the same space beside the text through hover and local echo
-        // confirmation. Gallery actions belong to the individual photos.
-        let mut actions = (self.has_composer() && !gallery && (local.is_some() || msg.can_react()))
-            .then(|| {
-                div()
-                    .flex()
-                    .justify_end()
-                    .items_center()
-                    .flex_shrink_0()
-                    .w(rems(if icons_only { 5. } else { 8. }))
-                    .h(rems(if compact { 1.5 } else { 1.625 }))
-                    .when(local.is_none(), |slot| {
-                        slot.when(!is_cursor, |slot| {
-                            slot.invisible().group_hover("message-row", |s| s.visible())
-                        })
-                        .child(self.message_actions(chat, msg, icons_only, cx))
+        let mut actions = strip_height.map(|height| {
+            div()
+                .flex()
+                .justify_end()
+                .items_center()
+                .flex_shrink_0()
+                .w(rems(if icons_only { 5. } else { 8. }))
+                .h(height)
+                .when(local.is_none(), |slot| {
+                    slot.when(!is_cursor, |slot| {
+                        slot.invisible().group_hover("message-row", |s| s.visible())
                     })
-                    .when(local.is_some_and(|row| row.slow()), |slot| {
-                        slot.child(
-                            div()
-                                .id("sending")
-                                .test_support()
-                                .aria_label("Sending…")
-                                .child(gpui_kit::component::spinner::Spinner::new().xsmall()),
-                        )
-                    })
-            });
+                    .child(self.message_actions(chat, msg, icons_only, cx))
+                })
+                .when(local.is_some_and(|row| row.slow()), |slot| {
+                    slot.child(
+                        div()
+                            .id("sending")
+                            .test_support()
+                            .aria_label("Sending…")
+                            .child(gpui_kit::component::spinner::Spinner::new().xsmall()),
+                    )
+                })
+        });
         let mut body = div().min_w_0().flex_1();
         if !gallery {
             body = body.children(self.reaction_highlight(chat, msg, cx));
