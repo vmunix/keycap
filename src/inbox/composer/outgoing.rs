@@ -69,33 +69,54 @@ impl Draft {
         let now = jiff::Timestamp::now();
         let local = now.to_zoned_datetime(jiff::tz::TimeZone::system());
         let reply = self.target.take();
-        // Confirmed posts precede failed drafts. Keep the same order while
-        // we wait for the receipt, so a new send won't swap places on echo.
-        let slot = self
-            .outgoing
-            .partition_point(|row| !matches!(row.state, State::Failed(_)));
-        self.outgoing.insert(
-            slot,
-            Outgoing {
-                token,
-                message: Message {
-                    author: author.unwrap_or("You").into(),
-                    body: body.clone(),
-                    timestamp: now.as_millisecond(),
-                    day: local.strftime("%a, %b %d, %Y").to_string(),
-                    time: local.strftime("%H:%M").to_string(),
-                    meta: crate::actions::Meta {
-                        quote: reply.as_ref().map(|target| target.label.clone()),
-                        ..Default::default()
-                    },
+        self.outgoing.push(Outgoing {
+            token,
+            message: Message {
+                author: author.unwrap_or("You").into(),
+                body: body.clone(),
+                timestamp: now.as_millisecond(),
+                day: local.strftime("%a, %b %d, %Y").to_string(),
+                time: local.strftime("%H:%M").to_string(),
+                meta: crate::actions::Meta {
+                    quote: reply.as_ref().map(|target| target.label.clone()),
                     ..Default::default()
                 },
-                reply,
-                state: State::Sending { _delay: delay },
+                ..Default::default()
             },
-        );
+            reply,
+            state: State::Sending { _delay: delay },
+        });
         self.replace("", window, cx);
         Some(token)
+    }
+
+    // New and accepted sends belong in the timeline. Failed drafts stay
+    // next to the composer so even a long failure cannot bury the next send.
+    pub(in crate::inbox) fn timeline_rows(&self) -> impl Iterator<Item = &Outgoing> {
+        self.outgoing
+            .iter()
+            .filter(|row| !matches!(row.state, State::Failed(_)))
+    }
+
+    pub(super) fn failed_rows(
+        &self,
+        chat: &Conversation,
+        cx: &Context<Inbox>,
+    ) -> Option<AnyElement> {
+        self.failed_text()?;
+        Some(
+            div()
+                .id("failed-sends")
+                .test_support()
+                .max_h(rems(7.))
+                .overflow_y_scroll()
+                .children(
+                    self.outgoing
+                        .iter()
+                        .filter_map(|row| row.failure(chat, self, cx)),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(in crate::inbox) fn has_outgoing(&self) -> bool {
@@ -191,7 +212,12 @@ impl Outgoing {
         SharedString::from(format!("outgoing-{}", hex::encode(self.token))).into()
     }
 
-    pub fn failure(&self, chat: &Conversation, draft: &Draft, cx: &Context<Inbox>) -> Option<Div> {
+    fn failure(
+        &self,
+        chat: &Conversation,
+        draft: &Draft,
+        cx: &Context<Inbox>,
+    ) -> Option<AnyElement> {
         let State::Failed(reason) = self.state else {
             return None;
         };
@@ -200,12 +226,20 @@ impl Outgoing {
         let token = self.token;
         Some(
             div()
+                .id(self.element_id())
                 .flex()
                 .items_center()
                 .gap_2()
                 .text_xs()
                 .text_color(cx.theme().danger)
-                .child(div().min_w_0().flex_1().child(reason))
+                .child(
+                    div().min_w_0().flex_1().child(reason).child(
+                        div()
+                            .truncate()
+                            .text_color(cx.theme().foreground)
+                            .child(crate::actions::attention_preview(&self.message.body)),
+                    ),
+                )
                 .child(
                     Button::new("restore-text")
                         .ghost()
@@ -223,7 +257,8 @@ impl Outgoing {
                                 cx.notify();
                             }
                         })),
-                ),
+                )
+                .into_any_element(),
         )
     }
 }
@@ -513,30 +548,58 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_new_send_stays_above_failed_drafts(cx: &mut TestAppContext) {
+    fn a_failed_draft_does_not_cover_the_next_send(cx: &mut TestAppContext) {
         cx.update(init);
-        cx.open_window(size(px(940.), px(620.)), |w, cx| {
+        let mut entity = None;
+        let handle = cx.open_window(size(px(800.), px(440.)), |w, cx| {
             let view = cx.new(|cx| {
                 let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.backend = Some(Backend("unused".into()));
+                s.selected = Some("api".into());
+                s.history.reset(5);
+                s.status = Status::Ready {
+                    thread_offline: false,
+                };
                 s.draft("api", w, cx);
                 let d = s.drafts.get_mut("api").unwrap();
-                for n in 1..=2 {
+                for n in 1..=3 {
                     let request = Request::Send {
                         id: "api".into(),
-                        body: n.to_string(),
+                        body: if n == 1 {
+                            "first\n".repeat(100)
+                        } else {
+                            n.to_string()
+                        },
                         outbox: [n; 8],
                     };
                     d.begin_text(&request, Some("you"), w, cx);
-                    if n == 1 {
+                    if n < 3 {
                         d.finish_text([n; 8], Err("Offline"));
                     }
                 }
-                assert_eq!(d.outgoing[0].message.body, "2");
-                assert_eq!(d.outgoing[1].message.body, "1");
+                assert_eq!(d.timeline_rows().count(), 1);
+                assert_eq!(d.timeline_rows().next().unwrap().message.body, "3");
+
+                assert_eq!(d.failed_text(), Some("Offline"));
                 s
             });
+            entity = Some(view.clone());
             Root::new(view, w, cx)
         });
+        let view = entity.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let d = &view.read(cx).drafts["api"];
+            assert!(w.find(d.outgoing[2].element_id()).visible());
+            assert!(w.find("failed-sends").bounds().size.height <= px(112.));
+            w.within(d.outgoing[0].element_id())
+                .click("restore-text", cx);
+            assert_eq!(
+                view.read(cx).drafts["api"].input.read(cx).value().as_ref(),
+                "first\n".repeat(100)
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

@@ -209,7 +209,7 @@ impl Inbox {
             let top = self.history.logical_scroll_top();
             top.item_ix
                 .checked_sub(chat.messages.len())
-                .and_then(|i| self.drafts.get(id)?.outgoing.get(i))
+                .and_then(|i| self.drafts.get(id)?.timeline_rows().nth(i))
                 .map(|row| (row.anchor(), top.offset_in_item))
         } else {
             None
@@ -288,12 +288,14 @@ impl Inbox {
         self.timeline.next = page.next;
         self.reconcile_outgoing();
         let chat = &self.chats[index];
-        let local = self
-            .drafts
-            .get(&chat.id)
-            .map_or(&[][..], |d| d.outgoing.as_slice());
+        let local = || {
+            self.drafts
+                .get(&chat.id)
+                .into_iter()
+                .flat_map(Draft::timeline_rows)
+        };
         if !adding {
-            self.history.reset(chat.messages.len() + local.len());
+            self.history.reset(chat.messages.len() + local().count());
         }
         if let Some(i) = jump {
             self.history.scroll_to(ListOffset {
@@ -301,8 +303,7 @@ impl Inbox {
                 offset_in_item: px(0.),
             });
         } else if let Some(((token, receipt), offset_in_item)) = local_anchor
-            && let Some(item_ix) = local
-                .iter()
+            && let Some(item_ix) = local()
                 .position(|row| row.anchor().0 == token)
                 .map(|i| chat.messages.len() + i)
                 .or_else(|| {
@@ -654,7 +655,11 @@ impl Inbox {
         cx: &Context<Self>,
     ) -> AnyElement {
         let draft = self.drafts.get(&chat.id);
-        let outgoing = |i: usize| draft?.outgoing.get(i.checked_sub(chat.messages.len())?);
+        let outgoing = |i: usize| {
+            draft?
+                .timeline_rows()
+                .nth(i.checked_sub(chat.messages.len())?)
+        };
         let at = |i| {
             chat.messages
                 .get(i)
@@ -826,7 +831,6 @@ impl Inbox {
             )
             .child(self.media_row(chat, msg, cx))
             .children(self.message_footer(chat, msg, cx))
-            .children(local.and_then(|row| row.failure(chat, draft?, cx)))
         };
         let row_id = local.map_or_else(
             || ElementId::from(("message", msg.id as usize)),
@@ -1004,7 +1008,7 @@ impl Inbox {
         let local = self
             .drafts
             .get(&chat.id)
-            .map_or(0, |draft| draft.outgoing.len());
+            .map_or(0, |draft| draft.timeline_rows().count());
         let count = self.history.item_count();
         if count >= confirmed && count != confirmed + local {
             self.history.splice(confirmed..count, local);

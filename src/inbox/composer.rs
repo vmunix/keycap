@@ -32,7 +32,7 @@ pub(super) struct Draft {
     completion: Option<emoji::Completion>,
     enter_sends: bool,
     pub(super) sending: Option<Sending>,
-    pub(super) outgoing: Vec<outgoing::Outgoing>,
+    outgoing: Vec<outgoing::Outgoing>,
     pub(super) target: Option<Target>,
     failure: Option<&'static str>,
     action_failure: Option<&'static str>,
@@ -500,6 +500,7 @@ impl Inbox {
             .disabled(!self.can_send(&id, draft))
             .on_click(cx.listener(move |inbox, _, window, cx| inbox.send(&id, window, cx)));
         let mut banners: Vec<AnyElement> = Vec::new();
+        banners.extend(draft.failed_rows(chat, cx));
         if let Some(tray) = self.file_tray(chat, draft, cx) {
             banners.push(tray.into_any_element());
         }

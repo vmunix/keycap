@@ -1410,7 +1410,11 @@ impl Inbox {
             Status::Loading => Some("Loading messages…"),
             Status::Failed(reason) => Some(reason),
             _ if chat.is_some_and(|c| {
-                c.messages.is_empty() && !self.drafts.get(&c.id).is_some_and(Draft::has_outgoing)
+                c.messages.is_empty()
+                    && self
+                        .drafts
+                        .get(&c.id)
+                        .is_none_or(|d| d.timeline_rows().next().is_none())
             }) =>
             {
                 Some("No displayable messages on this page.")
