@@ -31,10 +31,19 @@ pub(super) struct Timeline {
     pub seek: Option<Goal>,
     pub older_error: bool,
     seam: Option<(usize, Pixels)>,
+    compact_pages: usize,
+    previous_first: Option<u32>,
 }
 
 impl Timeline {
+    // Bound extra reads even when a bot has posted all day without a break.
+    pub(super) fn start_fill(&mut self) {
+        self.compact_pages = 3;
+        self.previous_first = None;
+    }
+
     pub(super) fn reset_bot_view(&mut self) {
+        self.start_fill();
         self.expanded_bots.clear();
         self.listed_bots.clear();
         self.pr_rows.clear();
@@ -147,6 +156,7 @@ impl Inbox {
             .iter()
             .find(|chat| Some(&chat.id) == self.selected.as_ref() && chat.read < chat.latest)
             .map(|chat| chat.read);
+        self.timeline.start_fill();
         self.timeline.seam = None;
         self.timeline.next = None;
         self.timeline.loading_older = false;
@@ -205,7 +215,8 @@ impl Inbox {
         });
         HistoryQuery {
             goal: through.map(Goal::Through),
-            count: if through.is_some() {
+            // A tail refresh should keep the wider window we just filled.
+            count: if through.is_some() || self.timeline.previous_first.is_some() {
                 160
             } else {
                 crate::chat::PAGE_SIZE
@@ -252,6 +263,9 @@ impl Inbox {
         };
         let seek = self.timeline.seek.take();
         let searching = matches!(seek, Some(Goal::Find(_)));
+        if seek.is_some() || page.offline {
+            self.timeline.compact_pages = 0;
+        }
         self.timeline.loading_older = false;
         if page.offline && (page.events == 0 || (!adding && !first)) {
             self.timeline.highlight = None;
@@ -273,6 +287,16 @@ impl Inbox {
         let mut jump = None;
         let mut reveal = None;
         if adding {
+            // Keep this boundary across a queued refresh. A 40-event page
+            // can contain far fewer than 40 visible messages.
+            if self
+                .settings
+                .channels
+                .get(&chat.id)
+                .is_some_and(|c| c.compact_bots)
+            {
+                self.timeline.previous_first = chat.messages.first().map(|m| m.id);
+            }
             if let Some(first) = chat.messages.first() {
                 page.messages.retain(|m| m.id < first.id);
             }
@@ -864,6 +888,62 @@ impl Inbox {
                 )
                 .into_any_element(),
         )
+    }
+
+    pub(super) fn fill_compact_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.timeline.compact_pages == 0
+            || self.timeline.loading_older
+            || self.timeline.bot_runs.is_empty()
+            || self.timeline.next.is_none()
+        {
+            return;
+        }
+        let selected = self.selected.clone();
+        let next = self.timeline.next.clone();
+        cx.on_next_frame(window, move |s, _, cx| {
+            if s.timeline.compact_pages == 0
+                || s.selected != selected
+                || s.timeline.next != next
+                || s.timeline.loading_older
+                || s.timeline.older_error
+                || !s.has_composer()
+                || s.inbox_offline
+                || !matches!(
+                    s.status,
+                    Status::Ready {
+                        thread_offline: false
+                    }
+                )
+                || s.panel.is_some()
+                || s.lightbox.is_some()
+                || !s.showing_thread(cx)
+                || s.timeline.people_only.is_some()
+                || s.timeline.bot_runs.is_empty()
+            {
+                return;
+            }
+            // Wait for the virtual list to measure the folded rows. A manual
+            // Older can also add zero rows to an already scrollable thread.
+            let swallowed = s.timeline.previous_first.is_some_and(|id| {
+                s.collapsed_run(id)
+                    && s.timeline.bot_runs[&id].start == 0
+                    && s.active_chat(cx).is_some_and(|chat| {
+                        chat.messages[0].id < id
+                            && !chat
+                                .messages
+                                .iter()
+                                .take_while(|m| m.id < id)
+                                .any(|m| s.timeline.pr_rows.contains_key(&m.id))
+                    })
+            });
+            let fits = s.history.viewport_bounds().size.height > px(0.)
+                && s.history.max_offset_for_scrollbar().y == px(0.);
+            if !fits && !swallowed {
+                s.timeline.compact_pages = 0;
+            } else if s.load_older(None, cx) {
+                s.timeline.compact_pages -= 1;
+            }
+        });
     }
 
     pub(super) fn finish_prepend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1525,6 +1605,139 @@ mod tests {
         assert!(timeline.near_top(&chat, 6));
         assert!(timeline.near_top(&chat, 9));
         assert!(!timeline.near_top(&chat, 10));
+    }
+
+    #[gpui_kit::test]
+    fn compact_history_uses_measured_room_and_a_bounded_budget(cx: &mut TestAppContext) {
+        cx.update(init);
+        for (case, fetch) in [
+            ("short", true),
+            ("scrollable", false),
+            ("absorbed", true),
+            ("unread", false),
+            ("visible older", false),
+            ("budget spent", false),
+            ("offline", false),
+            ("seek", false),
+            ("people", false),
+            ("error", false),
+            ("switched", false),
+        ] {
+            let mut entity = None;
+            let handle = cx.open_window(size(px(940.), px(620.)), |w, cx| {
+                let v = cx.new(|cx| {
+                    let mut s = Inbox::new(preview::conversations(), w, cx);
+                    s.backend = Some(crate::backend::Backend("unused".into()));
+                    s.settings.mark_read = false;
+                    s.selected = Some("api".into());
+                    s.settings.update_channel("api", |c| c.compact_bots = true);
+                    s.chats[0].messages.clear();
+                    s.chats[0].read = if case == "unread" { 100 } else { 140 };
+                    s.chats[0].latest = 140;
+                    s.reset_history(cx);
+                    let mut rows = page(101..=140);
+                    let bots =
+                        if matches!(case, "scrollable" | "absorbed" | "unread" | "visible older") {
+                            2
+                        } else {
+                            40
+                        };
+                    for m in &mut rows.messages[..bots] {
+                        m.meta.text = true;
+                        m.meta.bot = true;
+                    }
+                    rows.offline = case == "offline";
+                    s.accept_history(rows, cx);
+                    match case {
+                        "budget spent" => s.timeline.compact_pages = 0,
+                        "error" => s.timeline.older_error = true,
+                        "people" => s.toggle_people_only(cx),
+                        "absorbed" | "unread" | "visible older" | "seek" => {
+                            let mut older = page(61..=100);
+                            for m in &mut older.messages {
+                                m.meta.text = true;
+                                m.meta.bot = true;
+                            }
+                            if case == "visible older" {
+                                older.messages[0].meta.bot = false;
+                            }
+                            s.timeline.loading_older = true;
+                            if case == "seek" {
+                                s.timeline.seek = Some(Goal::Through(80));
+                            }
+                            s.accept_history(older, cx);
+                            assert_eq!(s.history_query().count, 160);
+                        }
+                        _ => (),
+                    }
+                    s
+                });
+                entity = Some(v.clone());
+                Root::new(v, w, cx)
+            });
+            let v = entity.unwrap();
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                if case == "switched" {
+                    v.update(cx, |s, _| s.selected = Some("different".into()));
+                }
+                w.simulate_next_frame(cx);
+                let s = v.read(cx);
+                assert_eq!(s.timeline.loading_older, fetch, "{case}");
+                if fetch {
+                    assert_eq!(s.timeline.compact_pages, 2);
+                    assert_eq!(s.history_query().next, s.timeline.next);
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn older_duplicate_prs_survive_a_queued_refresh(cx: &mut TestAppContext) {
+        cx.update(init);
+        for distinct in [false, true] {
+            let mut entity = None;
+            let handle = cx.open_window(size(px(940.), px(520.)), |w, cx| {
+                let v = cx.new(|cx| {
+                    let mut s = Inbox::new(preview::conversations(), w, cx);
+                    s.backend = Some(crate::backend::Backend("unused".into()));
+                    s.settings.mark_read = false;
+                    s.selected = Some("api".into());
+                    s.settings.update_channel("api", |c| c.compact_bots = true);
+                    s.chats[0].messages.clear();
+                    s.reset_history(cx);
+                    let posts = |range| {
+                        let mut rows = page(range);
+                        rows.events = 40;
+                        for m in rows.messages.iter_mut().filter(|m| m.id <= 42) {
+                            m.meta.text = true;
+                            m.meta.bot = true;
+                            let n = if distinct && m.id < 41 {2} else {1};
+                            m.body = format!("app#{n} updated by jay: New version https://github.com/team/app/pull/{n}");
+                        }
+                        rows
+                    };
+                    s.accept_history(posts(41..=65), cx);
+                    s.timeline.listed_bots.insert(41);
+                    s.timeline.loading_older = true;
+                    s.accept_history(posts(38..=40), cx);
+                    assert_eq!(s.history_query().count, 160);
+                    s.accept_history(posts(38..=66), cx);
+                    s
+                });
+                entity = Some(v.clone());
+                Root::new(v, w, cx)
+            });
+            let v = entity.unwrap();
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                assert!(v.read(cx).history.max_offset_for_scrollbar().y > px(0.));
+                w.simulate_next_frame(cx);
+                assert_eq!(v.read(cx).timeline.loading_older, !distinct);
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]

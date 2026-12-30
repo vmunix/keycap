@@ -1660,6 +1660,7 @@ impl Render for Inbox {
         let (chats, active) = self.visible(cx);
         let active = chats.get(active).copied();
         self.layout_bots(active);
+        self.fill_compact_history(window, cx);
         let (split, sidebar_width) = if self.sidebar_collapsed {
             (None, px(0.))
         } else {

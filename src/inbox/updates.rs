@@ -372,7 +372,9 @@ impl Inbox {
     }
 
     pub(super) fn older(&mut self, cx: &mut Context<Self>) {
-        self.load_older(None, cx);
+        if self.load_older(None, cx) {
+            self.timeline.start_fill();
+        }
     }
 
     pub(super) fn load_older(
