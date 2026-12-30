@@ -6,7 +6,7 @@ use crate::{
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
-        button::{Button, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonVariants},
     },
     prelude::*,
     *,
@@ -125,21 +125,45 @@ impl Inbox {
         let react = chat.id.clone();
         let more = chat.id.clone();
         let target = msg.id;
-        let button = |id| Button::new(id).ghost().xsmall().compact();
+        let theme = cx.theme();
+        let can_reply = self.can_target(&reply, Mode::Reply);
+        let button = |id| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .compact()
+                .rounded(px(0.))
+                .h_full()
+                .when(icons_only, |b| b.flex_1())
+        };
+        let divider = || div().w(px(1.)).flex_shrink_0().bg(theme.border);
         div()
+            .id("message-strip")
+            .test_support()
+            .size_full()
             .flex()
-            .flex_shrink_0()
+            .border_1()
+            .border_color(theme.input)
+            .rounded(px(2.))
+            .bg(theme.background)
             .child(
                 button("message-reply")
                     .icon(Icon::default().data(REPLY_SVG))
-                    .when(!icons_only, |b| b.label("Reply"))
+                    .when(!icons_only, |b| b.flex_1().label("Reply"))
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .foreground(Self::readable_accent(theme.primary, theme.is_dark()))
+                            .hover(theme.accent)
+                            .active(theme.list_active),
+                    )
                     .accessibility_label("Reply")
                     .tooltip("Reply · R")
-                    .disabled(!self.can_target(&reply, Mode::Reply))
+                    .disabled(!can_reply)
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.reply_to(&reply, target, w, cx);
                     })),
             )
+            .child(divider())
             .child(
                 button("message-react")
                     .icon(smile_icon())
@@ -150,6 +174,7 @@ impl Inbox {
                         s.pick_emoji(&react, Origin::Message(target, e.position()), w, cx);
                     })),
             )
+            .child(divider())
             .child(
                 button("message-actions")
                     .icon(IconName::Ellipsis)
