@@ -103,7 +103,7 @@ impl Inbox {
     }
 }
 
-pub(super) fn summary(messages: &[Message]) -> String {
+pub(super) fn pull_count(messages: &[Message]) -> usize {
     let mut pulls = HashSet::new();
     for msg in messages {
         if msg.body.contains("/pull/") {
@@ -117,15 +117,5 @@ pub(super) fn summary(messages: &[Message]) -> String {
             }
         }
     }
-    let mut label = format!("{} updates", messages.len());
-    match pulls.len() {
-        0 => {}
-        1 => label.push_str(" · 1 PR"),
-        n => label.push_str(&format!(" · {n} PRs")),
-    }
-    let last = messages.last().unwrap();
-    format!(
-        "{label} · {}",
-        crate::actions::attention_preview(&last.body)
-    )
+    pulls.len()
 }
