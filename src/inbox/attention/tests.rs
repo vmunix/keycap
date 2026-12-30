@@ -289,9 +289,15 @@ fn compact_rows_keep_done_separate_at_large_scale(cx: &mut TestAppContext) {
         w.render_frame(cx);
         w.click("kb-needs-me", cx);
         let open = w.find("open-api-5").bounds();
+        let save = w.find("save-api-5").bounds();
         let done = w.find("done-api-5").bounds();
         assert!(open.size.height <= px(56.));
-        assert!(open.right() <= done.left() && done.right() <= px(720.));
+        assert!(open.right() <= save.left() && done.right() <= px(720.));
+        assert_eq!(save.right() + px(1.), done.left());
+        assert_eq!(save.size, done.size);
+        w.click("save-api-5", cx);
+        assert_eq!(w.find("save-api-5").label(), Some("Remove from saved"));
+        assert_eq!(w.find("done-api-5").bounds(), done);
         assert_eq!(w.find("open-builds-3").bounds().right(), open.right());
         assert!(
             w.find("open-builds-3")

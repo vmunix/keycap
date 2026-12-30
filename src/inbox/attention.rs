@@ -1017,6 +1017,42 @@ impl Inbox {
                     .child(heading)
                     .child(excerpt),
             );
+        let save = Button::new(SharedString::from(format!("save-{id}-{key}")))
+            .small()
+            .icon(if saved {
+                IconName::StarFill
+            } else {
+                IconName::Star
+            })
+            .accessibility_label(if saved {
+                "Remove from saved"
+            } else {
+                "Save for later"
+            })
+            .tooltip(if saved {
+                "Remove from saved · S"
+            } else {
+                "Save for later · S"
+            })
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.toggle_saved(&mark, key, cx);
+                s.focus.focus(w, cx);
+            }));
+        let save = if saved {
+            accent_segment(save, cx)
+        } else {
+            segment(save)
+        };
+        let dismiss = (!self.attention.viewing_saved).then(|| {
+            segment(Button::new(SharedString::from(format!("done-{id}-{key}"))).small())
+                .icon(IconName::Check)
+                .accessibility_label("Done")
+                .tooltip("Done · D · Dismiss without marking the chat read")
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.dismiss_attention(&done, key, cx);
+                    s.focus.focus(w, cx);
+                }))
+        });
         Some(
             div()
                 .w_full()
@@ -1049,44 +1085,7 @@ impl Inbox {
                 })
                 .when(!selected, |row| row.hover(|s| s.bg(theme.list_hover)))
                 .child(content)
-                .child(
-                    Button::new(SharedString::from(format!("save-{id}-{key}")))
-                        .xsmall()
-                        .ghost()
-                        .icon(if saved {
-                            IconName::StarFill
-                        } else {
-                            IconName::Star
-                        })
-                        .accessibility_label(if saved {
-                            "Remove from saved"
-                        } else {
-                            "Save for later"
-                        })
-                        .tooltip(if saved {
-                            "Remove from saved · S"
-                        } else {
-                            "Save for later · S"
-                        })
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.toggle_saved(&mark, key, cx);
-                            s.focus.focus(w, cx);
-                        })),
-                )
-                .when(!self.attention.viewing_saved, |row| {
-                    row.child(
-                        Button::new(SharedString::from(format!("done-{id}-{key}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Check)
-                            .accessibility_label("Done")
-                            .tooltip("Done · D · Dismiss without marking the chat read")
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.dismiss_attention(&done, key, cx);
-                                s.focus.focus(w, cx);
-                            })),
-                    )
-                }),
+                .child(control_strip(cx, std::iter::once(save).chain(dismiss))),
         )
     }
 
