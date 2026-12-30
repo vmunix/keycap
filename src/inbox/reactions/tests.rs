@@ -811,6 +811,46 @@ fn picker_shrinks_for_one_result_and_expands_on_clear(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn code_blocks_have_balanced_spacing(cx: &mut TestAppContext) {
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        for (compact, font_size) in [(false, 14), (true, 12), (false, 22)] {
+            for standalone in [true, false] {
+                view.update(cx, |s, cx| {
+                    s.settings.compact = compact;
+                    s.settings.font_size = font_size;
+                    s.chats[0].messages[0].body = if standalone {
+                        "```\n  echo hello\n```"
+                    } else {
+                        "Before\n```sh\n  echo hello\n```\nAfter"
+                    }
+                    .into();
+                    s.history.remeasure();
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                let row = w.within(("message", 31usize));
+                let block = row.find("code-block").bounds();
+                let (top, bottom) = if standalone {
+                    let body = row.find("reaction-target").bounds();
+                    (body.top(), body.bottom())
+                } else {
+                    (
+                        row.find(("part", 0usize)).bounds().bottom(),
+                        row.find(("part", 2usize)).bounds().top(),
+                    )
+                };
+                let gap = px(if standalone { 4. } else { 8. });
+                assert_eq!(block.top() - top, gap);
+                assert_eq!(bottom - block.bottom(), gap);
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn action_strip_aligns_with_text_below_the_timestamp(cx: &mut TestAppContext) {
     cx.update(init);
     let (window, view) = fixture(cx);
