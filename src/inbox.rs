@@ -91,6 +91,13 @@ fn segment(button: Button) -> Button {
     button.ghost().compact().rounded(px(0.)).h_full()
 }
 
+fn choice_segment(button: Button, selected: bool) -> Button {
+    segment(button)
+        .when(selected, |b| b.primary())
+        .selected(selected)
+        .toggled(selected)
+}
+
 fn accent_segment(button: Button, cx: &App) -> Button {
     let theme = cx.theme();
     segment(button).custom(
