@@ -426,12 +426,12 @@ impl Inbox {
                                             .outline()
                                             .selected(channel_cfg.is_some_and(|c| c.compact_bots))
                                             .label("Compact bots")
-                                            .tooltip("Group consecutive updates from the same bot. Click or press Space to expand.")
+                                            .tooltip("Group consecutive bot updates. Click or press Space for a PR list when available. Choose Posts for originals.")
                                             .on_click(cx.listener(move |s, _, _, cx| {
                                                 s.settings.update_channel(&feed_id, |c| {
                                                     c.compact_bots = !c.compact_bots;
                                                 });
-                                                s.timeline.expanded_bots.clear();
+                                                s.timeline.reset_bot_view();
                                                 s.save_settings(cx);
                                             })),
                                     ),

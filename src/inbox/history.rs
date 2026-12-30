@@ -1,5 +1,6 @@
 mod bots;
 mod identity;
+mod pulls;
 pub(super) use identity::{initials, username};
 
 use super::*;
@@ -19,8 +20,11 @@ pub(super) struct Timeline {
     pub cursor: Option<u32>,
     pub people_only: Option<String>,
     hidden_bots: std::collections::HashSet<u32>,
+    // Remember the choice across sidebar filtering and temporary run merges.
+    listed_bots: std::collections::HashSet<u32>,
+    pr_rows: HashMap<u32, Option<pulls::Pull>>,
     bot_runs: HashMap<u32, std::ops::Range<usize>>,
-    pub expanded_bots: std::collections::BTreeSet<u32>,
+    expanded_bots: std::collections::BTreeSet<u32>,
     pub galleries: gallery::Galleries,
     opening_read: Option<u32>,
     pub loading_older: bool,
@@ -30,6 +34,19 @@ pub(super) struct Timeline {
 }
 
 impl Timeline {
+    pub(super) fn reset_bot_view(&mut self) {
+        self.expanded_bots.clear();
+        self.listed_bots.clear();
+        self.pr_rows.clear();
+    }
+
+    pub(super) fn listing_prs(&self, chat: &Conversation, id: u32) -> bool {
+        self.bot_runs
+            .get(&id)
+            .and_then(|r| chat.messages.get(r.end - 1))
+            .is_some_and(|m| self.pr_rows.contains_key(&m.id))
+    }
+
     pub(super) fn preview(chats: &[Conversation]) -> Self {
         let mut timeline = Self::default();
         for chat in chats {
@@ -494,7 +511,7 @@ impl Inbox {
         };
         self.timeline.people_only =
             (self.timeline.people_only.as_ref() != Some(&chat.id)).then(|| chat.id.clone());
-        self.timeline.expanded_bots.clear();
+        self.timeline.reset_bot_view();
         self.timeline.cursor = None;
         self.reads.cancel();
         self.history.remeasure();
@@ -555,6 +572,10 @@ impl Inbox {
     }
 
     fn toggle_bot_row(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.change_bot_view(id, false, cx);
+    }
+
+    fn change_bot_view(&mut self, id: u32, originals: bool, cx: &mut Context<Self>) {
         let (chats, active) = self.visible(cx);
         let Some(&index) = chats.get(active) else {
             return;
@@ -566,24 +587,44 @@ impl Inbox {
         };
         let range = self.timeline.bot_runs.get(&id).cloned().unwrap_or(i..i + 1);
         let ids: Vec<_> = chat.messages[range.clone()].iter().map(|m| m.id).collect();
+        let chat_id = chat.id.clone();
         let collapse = self.timeline.expanded_bots.contains(&id);
-        if ids.len() > 1 {
-            if self
-                .timeline
-                .cursor
-                .is_some_and(|cursor| ids.contains(&cursor))
-            {
-                self.timeline.cursor = Some(ids[0]);
-            }
+        let listed = self.timeline.listing_prs(chat, id);
+        let show_list = !originals
+            && !collapse
+            && !listed
+            && ids.len() > 1
+            && pulls::Summary::new(&chat.messages[range.clone()])
+                .rows
+                .values()
+                .any(Option::is_some);
+        if self
+            .timeline
+            .cursor
+            .is_some_and(|cursor| ids.contains(&cursor))
+        {
+            self.timeline.cursor = Some(if originals { id } else { ids[0] });
+        }
+        if ids.len() > 1 && !originals {
             if matches!(self.status, Status::Preview) {
                 self.preview_scroll.scroll_to_item(range.start);
             } else {
                 self.history.pause_following_tail();
-                self.history.scroll_to_reveal_item(range.start);
+                if show_list {
+                    self.history.scroll_to(ListOffset {
+                        item_ix: range.start,
+                        offset_in_item: px(0.),
+                    });
+                } else {
+                    self.history.scroll_to_reveal_item(range.start);
+                }
             }
         }
         for key in ids {
-            if collapse {
+            self.timeline.listed_bots.remove(&key);
+            if show_list {
+                self.timeline.listed_bots.insert(key);
+            } else if collapse || (listed && !originals) {
                 self.timeline.expanded_bots.remove(&key);
             } else {
                 self.timeline.expanded_bots.insert(key);
@@ -591,6 +632,9 @@ impl Inbox {
         }
         if !matches!(self.status, Status::Preview) {
             self.history.remeasure_items(range);
+        }
+        if originals {
+            self.jump_to_message(&chat_id, id, cx);
         }
         cx.notify();
     }
@@ -615,7 +659,11 @@ impl Inbox {
         let chat_id = chat.id.clone();
         if self.collapsed_run(msg_id) {
             if matches!(key, "space" | "enter") {
-                self.toggle_bot_row(msg_id, cx);
+                self.change_bot_view(
+                    msg_id,
+                    key == "enter" && self.timeline.listing_prs(chat, msg_id),
+                    cx,
+                );
                 return true;
             }
             return false;
@@ -765,7 +813,11 @@ impl Inbox {
                             }
                             if !s.panel_is(PanelKind::Find) && s.collapsed_run(target) {
                                 s.cancel_seek(cx);
-                                let row = s.timeline.bot_runs[&target].start;
+                                let Some(chat) = s.chat(&chat_id) else { return };
+                                let Ok(row) = chat.messages.binary_search_by_key(&target, |m| m.id)
+                                else {
+                                    return;
+                                };
                                 if matches!(s.status, Status::Preview) {
                                     s.preview_scroll.scroll_to_item(row);
                                 }
@@ -882,7 +934,10 @@ impl Inbox {
         let gallery = range.len() > 1;
         let run = self.timeline.bot_runs.get(&msg.id);
         let rollup = self.collapsed_run(msg.id);
-        let end = run.filter(|_| rollup).map_or(range.end, |r| r.end);
+        let listed = rollup && self.timeline.listing_prs(chat, msg.id);
+        let end = run
+            .filter(|_| rollup && !listed)
+            .map_or(range.end, |r| r.end);
         let last = if end > index + 1 {
             &chat.messages[end - 1]
         } else {
@@ -1095,11 +1150,17 @@ impl Inbox {
                 }),
             )
         };
-        let body = if folded {
+        let body = if listed && run.is_some_and(|r| r.start != index) {
+            gutter = div().into_any_element();
+            body.child(self.pr_row(msg, icons_only, cx))
+                .into_any_element()
+        } else if folded {
             let id = msg.id;
-            let summary = crate::actions::attention_preview(&last.body);
+            let last = run.map_or(msg, |r| &chat.messages[r.end - 1]);
+            let mut summary = crate::actions::attention_preview(&last.body);
             let mut label = String::new();
             let mut badges = Vec::new();
+            let mut has_pulls = false;
             if let Some(run) = run {
                 let mut badge = |name: &'static str, text: String, color| {
                     label.push_str(&text);
@@ -1116,7 +1177,13 @@ impl Inbox {
                     format!("{} updates", run.len()),
                     Some(theme.info),
                 );
-                let count = bots::pull_count(&chat.messages[run.clone()]);
+                let digest = pulls::Summary::new(&chat.messages[run.clone()]);
+                let count = digest.linked;
+                let outcomes = digest.outcomes();
+                if !outcomes.is_empty() {
+                    has_pulls = true;
+                    summary = outcomes;
+                }
                 if count > 0 {
                     badge(
                         "bot-prs",
@@ -1126,13 +1193,20 @@ impl Inbox {
                 }
             }
             label.push_str(&summary);
-            let action = if rollup {
+            let action = if listed {
+                "Collapse PR list"
+            } else if has_pulls {
+                "Show PR list"
+            } else if rollup {
                 "Expand bot updates"
             } else {
                 "Expand bot post"
             };
             gutter = div().into_any_element();
-            body.id(if rollup { "bot-rollup" } else { "compact-post" })
+            let header = div()
+                .min_w_0()
+                .flex_1()
+                .id(if rollup { "bot-rollup" } else { "compact-post" })
                 .when(self.has_composer() && !rollup, react)
                 .test_support()
                 .role(Role::Button)
@@ -1159,7 +1233,14 @@ impl Inbox {
                         .build(w, cx)
                 })
                 .on_click(cx.listener(move |s, _, _, cx| s.toggle_bot_row(id, cx)))
-                .child(Icon::new(IconName::ChevronRight).xsmall())
+                .child(
+                    Icon::new(if listed {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall(),
+                )
                 .child(super::metadata(cx).flex_shrink_0().child(last.time.clone()))
                 .child(
                     div()
@@ -1180,7 +1261,31 @@ impl Inbox {
                         .truncate()
                         .when(rollup, |text| text.text_color(theme.muted_foreground))
                         .child(summary),
+                );
+            body.flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(header)
+                        .when(listed, |row| {
+                            row.child(
+                                Button::new("show-bot-posts")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Posts")
+                                    .tooltip("Expand all original messages · Enter")
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.change_bot_view(id, true, cx)
+                                    })),
+                            )
+                        }),
                 )
+                .when(listed && self.timeline.pr_rows.contains_key(&id), |body| {
+                    body.child(self.pr_row(msg, icons_only, cx))
+                })
                 .into_any_element()
         } else if gallery {
             body.child(self.gallery(chat, &chat.messages[range.clone()], cx))
@@ -1509,6 +1614,126 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn pr_list_keeps_latest_events_and_reaches_the_originals(cx: &mut TestAppContext) {
+        fn posts(end: u32) -> ThreadPage {
+            let mut rows = page(1..=end);
+            for (msg, text) in rows.messages.iter_mut().zip([
+                "○ app#9 opened by jun: Draft\nhttps://github.com/team/app/pull/9",
+                "○ app#10 opened by jun: Cache files\nhttps://github.com/team/app/pull/10",
+                "✓ app#9 merged by mo: Build: cache targets\nhttps://github.com/team/app/pull/9",
+                "deployment started",
+                "✓ app#10 merged by jun: Faster cache https://github.com/team/app/pull/10",
+            ]) {
+                msg.meta.bot = true;
+                msg.meta.text = true;
+                msg.body = text.into();
+            }
+            rows
+        }
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(1024.), px(700.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.selected = Some("api".into());
+                s.backend = Some(crate::backend::Backend("unused".into()));
+                s.settings.mark_read = false;
+                s.settings.update_channel("api", |c| c.compact_bots = true);
+                s.chats[0].messages.clear();
+                s.reset_history(cx);
+                s.accept_history(posts(4), cx);
+                s
+            });
+            entity = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        let v = entity.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(
+                w.find("bot-rollup")
+                    .label()
+                    .unwrap()
+                    .contains("1 merged · 1 opened · 1 other")
+            );
+            w.click("bot-rollup", cx);
+            assert!(w.find("show-bot-posts").visible());
+            assert!(w.try_find("message-reply").is_none());
+            assert!(w.within(("message", 1usize)).try_find("pr-title").is_none());
+            let row = w.within(("message", 3usize));
+            assert!(
+                row.find("pr-title")
+                    .label()
+                    .unwrap()
+                    .contains("Build: cache targets")
+            );
+            assert!(
+                row.find("open-pull")
+                    .label()
+                    .unwrap()
+                    .ends_with("/app/pull/9")
+            );
+            assert!(
+                w.within(("message", 4usize))
+                    .find("pr-title")
+                    .label()
+                    .unwrap()
+                    .contains("deployment started")
+            );
+            v.update(cx, |s, cx| {
+                s.layout_bots(None);
+                assert!(s.timeline.pr_rows.is_empty());
+                s.layout_bots(Some(0));
+                assert!(s.timeline.listing_prs(&s.chats[0], 1));
+                s.timeline.cursor = Some(1);
+                assert!(s.step_cursor(false, cx));
+                assert_eq!(s.timeline.cursor, Some(2));
+            });
+            w.within(("message", 3usize)).click("pr-title", cx);
+            assert_eq!(v.read(cx).timeline.cursor, Some(3));
+            assert_eq!(v.read(cx).find_hit, Some(3));
+            assert!(
+                w.within(("message", 3usize))
+                    .find("reaction-target")
+                    .visible()
+            );
+            w.within(("message", 1usize)).click("collapse-bot", cx);
+            v.update(cx, |s, cx| {
+                s.timeline.cursor = Some(1);
+                assert!(s.cursor_action("space", w, cx));
+            });
+            w.render_frame(cx);
+            assert!(w.find("show-bot-posts").visible());
+            v.update(cx, |s, cx| {
+                s.accept_history(posts(5), cx);
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(("message", 2usize)).is_none());
+            assert!(
+                w.within(("message", 5usize))
+                    .find("pr-title")
+                    .label()
+                    .unwrap()
+                    .contains("Faster cache")
+            );
+            v.update(cx, |s, cx| {
+                assert!(s.step_cursor(false, cx));
+                assert_eq!(s.timeline.cursor, Some(3));
+                s.timeline.cursor = Some(5);
+                assert!(s.cursor_action("enter", w, cx));
+                assert_eq!(s.timeline.cursor, Some(5));
+                assert_eq!(s.find_hit, Some(5));
+            });
+            w.render_frame(cx);
+            w.within(("message", 1usize)).click("collapse-bot", cx);
+            w.click("bot-rollup", cx);
+            w.click("show-bot-posts", cx);
+            assert!(w.try_find("bot-rollup").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn bot_rollups_fit_both_counts_in_a_narrow_thread(cx: &mut TestAppContext) {
         cx.update(init);
         let handle = cx.open_window(size(px(896.), px(520.)), |w, cx| {
@@ -1521,7 +1746,7 @@ mod tests {
                     m.meta.bot = true;
                     m.author = "long_automation_account".into();
                     m.body = format!(
-                        "A very long title with a link https://github.com/example/app/pull/{}",
+                        "○ app#{0} opened by june: A very long title with a link https://github.com/example/app/pull/{0}",
                         m.id % 35 + 1
                     );
                 }
@@ -1544,6 +1769,10 @@ mod tests {
             assert_eq!(prs.label(), Some("35 PRs"));
             assert!(updates.bounds().right() < prs.bounds().left());
             assert!(prs.bounds().right() <= row.right());
+            w.click("bot-rollup", cx);
+            let posts = w.find("show-bot-posts").bounds();
+            assert!(w.find("bot-prs").bounds().right() <= posts.left());
+            assert!(posts.right() <= w.find("detail-pane").bounds().left());
         })
         .unwrap();
     }

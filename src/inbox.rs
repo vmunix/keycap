@@ -562,7 +562,7 @@ impl Inbox {
         }
         self.emojis.reset_catalog();
         self.timeline.people_only = None;
-        self.timeline.expanded_bots.clear();
+        self.timeline.reset_bot_view();
         let old = self.selected.replace(id.clone());
         if let Some(previous) = old.as_ref()
             && previous != &id
@@ -1454,6 +1454,14 @@ impl Inbox {
                     s.close_panel(w, cx)
                 }),
             ),
+            None if cursor
+                .is_some_and(|(chat, i)| self.timeline.listing_prs(chat, chat.messages[i].id)) =>
+            {
+                middle
+                    .child(hint("J/K", "MOVE"))
+                    .child(hint("SPACE", "COLLAPSE"))
+                    .child(hint("⏎", "POSTS"))
+            }
             None if cursor.is_some_and(|(chat, i)| self.collapsed_run(chat.messages[i].id)) => {
                 middle
                     .child(hint("J/K", "MOVE"))
