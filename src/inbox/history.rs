@@ -978,12 +978,7 @@ impl Inbox {
                             .test_support()
                             .min_w_0()
                             .flex_1()
-                            // Keep the first line centered on the controls even
-                            // when more lines follow it.
-                            .when_some(strip_height, |text, height| {
-                                text.pt((height - line_height) / 2.)
-                            })
-                            .child(self.message_content(chat, msg, cx)),
+                            .child(self.message_content(chat, msg, strip_height, cx)),
                     )
                     .children(actions.take()),
             )

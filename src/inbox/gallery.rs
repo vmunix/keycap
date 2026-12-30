@@ -90,7 +90,7 @@ impl Inbox {
             .as_ref()
             .is_some_and(|file| !file.title().is_empty())
         {
-            grid = grid.child(self.message_content(chat, first, cx));
+            grid = grid.child(self.message_content(chat, first, None, cx));
         }
         let split = if group.len() > 3 { 2 } else { group.len() };
         for row in [&group[..split], &group[split..]] {

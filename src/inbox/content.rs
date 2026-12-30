@@ -35,6 +35,7 @@ impl Inbox {
         &self,
         chat: &crate::chat::Conversation,
         msg: &Message,
+        strip_height: Option<Rems>,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let settings = &self.settings;
@@ -67,6 +68,16 @@ impl Inbox {
             .when(!settings.font_family.is_empty(), |view| {
                 view.font_family(settings.font_family.clone())
             });
+        // The column gap separates blocks. Only the outer edges need padding.
+        // Center a first line of prose on the actions, but let code use its own inset.
+        if matches!(blocks.first(), Some(Block::Code { .. })) {
+            view = view.pt_1();
+        } else if let Some(height) = strip_height {
+            view = view.pt((height - self.prose_line_height()) / 2.);
+        }
+        if matches!(blocks.last(), Some(Block::Code { .. })) {
+            view = view.pb_1();
+        }
         for (i, block) in blocks.into_iter().enumerate() {
             // Give each fence an independent scroll position and copy target.
             let row = div().id(("part", i)).test_support().min_w_0();
@@ -695,7 +706,8 @@ fn snippet(
     };
     let label = format!("{lang} · {lines}L");
     div()
-        .mt_1()
+        .id("code-block")
+        .test_support()
         .rounded(theme.radius)
         .border_1()
         .border_color(theme.border)
