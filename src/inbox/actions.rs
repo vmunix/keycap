@@ -1,4 +1,4 @@
-use super::{Draft, Inbox, emoji::Glyph};
+use super::{Draft, Inbox, accent_segment, control_strip, emoji::Glyph, segment};
 use crate::{
     actions::{Action, excerpt},
     chat::{Conversation, Message, Request},
@@ -6,7 +6,7 @@ use crate::{
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
+        button::{Button, ButtonVariants},
     },
     prelude::*,
     *,
@@ -125,47 +125,21 @@ impl Inbox {
         let react = chat.id.clone();
         let more = chat.id.clone();
         let target = msg.id;
-        let theme = cx.theme();
         let can_reply = self.can_target(&reply, Mode::Reply);
-        let button = |id| {
-            Button::new(id)
-                .ghost()
-                .small()
-                .compact()
-                .rounded(px(0.))
-                .h_full()
-                .when(icons_only, |b| b.flex_1())
-        };
-        let divider = || div().w(px(1.)).flex_shrink_0().bg(theme.border);
-        div()
-            .id("message-strip")
-            .test_support()
-            .size_full()
-            .flex()
-            .border_1()
-            .border_color(theme.input)
-            .rounded(px(2.))
-            .bg(theme.background)
-            .child(
-                button("message-reply")
+        let button = |id| Button::new(id).small().when(icons_only, |b| b.flex_1());
+        control_strip(
+            cx,
+            [
+                accent_segment(button("message-reply"), cx)
                     .icon(Icon::default().data(REPLY_SVG))
                     .when(!icons_only, |b| b.flex_1().label("Reply"))
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .foreground(Self::readable_accent(theme.primary, theme.is_dark()))
-                            .hover(theme.accent)
-                            .active(theme.list_active),
-                    )
                     .accessibility_label("Reply")
                     .tooltip("Reply · R")
                     .disabled(!can_reply)
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.reply_to(&reply, target, w, cx);
                     })),
-            )
-            .child(divider())
-            .child(
-                button("message-react")
+                segment(button("message-react"))
                     .icon(smile_icon())
                     .accessibility_label("Add reaction")
                     .tooltip("Add reaction · E")
@@ -173,10 +147,7 @@ impl Inbox {
                     .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                         s.pick_emoji(&react, Origin::Message(target, e.position()), w, cx);
                     })),
-            )
-            .child(divider())
-            .child(
-                button("message-actions")
+                segment(button("message-actions"))
                     .icon(IconName::Ellipsis)
                     .accessibility_label("More actions")
                     .tooltip("More actions · M")
@@ -184,7 +155,11 @@ impl Inbox {
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.choose(&more, target, cx);
                     })),
-            )
+            ],
+        )
+        .id("message-strip")
+        .test_support()
+        .size_full()
     }
 
     pub(super) fn message_footer(

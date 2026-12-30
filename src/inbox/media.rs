@@ -3,7 +3,7 @@ mod viewer;
 pub(super) use video::Video;
 pub(super) use viewer::Viewer;
 
-use super::{Backend, Conversation, Inbox};
+use super::{Backend, Conversation, Inbox, accent_segment, control_strip, segment};
 use crate::chat::{ChatKind, Message};
 use crate::media::{Attachment, CacheKey, Card, Item, Preview, State, Target};
 use gpui_kit::{
@@ -937,14 +937,19 @@ impl Inbox {
                                         card.host()
                                     ))
                             };
-                            let row = line.child(action);
                             if manual_github || item.auto(Some(&chat.id), &self.settings) {
-                                row
+                                line.child(action)
                             } else {
-                                row.child(
-                                    button(card.allow_label(), Intent::Always)
-                                        .tooltip(card.allow_hint_for(&chat.id, &self.settings)),
-                                )
+                                let allow = button(card.allow_label(), Intent::Always)
+                                    .tooltip(card.allow_hint_for(&chat.id, &self.settings));
+                                line.child(control_strip(
+                                    cx,
+                                    [
+                                        accent_segment(action, cx)
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                        segment(allow),
+                                    ],
+                                ))
                             }
                         }
                     };
@@ -1187,8 +1192,8 @@ mod tests {
     #[gpui_kit::test]
     fn github_controls_stay_available_in_dms_and_posts_without_actions(cx: &mut TestAppContext) {
         cx.update(init);
-        for dm in [true, false] {
-            let window = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+        for (dm, failed) in [(true, false), (true, true), (false, false)] {
+            let window = cx.open_window(size(px(720.), px(620.)), |window, cx| {
                 let view = cx.new(|cx| {
                     let mut chat = preview::conversations().remove(if dm { 1 } else { 0 });
                     chat.messages.truncate(1);
@@ -1199,13 +1204,28 @@ mod tests {
                     inbox.backend = Some(Backend("unused".into()));
                     inbox.selected = Some(id);
                     inbox.sync_media(cx);
+                    if failed {
+                        let item = Item::for_message(&inbox.chats[0].messages[0], "").remove(0);
+                        inbox.media.set(
+                            super::CacheKey::Once(item),
+                            State::Failed("Private or missing repository or item"),
+                            cx,
+                        );
+                    }
                     inbox
                 });
                 Root::new(view, window, cx)
             });
             cx.update_window(window.into(), |_, w, cx| {
                 w.render_frame(cx);
-                assert!(w.find("Load once").visible());
+                let action = w.find(if failed { "Retry" } else { "Load once" });
+                assert!(action.visible());
+                if dm {
+                    let allow = w.find("Enable GitHub").bounds();
+                    assert_eq!(action.bounds().top(), allow.top());
+                    assert_eq!(action.bounds().right() + px(1.), allow.left());
+                    assert!(allow.right() <= px(720.));
+                }
                 assert_eq!(w.try_find("Enable GitHub").is_some(), dm);
             })
             .unwrap();
@@ -1320,10 +1340,17 @@ mod tests {
                 "object":{"mimeType":"image/gif","size":24}
             }),
         );
+        cx.simulate_window_resize(window.into(), size(px(720.), px(620.)));
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find("Load once").visible());
             assert!(window.find("Always allow").visible());
+            let once = window.find("Load once").bounds();
+            let allow = window.find("Always allow").bounds();
+            assert_eq!(once.top(), allow.top());
+            assert_eq!(once.bottom(), allow.bottom());
+            assert_eq!(once.right() + px(1.), allow.left());
+            assert!(allow.right() <= window.find(("message", 1usize)).bounds().right());
             assert!(window.find("Play").visible());
             assert!(window.try_find("Stop").is_none());
         })
