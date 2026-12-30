@@ -107,7 +107,9 @@ impl Inbox {
             return None;
         }
         let id = self.selected.as_ref()?;
-        if self.reads.suppressed.as_deref() == Some(id.as_str()) {
+        if self.timeline.people_only.as_ref() == Some(id)
+            || self.reads.suppressed.as_ref() == Some(id)
+        {
             return None;
         }
         let chat = self.chat(id)?;
@@ -369,7 +371,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn painted_tail_waits_a_second_and_cancels_in_find(cx: &mut gpui_kit::TestAppContext) {
+    fn painted_tail_waits_a_second_and_cancels_in_find_or_people_only(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
         use super::{Backend, Duration, Inbox, Panel, PanelKind, Status};
         use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
         cx.update(crate::init);
@@ -417,7 +421,14 @@ mod tests {
             assert!(s.reads.dwell.is_none());
             assert!(s.reads.failed.is_empty());
             s.panel = None;
-            cx.notify();
+            s.toggle_people_only(cx);
+        });
+        paint(cx);
+        cx.executor().advance_clock(Duration::from_millis(1100));
+        view.update(cx, |s, cx| {
+            assert!(s.reads.dwell.is_none());
+            assert!(s.reads.failed.is_empty());
+            s.toggle_people_only(cx);
         });
         paint(cx);
         cx.executor().advance_clock(Duration::from_millis(700));
