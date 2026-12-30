@@ -250,16 +250,15 @@ impl Inbox {
         };
         let setting = &self.settings;
         let theme_choice = |mode: Appearance, label: &'static str| {
-            Toggle::new(label)
-                .small()
-                .outline()
-                .label(label)
-                .checked(mode == setting.appearance)
-                .on_click(cx.listener(move |s, _, w, cx| {
-                    s.settings.appearance = mode;
-                    s.apply_theme(w, cx);
-                    s.save_settings(cx);
-                }))
+            choice_segment(
+                Button::new(label).small().label(label),
+                mode == setting.appearance,
+            )
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.settings.appearance = mode;
+                s.apply_theme(w, cx);
+                s.save_settings(cx);
+            }))
         };
         let stepper = |label: &'static str,
                        value: String,
@@ -270,8 +269,8 @@ impl Inbox {
                        change: fn(&mut Settings, i8)| {
             let step = |id, symbol: &'static str, delta, enabled: bool| {
                 let action = if delta < 0 { "Decrease" } else { "Increase" };
-                Button::new(id)
-                    .small()
+                segment(Button::new(id).small())
+                    .w_7()
                     .label(symbol)
                     .disabled(!enabled)
                     .accessibility_label(format!("{action} {label}"))
@@ -290,9 +289,21 @@ impl Inbox {
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().min_w_0().child(label))
-                .child(step(smaller, "−", -1, can_dec))
-                .child(div().w_16().text_center().child(value))
-                .child(step(larger, "+", 1, can_inc))
+                .child(control_strip(
+                    cx,
+                    [
+                        step(smaller, "−", -1, can_dec).into_any_element(),
+                        div()
+                            .w_16()
+                            .self_center()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_sm()
+                            .text_center()
+                            .child(value)
+                            .into_any_element(),
+                        step(larger, "+", 1, can_inc).into_any_element(),
+                    ],
+                ))
         };
         let picker = self
             .font_picker
@@ -397,9 +408,14 @@ impl Inbox {
                     .gap_2()
                     .py_1()
                     .child(div().flex_1().child("Mode"))
-                    .child(theme_choice(Appearance::System, "System"))
-                    .child(theme_choice(Appearance::Light, "Light"))
-                    .child(theme_choice(Appearance::Dark, "Dark")),
+                    .child(control_strip(
+                        cx,
+                        [
+                            theme_choice(Appearance::System, "System"),
+                            theme_choice(Appearance::Light, "Light"),
+                            theme_choice(Appearance::Dark, "Dark"),
+                        ],
+                    )),
             )
             .when(setting.appearance == Appearance::Light, |el| {
                 el.child(theme_row("Theme", "light-theme-select", light_picker))
@@ -650,6 +666,31 @@ mod tests {
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
 
     #[gpui_kit::test]
+    fn steppers_keep_their_limits_in_a_narrow_window(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let handle = cx.open_window(size(px(720.), px(720.)), |window, cx| {
+            let inbox = cx.new(|cx| Inbox::new(crate::preview::conversations(), window, cx));
+            Root::new(inbox, window, cx)
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("kb-settings", cx);
+            for _ in 0..2 {
+                w.click("font-smaller", cx);
+                w.click("scale-up", cx);
+            }
+            assert_eq!(w.find("font-smaller").disabled(), Some(true));
+            assert_eq!(w.find("scale-up").disabled(), Some(true));
+            assert!(w.find("Dark").bounds().right() <= px(720.));
+            w.click("scale-down", cx);
+            w.click("font-larger", cx);
+            assert_ne!(w.find("font-smaller").disabled(), Some(true));
+            assert_ne!(w.find("scale-up").disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn scale_survives_theme_changes_and_text_preferences_round_trip(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let mut entity = None;
@@ -667,10 +708,16 @@ mod tests {
             assert!(window.try_find("light-theme-select").is_some());
             assert!(window.try_find("dark-theme-select").is_some());
             window.click("Enter sends messages", cx);
+            let larger = window.find("font-larger").bounds();
+            assert_eq!(larger.left(), window.find("scale-up").bounds().left());
             window.click("font-larger", cx);
+            assert_eq!(larger, window.find("font-larger").bounds());
             window.click("scale-up", cx);
+            assert_eq!(window.find("System").checked(), Some(true));
             window.click("Dark", cx);
             window.render_frame(cx);
+            assert_eq!(window.find("System").checked(), Some(false));
+            assert_eq!(window.find("Dark").checked(), Some(true));
             assert!(window.try_find("light-theme-select").is_none());
             assert!(window.try_find("dark-theme-select").is_some());
             assert_eq!(window.rem_size(), px(17.6));
