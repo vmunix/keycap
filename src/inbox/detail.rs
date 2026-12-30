@@ -266,30 +266,27 @@ impl Inbox {
                 div()
                     .flex()
                     .flex_col()
+                    .items_start()
                     .gap_1()
                     .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(
-                        div().flex().items_center().gap_1().children(
-                            [
-                                (format!("Default ({global_label})"), None, "default"),
-                                ("On".to_owned(), Some(true), "on"),
-                                ("Off".to_owned(), Some(false), "off"),
-                            ]
-                            .into_iter()
-                            .map(|(label, value, suffix)| {
-                                let target = chat_id.clone();
-                                Button::new(SharedString::from(format!("{prefix}-{suffix}")))
-                                    .xsmall()
-                                    .outline()
-                                    .label(label)
-                                    .selected(current == value)
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.settings.update_channel(&target, |c| apply(c, value));
-                                        s.save_settings(cx);
-                                    }))
-                            }),
-                        ),
-                    )
+                    .child(control_strip(
+                        cx,
+                        [
+                            (format!("Default ({global_label})"), None, "default"),
+                            ("On".to_owned(), Some(true), "on"),
+                            ("Off".to_owned(), Some(false), "off"),
+                        ]
+                        .into_iter()
+                        .map(|(label, value, suffix)| {
+                            let target = chat_id.clone();
+                            let id = SharedString::from(format!("{prefix}-{suffix}"));
+                            choice_segment(Button::new(id).xsmall().label(label), current == value)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.settings.update_channel(&target, |c| apply(c, value));
+                                    s.save_settings(cx);
+                                }))
+                        }),
+                    ))
             };
 
         let pin_id = id.clone();
@@ -787,7 +784,15 @@ mod tests {
             );
 
             // Toggle per-channel GitHub/Linear overrides on and back to default (pruning map).
+            let default = window.find("channel-github-default");
+            assert_eq!(default.checked(), Some(true));
+            assert_eq!(
+                default.bounds().right() + px(1.),
+                window.find("channel-github-on").bounds().left()
+            );
             window.click("channel-github-on", cx);
+            assert_eq!(window.find("channel-github-default").checked(), Some(false));
+            assert_eq!(window.find("channel-github-on").checked(), Some(true));
             window.click("channel-linear-on", cx);
             assert!(entity.read(cx).settings.github_for(Some("api")));
             assert!(entity.read(cx).settings.linear_for(Some("api")));
