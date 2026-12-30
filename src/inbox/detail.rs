@@ -426,7 +426,7 @@ impl Inbox {
                                             .outline()
                                             .selected(channel_cfg.is_some_and(|c| c.compact_bots))
                                             .label("Compact bots")
-                                            .tooltip("Show routine bot posts on one line. Click or press Space to expand.")
+                                            .tooltip("Group consecutive updates from the same bot. Click or press Space to expand.")
                                             .on_click(cx.listener(move |s, _, _, cx| {
                                                 s.settings.update_channel(&feed_id, |c| {
                                                     c.compact_bots = !c.compact_bots;

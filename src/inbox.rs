@@ -1449,6 +1449,12 @@ impl Inbox {
                     s.close_panel(w, cx)
                 }),
             ),
+            None if cursor.is_some_and(|(chat, i)| self.collapsed_run(chat.messages[i].id)) => {
+                middle
+                    .child(hint("J/K", "MOVE"))
+                    .child(hint("SPACE", "EXPAND"))
+                    .child(hint("ESC", "CLEAR"))
+            }
             None if let Some((chat, index)) = cursor => {
                 let msg = &chat.messages[index];
                 let reply = msg.can_react() && self.can_target(&chat.id, actions::Mode::Reply);
@@ -1728,8 +1734,8 @@ impl Render for Inbox {
                         return;
                     }
                     if matches!(key, "r" | "e" | "c" | "m" | "s" | "space" | "enter")
-                        && !(matches!(key, "s" | "space") && e.is_held)
-                        && s.cursor_action(key, window, cx)
+                        && ((e.is_held && matches!(key, "s" | "space" | "enter"))
+                            || s.cursor_action(key, window, cx))
                     {
                         cx.stop_propagation();
                         return;
