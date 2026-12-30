@@ -1,7 +1,8 @@
 use super::*;
+use crate::inbox::choice_segment;
 use crate::{CloseWindow, media};
 use gpui_kit::{
-    base::{FocusTrapElement, Selectable},
+    base::FocusTrapElement,
     component::scroll::{Scrollbar, ScrollbarMode},
 };
 use std::{
@@ -600,14 +601,12 @@ impl Render for Viewer {
                 )
             })
             .child(div().flex_1().min_w_0().truncate().text_xs().child(info))
-            .children(
+            .child(control_strip(
+                cx,
                 [("Fit", None), ("100%", Some(1)), ("200%", Some(2))]
                     .into_iter()
                     .map(|(label, zoom)| {
-                        Button::new(label)
-                            .small()
-                            .label(label)
-                            .selected(self.zoom == zoom)
+                        choice_segment(Button::new(label).small().label(label), self.zoom == zoom)
                             .on_click(cx.listener(move |viewer, _, _, cx| {
                                 viewer.zoom = zoom;
                                 viewer.scroll.set_offset(Point::default());
@@ -615,7 +614,7 @@ impl Render for Viewer {
                                 cx.notify();
                             }))
                     }),
-            );
+            ));
         #[cfg(target_os = "macos")]
         let toolbar = toolbar.child(
             Button::new("copy-image")
@@ -980,7 +979,16 @@ mod tests {
             let area = w.find("image-viewport").bounds();
             assert!(area.bottom() <= px(480.));
             assert_eq!(w.find("viewer-image").bounds(), area);
+            let fit = w.find("Fit").bounds();
+            let actual = w.find("100%").bounds();
+            let double = w.find("200%").bounds();
+            assert_eq!(fit.right() + px(1.), actual.left());
+            assert_eq!(actual.right() + px(1.), double.left());
+            assert_eq!(w.find("Fit").checked(), Some(true));
             w.click("200%", cx);
+            assert_eq!(w.find("Fit").checked(), Some(false));
+            assert_eq!(w.find("200%").checked(), Some(true));
+            assert_eq!(w.find("200%").bounds(), double);
             let vertical = point(area.right() - px(6.), area.top() + px(15.));
             w.drag(vertical, vertical + point(px(0.), px(80.)), cx);
             let horizontal = point(area.left() + px(16.), area.bottom() - px(6.));
