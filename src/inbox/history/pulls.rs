@@ -11,11 +11,18 @@ pub(super) struct Pull {
     pub title: String,
     pub actor: String,
     pub events: usize,
+    pub reviewers: Vec<String>,
 }
 
 impl Pull {
     pub fn reference(&self) -> String {
         format!("{}#{}", self.repo.rsplit('/').next().unwrap(), self.number)
+    }
+
+    pub fn requested_from(&self, me: &str) -> bool {
+        self.reviewers
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(me))
     }
 
     pub fn url(&self) -> String {
@@ -25,18 +32,33 @@ impl Pull {
     fn parse(body: &str, repo: &str, number: &str) -> Option<Self> {
         let (head, title) = body.trim().split_once(": ")?;
         let (event, actor) = head.rsplit_once(" by ")?;
-        let (reference, action) = event.rsplit_once(' ')?;
-        let action = match action {
-            "opened" => "opened",
-            "merged" => "merged",
-            "closed" => "closed",
-            "reopened" => "reopened",
-            "updated" => "updated",
-            _ => return None,
-        };
+        let (reference, action, reviewers) =
+            if let Some((reference, name)) = event.split_once(" review requested from ") {
+                let name = name.strip_prefix('@').unwrap_or(name);
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                {
+                    return None;
+                }
+                (reference, "review", vec![name.to_ascii_lowercase()])
+            } else {
+                let (reference, action) = event.rsplit_once(' ')?;
+                let action = match action {
+                    "opened" => "opened",
+                    "merged" => "merged",
+                    "closed" => "closed",
+                    "reopened" => "reopened",
+                    "updated" => "updated",
+                    _ => return None,
+                };
+                (reference, action, Vec::new())
+            };
         let reference = reference
             .trim_start_matches([
-                '○', '◯', '⭘', '⭕', '✓', '✔', '×', '✗', '↻', '●', '⚪', '✅', '❌', '\u{fe0f}',
+                '?', '❓', '○', '◯', '⭘', '⭕', '✓', '✔', '×', '✗', '↻', '●', '⚪', '✅', '❌',
+                '\u{fe0f}',
             ])
             .trim();
         let short = repo.rsplit('/').next()?;
@@ -55,6 +77,7 @@ impl Pull {
             title: crate::actions::attention_preview(title),
             actor: actor.to_owned(),
             events: 1,
+            reviewers,
         })
     }
 }
@@ -71,6 +94,7 @@ impl Summary {
     pub fn new(messages: &[Message]) -> Self {
         let mut links = HashSet::new();
         let mut latest = HashMap::new();
+        let mut resolved = HashSet::new();
         let mut result = Self::default();
         for msg in messages.iter().rev() {
             let mut event = None;
@@ -94,9 +118,21 @@ impl Summary {
                 }
             }
             if let Some((key, pull)) = event {
+                // Walking backwards, a close or merge ends the current set
+                // of requests. Ordinary updates retain the reviewers.
+                if matches!(pull.action, "closed" | "merged") {
+                    resolved.insert(key.clone());
+                }
                 if let Some(id) = latest.get(&key) {
                     if let Some(Some(row)) = result.rows.get_mut(id) {
                         row.events += 1;
+                        if pull.action == "review" && !resolved.contains(&key) {
+                            for name in pull.reviewers {
+                                if !row.reviewers.contains(&name) {
+                                    row.reviewers.push(name);
+                                }
+                            }
+                        }
                     }
                 } else {
                     latest.insert(key, msg.id);
@@ -108,6 +144,10 @@ impl Summary {
         }
         result.linked = links.len();
         result
+    }
+
+    pub fn requests_review(&self, me: &str) -> bool {
+        self.rows.values().flatten().any(|pr| pr.requested_from(me))
     }
 
     pub fn outcomes(&self) -> String {
@@ -123,12 +163,26 @@ impl Summary {
                 parts.push(format!("{count} {action}"));
             }
         }
+        let reviews = self
+            .rows
+            .values()
+            .flatten()
+            .filter(|p| p.action == "review")
+            .count();
+        if reviews > 0 {
+            parts.push(format!("{reviews} for review"));
+        }
         let other = self.rows.values().filter(|row| row.is_none()).count();
         if other > 0 && !parts.is_empty() {
             parts.push(format!("{other} other"));
         }
         parts.join(" · ")
     }
+}
+
+pub(in crate::inbox) fn review_for(msg: &Message, me: &str) -> bool {
+    msg.body.contains(" review requested from ")
+        && Summary::new(std::slice::from_ref(msg)).requests_review(me)
 }
 
 #[cfg(test)]
@@ -176,6 +230,45 @@ mod tests {
         assert_eq!(merged.actor, "mo");
         assert_eq!(merged.url(), "https://github.com/Team/app/pull/9");
         assert!(result.rows[&5].is_none());
+    }
+
+    #[test]
+    fn review_requests_keep_each_recipient_on_one_row() {
+        let mut messages = vec![
+            post(
+                1,
+                "? app#4 review requested from @Jo by kai: Cache\nhttps://github.com/team/app/pull/4",
+            ),
+            post(
+                2,
+                "? app#4 review requested from sam by kai: Cache\nhttps://github.com/team/app/pull/4",
+            ),
+        ];
+        let summary = Summary::new(&messages);
+        assert_eq!(summary.outcomes(), "1 for review");
+        assert!(summary.requests_review("jo"));
+        assert!(summary.requests_review("SAM"));
+        assert!(!summary.requests_review("kai"));
+        assert_eq!(summary.rows[&2].as_ref().unwrap().events, 2);
+        messages.push(post(
+            3,
+            "app#4 updated by mo: Cache\nhttps://github.com/team/app/pull/4",
+        ));
+        assert!(Summary::new(&messages).requests_review("jo"));
+        messages.push(post(
+            4,
+            "✓ app#4 merged by mo: Cache\nhttps://github.com/team/app/pull/4",
+        ));
+        let summary = Summary::new(&messages);
+        assert_eq!(summary.outcomes(), "1 merged");
+        assert!(!summary.requests_review("jo"));
+        messages.push(post(
+            5,
+            "? app#4 review requested from sam by kai: Cache\nhttps://github.com/team/app/pull/4",
+        ));
+        let summary = Summary::new(&messages);
+        assert!(summary.requests_review("sam"));
+        assert!(!summary.requests_review("jo"));
     }
 
     #[test]

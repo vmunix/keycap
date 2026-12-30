@@ -42,7 +42,12 @@ impl Inbox {
                         continue;
                     }
                     if people {
-                        if !expanded(first) {
+                        if !expanded(first)
+                            && !self
+                                .username
+                                .as_deref()
+                                .is_some_and(|me| review_for(first, me))
+                        {
                             hidden.insert(first.id);
                         }
                         start += 1;
@@ -135,6 +140,11 @@ impl Inbox {
         let id = msg.id;
         let theme = cx.theme();
         let event = self.timeline.pr_rows[&id].as_ref();
+        let personal = event.is_some_and(|pr| {
+            self.username
+                .as_deref()
+                .is_some_and(|me| pr.requested_from(me))
+        });
         let mut info = metadata(cx)
             .min_w_0()
             .flex()
@@ -143,6 +153,7 @@ impl Inbox {
             .child(div().w(rems(2.75)).flex_shrink_0().child(msg.time.clone()));
         let (title, hint) = if let Some(pr) = event {
             let color = match pr.action {
+                _ if personal => theme.warning,
                 "merged" => theme.green,
                 "opened" | "reopened" => theme.info,
                 _ => theme.muted_foreground,
@@ -172,16 +183,11 @@ impl Inbox {
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 )
                 .when(pr.events > 1, |row| row.child(format!("×{}", pr.events)));
-            (
-                pr.title.clone(),
-                format!(
-                    "{} · {} by {} · {}",
-                    pr.reference(),
-                    pr.action,
-                    pr.actor,
-                    pr.title
-                ),
-            )
+            let mut hint = format!("{} · {} by {}", pr.reference(), pr.action, pr.actor);
+            if !pr.reviewers.is_empty() {
+                hint.push_str(&format!(" · reviewers: {}", pr.reviewers.join(", ")));
+            }
+            (pr.title.clone(), format!("{hint} · {}", pr.title))
         } else {
             let title = crate::actions::attention_preview(&msg.body);
             (title.clone(), title)
@@ -220,5 +226,12 @@ impl Inbox {
                         s.change_bot_view(id, true, cx);
                     })),
             )
+            .when(personal, |row| {
+                row.child(
+                    status_chip("@YOU", Some(theme.warning), cx)
+                        .id("review-you")
+                        .test_support(),
+                )
+            })
     }
 }

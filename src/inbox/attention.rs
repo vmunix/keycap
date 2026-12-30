@@ -16,6 +16,7 @@ pub(super) type AttentionItem = (std::cmp::Reverse<i64>, String, u32, String);
 enum Reason {
     Reply,
     Mention,
+    Review,
     Feed,
     Saved,
 }
@@ -53,8 +54,11 @@ impl Hit {
             return None;
         }
         let reason = directed(msg, uid).or_else(|| {
-            (quiet && !msg.meta.bot && !bots.contains(&sender.to_ascii_lowercase()))
-                .then_some(Reason::Feed)
+            if msg.meta.bot || bots.contains(&sender.to_ascii_lowercase()) {
+                (msg.meta.text && history::review_for(msg, me)).then_some(Reason::Review)
+            } else {
+                quiet.then_some(Reason::Feed)
+            }
         })?;
         Some(Self {
             reason,
@@ -70,6 +74,8 @@ struct Progress {
     #[serde(default)]
     read: u32,
     through: u32,
+    #[serde(default)]
+    scanned_reviews: bool,
     target: u32,
     quiet: bool,
     pending: BTreeMap<u32, Hit>,
@@ -87,6 +93,14 @@ struct Progress {
 }
 
 impl Progress {
+    // Older indexes skipped review requests. Revisit only their unread
+    // range, keeping saved and dismissed message IDs intact.
+    fn restore_cursor(&mut self) {
+        if !self.scanned_reviews {
+            self.through = self.read;
+        }
+    }
+
     fn items(&self, saved: bool) -> &BTreeMap<u32, Hit> {
         if saved { &self.saved } else { &self.pending }
     }
@@ -121,6 +135,7 @@ impl Progress {
             }
         }
         self.through = through;
+        self.scanned_reviews = true;
         max_new
     }
 
@@ -129,8 +144,9 @@ impl Progress {
         self.through = self.read;
         // Sender names live in memory only. Rebuild restored unread feed hits
         // from the service with the new list.
-        self.pending
-            .retain(|_, h| h.reason != Reason::Feed || !h.author.is_empty());
+        self.pending.retain(|_, h| {
+            h.reason != Reason::Review && (h.reason != Reason::Feed || !h.author.is_empty())
+        });
         self.exclude_bots(bots);
     }
 
@@ -482,7 +498,12 @@ impl Inbox {
             };
             if !state.uid.is_empty() && !cfg!(test) {
                 match crate::settings::load_state(&state.file()) {
-                    Ok(index) => state.index = index,
+                    Ok(index) => {
+                        state.index = index;
+                        for p in state.index.values_mut() {
+                            p.restore_cursor();
+                        }
+                    }
                     Err(_) => state.read_only = true,
                 }
             }
@@ -559,24 +580,19 @@ impl Inbox {
         if self.settings.bots == bots {
             return;
         }
-        let removed_bot = self.settings.bots.iter().any(|b| !bots.contains(b));
         self.settings.bots = bots;
-        if removed_bot {
-            // Avoid firing desktop notifications for historical bot posts when unmarking.
-            for id in self.settings.quiet.clone() {
-                self.advance_notify_baseline(&id);
-            }
-        }
         self.persist_settings(cx);
         self.history.remeasure();
-        // Discard a walk using the old account list. Reclassify unread feed posts.
+        // Discard a walk using the old account list. Reclassify unread reviews and feed posts.
         self.attention.active = None;
         for c in &self.chats {
             if let Some(p) = self.attention.index.get_mut(&c.id) {
                 p.digest = None;
                 p.restore = None;
                 p.walk = None;
-                if p.quiet {
+                if p.read < p.target {
+                    // Suppress old hits while preserving unscanned alerts.
+                    self.updates.advance_notify_through(&c.id, p.through);
                     p.reclassify(&self.settings.bots);
                 }
             }
@@ -999,6 +1015,7 @@ impl Inbox {
             Reason::Saved => ("SAVED", "Saved for later", theme.info),
             Reason::Mention => ("MENTION", "Mention", theme.info),
             Reason::Reply => ("REPLY", "Reply to you", theme.green),
+            Reason::Review => ("REVIEW", "Review requested from you", theme.warning),
             Reason::Feed => ("FEED", "Person in a quiet feed", theme.muted_foreground),
         };
         let time = jiff::Timestamp::from_millisecond(hit.time)

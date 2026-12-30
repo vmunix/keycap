@@ -55,6 +55,13 @@ pub(super) struct Updates {
     pub(super) last_notification: Option<String>,
 }
 
+impl Updates {
+    pub(super) fn advance_notify_through(&mut self, chat_id: &str, through: u32) {
+        let seen = self.notify_since.entry(chat_id.to_owned()).or_default();
+        *seen = (*seen).max(through);
+    }
+}
+
 impl Inbox {
     pub(super) fn identify(&mut self, cx: &mut Context<Self>) {
         let Some(Backend(path)) = self.backend.clone() else {
@@ -471,21 +478,13 @@ impl Inbox {
 
     pub(super) fn advance_notify_baseline(&mut self, chat_id: &str) {
         if let Some(latest) = self.chat(chat_id).map(|c| c.latest) {
-            self.updates
-                .notify_since
-                .entry(chat_id.to_owned())
-                .and_modify(|seen| *seen = (*seen).max(latest))
-                .or_insert(latest);
+            self.updates.advance_notify_through(chat_id, latest);
         }
     }
 
     pub(super) fn advance_all_notify_baselines(&mut self) {
         for chat in &self.chats {
-            self.updates
-                .notify_since
-                .entry(chat.id.clone())
-                .and_modify(|seen| *seen = (*seen).max(chat.latest))
-                .or_insert(chat.latest);
+            self.updates.advance_notify_through(&chat.id, chat.latest);
         }
     }
 

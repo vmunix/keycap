@@ -4,6 +4,47 @@ use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindo
 use serde_json::json;
 
 #[test]
+fn upgrading_rescans_unread_reviews_once_and_keeps_user_choices() {
+    let mut p: Progress = serde_json::from_value(json!({
+        "read": 4, "through": 7, "target": 7, "quiet": false,
+        "pending": {}, "dismissed": [6], "saved": {"3":{"reason":"Saved","time":50}}
+    }))
+    .unwrap();
+    p.restore_cursor();
+    assert_eq!(p.through, 4);
+    p.finish(7, vec![(6, reply())]);
+    assert!(p.pending.is_empty());
+    assert!(p.saved.contains_key(&3));
+    let mut restored: Progress = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+    restored.restore_cursor();
+    assert_eq!(restored.through, 7);
+}
+
+#[test]
+fn review_hits_require_a_bot_and_an_exact_account_match() {
+    let mut msg = preview::conversations().remove(0).messages.remove(0);
+    msg.body =
+        "? app#4 review requested from Jo by kai: Cache\nhttps://github.com/team/app/pull/4".into();
+    let bots = ["maya".into()].into();
+    let hit = |msg: &crate::chat::Message, me: &str, bots: &std::collections::BTreeSet<String>| {
+        Hit::from_message(msg, me, &[1], false, bots)
+    };
+    assert!(hit(&msg, "jo", &Default::default()).is_none());
+    assert!(hit(&msg, "joe", &bots).is_none());
+    let review = hit(&msg, "jo", &bots).unwrap();
+    assert_eq!(review.reason, Reason::Review);
+    let mut p = Progress::default();
+    p.observe(0, 5, false);
+    p.finish(5, vec![(5, review)]);
+    p.observe(5, 5, false);
+    assert!(p.pending.is_empty());
+    msg.meta.bot = true;
+    assert!(hit(&msg, "jo", &Default::default()).is_some());
+    msg.body = msg.body.replace("/pull/4", "/pull/9");
+    assert!(hit(&msg, "jo", &bots).is_none());
+}
+
+#[test]
 fn identity_and_reason_are_explicit() {
     let mut msg = preview::conversations().remove(0).messages.remove(0);
     let bots = ["maya".into()].into();

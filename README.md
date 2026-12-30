@@ -53,6 +53,7 @@ Type `:` and a name or open the emoji picker for stock and current-team emoji.
 
 Choose **Catch up** in Needs me to see unread activity by conversation. Press Enter to open the first unread post. Muted chats stay out of this view.
 
+Needs me includes unread GitHub review requests from bots when the requested handle matches your Keybase username.
 In Needs me, use J/K to move, Enter to open, S to save or remove and V to switch to Saved.
 You can also save from message actions. Saved references stay on this device.
 
