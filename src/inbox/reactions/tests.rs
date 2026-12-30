@@ -615,6 +615,58 @@ fn keyboard_and_mouse_dispatch_and_restore_the_draft(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn reaction_ownership_is_independent_of_hover(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme;
+
+    cx.update(init);
+    let (window, view) = fixture(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        let message = ("message", 31usize);
+        let mine = ("reaction", 0usize);
+        let other = ("reaction", 1usize);
+        let bounds = w.within(message).find(mine).bounds();
+        let paint = |w: &gpui_kit::Window| {
+            // GPUI paints the button fill and border separately.
+            let quads = w.painted_quads();
+            let mut button = quads
+                .iter()
+                .filter(|q| q.bounds == bounds.scale(w.scale_factor()));
+            let fill = button.clone().find(|q| q.border_color.a == 0.).unwrap();
+            let edge = button.find(|q| q.border_color.a > 0.).unwrap();
+            (edge.border_color, fill.background)
+        };
+        let idle = paint(w);
+        assert_eq!(idle.0, cx.theme().primary);
+        w.within(message).hover(mine, cx);
+        assert_ne!(paint(w).1, idle.1);
+        assert_eq!(paint(w).0, idle.0);
+        w.within(message).hover(other, cx);
+        assert_eq!(paint(w), idle);
+        assert_eq!(w.within(message).find(mine).checked(), Some(true));
+        assert_eq!(w.within(message).find(other).checked(), Some(false));
+        view.update(cx, |s, cx| {
+            s.inbox_offline = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(paint(w).0, cx.theme().primary.opacity(0.5));
+        assert_eq!(w.within(message).find(mine).checked(), Some(true));
+        view.update(cx, |s, cx| {
+            s.inbox_offline = false;
+            s.chats[0].messages[0].meta.reactions[0].1 = vec!["eli".into()];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let chip = w.within(message).find(mine);
+        assert_eq!(chip.checked(), Some(false));
+        assert_eq!(chip.bounds(), bounds);
+        assert_eq!(paint(w).1, idle.1);
+        assert_ne!(paint(w).0, idle.0);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn reactions_stay_closer_to_their_message_than_the_next_line(cx: &mut TestAppContext) {
     cx.update(init);
     let (window, view) = fixture(cx);
