@@ -11,6 +11,7 @@ impl Inbox {
     pub(in crate::inbox) fn layout_bots(&mut self, active: Option<usize>) {
         let mut hidden = HashSet::new();
         let mut runs = HashMap::new();
+        let mut pr_rows = HashMap::new();
         let chat = active.map(|i| &self.chats[i]);
         if let Some(chat) = chat {
             let people = self.timeline.people_only.as_ref() == Some(&chat.id);
@@ -60,9 +61,23 @@ impl Inbox {
                         end += 1;
                     }
                     if end > start + 1 {
-                        for msg in &chat.messages[start..end] {
+                        let messages = &chat.messages[start..end];
+                        if !expanded(first)
+                            && messages
+                                .iter()
+                                .any(|m| self.timeline.listed_bots.contains(&m.id))
+                        {
+                            let summary = pulls::Summary::new(messages);
+                            if summary.rows.values().any(Option::is_some) {
+                                pr_rows.extend(summary.rows);
+                            }
+                        }
+                        for msg in messages {
                             runs.insert(msg.id, start..end);
-                            if msg.id != first.id && !expanded(first) {
+                            if msg.id != first.id
+                                && !expanded(first)
+                                && !pr_rows.contains_key(&msg.id)
+                            {
                                 hidden.insert(msg.id);
                             }
                         }
@@ -71,7 +86,11 @@ impl Inbox {
                 }
             }
         }
-        if hidden != self.timeline.hidden_bots || runs != self.timeline.bot_runs {
+        if hidden != self.timeline.hidden_bots
+            || runs != self.timeline.bot_runs
+            || pr_rows != self.timeline.pr_rows
+        {
+            self.timeline.pr_rows = pr_rows;
             self.timeline.hidden_bots = hidden;
             self.timeline.bot_runs = runs;
             self.history.remeasure();
@@ -103,19 +122,90 @@ impl Inbox {
     }
 }
 
-pub(super) fn pull_count(messages: &[Message]) -> usize {
-    let mut pulls = HashSet::new();
-    for msg in messages {
-        if msg.body.contains("/pull/") {
-            for link in crate::content::links(&msg.body, "") {
-                if link.url.path_segments().and_then(|mut p| p.nth(2)) == Some("pull")
-                    && let Some(crate::media::Preview::GitHub(api)) =
-                        crate::media::Preview::from_url(link.url)
-                {
-                    pulls.insert(api.as_str().to_ascii_lowercase());
-                }
-            }
-        }
+impl Inbox {
+    pub(super) fn pr_row(&self, msg: &Message, narrow: bool, cx: &Context<Self>) -> Div {
+        let id = msg.id;
+        let theme = cx.theme();
+        let event = self.timeline.pr_rows[&id].as_ref();
+        let mut info = metadata(cx)
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(msg.time.clone());
+        let (title, hint) = if let Some(pr) = event {
+            let color = match pr.action {
+                "merged" => theme.green,
+                "opened" | "reopened" => theme.info,
+                _ => theme.muted_foreground,
+            };
+            let url = pr.url();
+            let link = url.clone();
+            info = info
+                .child(status_chip(pr.action.to_uppercase(), Some(color), cx))
+                .child(
+                    div()
+                        .id("open-pull")
+                        .test_support()
+                        .role(Role::Link)
+                        .aria_label(format!("Open {url}"))
+                        .cursor_pointer()
+                        .text_color(Self::readable_accent(theme.primary, theme.is_dark()))
+                        .max_w(rems(11.))
+                        .min_w_0()
+                        .truncate()
+                        .child(pr.reference())
+                        .tooltip(move |w, cx| {
+                            component::tooltip::Tooltip::new(link.clone()).build(w, cx)
+                        })
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+                .when(pr.events > 1, |row| row.child(format!("×{}", pr.events)));
+            (
+                pr.title.clone(),
+                format!(
+                    "{} · {} by {} · {}",
+                    pr.reference(),
+                    pr.action,
+                    pr.actor,
+                    pr.title
+                ),
+            )
+        } else {
+            let title = crate::actions::attention_preview(&msg.body);
+            (title.clone(), title)
+        };
+        let hint = format!("{hint}\nShow original post");
+        div()
+            .flex()
+            .min_w_0()
+            .gap_1p5()
+            .px_1p5()
+            .py_0p5()
+            .border_l_2()
+            .border_color(theme.border)
+            .when(narrow, |row| row.flex_col())
+            .when(!narrow, |row| row.items_center())
+            .child(info.when(!narrow, |el| el.max_w(relative(0.5))))
+            .child(
+                div()
+                    .id("pr-title")
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(hint.clone())
+                    .cursor_pointer()
+                    .min_w_0()
+                    .when(!narrow, |el| el.flex_1())
+                    .truncate()
+                    .child(title)
+                    .tooltip(move |w, cx| {
+                        component::tooltip::Tooltip::new(hint.clone())
+                            .max_w(rems(28.))
+                            .build(w, cx)
+                    })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.change_bot_view(id, true, cx);
+                    })),
+            )
     }
-    pulls.len()
 }
