@@ -97,6 +97,7 @@ enum Command {
     SearchInbox,
     ToggleSidebar,
     Details,
+    PeopleOnly,
     Preferences,
     Sections,
     Feeds,
@@ -124,6 +125,10 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Back, "Go back"),
     (Command::Forward, "Go forward"),
     (Command::Details, "Toggle conversation inspector"),
+    (
+        Command::PeopleOnly,
+        "Toggle people only · hide routine bot posts",
+    ),
     (Command::Latest, "Jump to latest message"),
     (Command::Unread, "Jump to first unread"),
     (Command::MarkRead, "Mark conversation as read"),
@@ -454,6 +459,7 @@ impl Inbox {
                         | Command::Older
                         | Command::Pin
                         | Command::Search
+                        | Command::PeopleOnly
                         | Command::Details
                 ))
                 && (live || !matches!(cmd, Command::MarkRead | Command::MarkUnread))
@@ -503,6 +509,7 @@ impl Inbox {
             Command::SearchInbox => self.show_panel(PanelKind::SearchInbox, window, cx),
             Command::ToggleSidebar => self.toggle_sidebar(window, cx),
             Command::Details => self.toggle_details(window, cx),
+            Command::PeopleOnly => self.toggle_people_only(cx),
             Command::Latest => self.jump_latest(cx),
             Command::Unread => {
                 if let Some(chat) = self.active_chat(cx) {

@@ -409,6 +409,17 @@ impl Inbox {
                                                 s.toggle_quiet(&quiet_id, cx);
                                             })),
                                     )
+                                    .when(self.showing_thread(cx), |row| {
+                                        let active = self.timeline.people_only.as_ref() == Some(&chat.id);
+                                        row.child(Button::new("detail-people-only")
+                                            .xsmall()
+                                            .outline()
+                                            .selected(active)
+                                            .toggled(active)
+                                            .label("People only")
+                                            .tooltip("Temporarily hide routine bot posts in this chat. Auto-read pauses.")
+                                            .on_click(cx.listener(|s, _, _, cx| s.toggle_people_only(cx))))
+                                    })
                                     .child(
                                         Button::new("detail-compact-bots")
                                             .xsmall()

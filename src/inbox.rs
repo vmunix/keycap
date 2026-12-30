@@ -561,6 +561,7 @@ impl Inbox {
             self.navigation.recent.truncate(8);
         }
         self.emojis.reset_catalog();
+        self.timeline.people_only = None;
         self.timeline.expanded_bots.clear();
         let old = self.selected.replace(id.clone());
         if let Some(previous) = old.as_ref()
@@ -1076,6 +1077,10 @@ impl Inbox {
                     .when(
                         self.panel_is(PanelKind::Find) && self.showing_thread(cx),
                         |v| v.child(self.find_bar(chat, cx)),
+                    )
+                    .when(
+                        self.timeline.people_only.as_ref() == Some(&chat.id),
+                        |view| view.child(self.people_bar(cx)),
                     )
                     .when_some(self.notice(Some(chat)), |view, text| {
                         view.child(
@@ -1635,6 +1640,7 @@ impl Render for Inbox {
         }
         let (chats, active) = self.visible(cx);
         let active = chats.get(active).copied();
+        self.layout_bots(active);
         let (split, sidebar_width) = if self.sidebar_collapsed {
             (None, px(0.))
         } else {
@@ -2036,6 +2042,10 @@ mod tests {
             window.click("search", cx);
             window.input("builds", cx);
             assert_eq!(window.find("thread").label(), Some("forge #builds"));
+            window.click("toggle-details", cx);
+            assert!(window.try_find("detail-people-only").is_none());
+            window.click("close-details", cx);
+            window.click("search", cx);
             window.press("escape", cx);
             assert_eq!(window.find("thread").label(), Some("forge #api"));
             assert_eq!(history.logical_scroll_top().item_ix, initial.item_ix);

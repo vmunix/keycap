@@ -16,6 +16,8 @@ pub(super) struct Timeline {
     pub newest: u32,
     pub highlight: Option<u32>,
     pub cursor: Option<u32>,
+    pub people_only: Option<String>,
+    hidden_bots: std::collections::HashSet<u32>,
     pub expanded_bots: std::collections::BTreeSet<u32>,
     pub galleries: gallery::Galleries,
     opening_read: Option<u32>,
@@ -46,6 +48,16 @@ impl Timeline {
         } else {
             self.opening_read.unwrap_or(chat.read)
         }
+    }
+
+    // A hidden prefix can put the first painted row well past index three.
+    fn near_top(&self, chat: &Conversation, start: usize) -> bool {
+        chat.messages
+            .iter()
+            .take(start)
+            .filter(|m| !self.hidden_bots.contains(&m.id))
+            .nth(3)
+            .is_none()
     }
 
     pub fn restore(session: Session) -> Self {
@@ -132,14 +144,18 @@ impl Inbox {
         let this = cx.weak_entity();
         self.history.set_scroll_handler(move |event, _, cx| {
             if !event.is_following_tail {
-                let near_top = event.visible_range.start <= 3;
+                let start = event.visible_range.start;
                 let this = this.clone();
                 let id = id.clone();
                 cx.defer(move |cx| {
                     let _ = this.update(cx, |inbox, cx| {
                         if inbox.selected.as_ref() == Some(&id) {
                             inbox.reads.cancel();
-                            if near_top && !inbox.timeline.older_error {
+                            if !inbox.timeline.older_error
+                                && inbox
+                                    .chat(&id)
+                                    .is_some_and(|chat| inbox.timeline.near_top(chat, start))
+                            {
                                 inbox.older(cx);
                             }
                         }
@@ -391,15 +407,18 @@ impl Inbox {
             return false;
         }
         let len = chat.messages.len();
-        let next = match self
+        let current = self
             .timeline
             .cursor
-            .and_then(|id| chat.messages.iter().position(|m| m.id == id))
-        {
-            Some(i) if up => i.saturating_sub(1),
-            Some(i) => (i + 1).min(len - 1),
-            None if up => len - 1,
-            None => 0,
+            .and_then(|id| chat.messages.binary_search_by_key(&id, |m| m.id).ok());
+        let visible = |i: &usize| !self.timeline.hidden_bots.contains(&chat.messages[*i].id);
+        let next = if up {
+            (0..current.unwrap_or(len)).rev().find(visible)
+        } else {
+            (current.map_or(0, |i| i + 1)..len).find(visible)
+        };
+        let Some(next) = next.or(current) else {
+            return false;
         };
         let target_id = chat.messages[next].id;
         self.timeline.cursor = Some(target_id);
@@ -421,12 +440,8 @@ impl Inbox {
         Some((chat, index))
     }
 
-    fn can_fold_bot(&self, chat: &Conversation, msg: &crate::chat::Message) -> bool {
-        self.settings
-            .channels
-            .get(&chat.id)
-            .is_some_and(|c| c.compact_bots)
-            && msg.id != 0
+    fn routine_bot(&self, msg: &crate::chat::Message) -> bool {
+        msg.id != 0
             && msg.meta.text
             && !msg.meta.attachment
             && msg.attachment.is_none()
@@ -437,22 +452,112 @@ impl Inbox {
             && msg.meta.quote.is_none()
             && msg.meta.reactions.is_empty()
             && (msg.meta.bot
-                || self
-                    .settings
-                    .bots
-                    .contains(&username(&msg.author).to_ascii_lowercase()))
+                || (!self.settings.bots.is_empty()
+                    && self
+                        .settings
+                        .bots
+                        .contains(&username(&msg.author).to_ascii_lowercase())))
+    }
+
+    fn can_fold_bot(&self, chat: &Conversation, msg: &crate::chat::Message) -> bool {
+        self.settings
+            .channels
+            .get(&chat.id)
+            .is_some_and(|c| c.compact_bots)
+            && self.routine_bot(msg)
+    }
+
+    pub(super) fn toggle_people_only(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.active_chat(cx) else {
+            return;
+        };
+        self.timeline.people_only =
+            (self.timeline.people_only.as_ref() != Some(&chat.id)).then(|| chat.id.clone());
+        self.timeline.expanded_bots.clear();
+        self.timeline.cursor = None;
+        self.reads.cancel();
+        self.history.remeasure();
+        cx.notify();
+    }
+
+    // Keep message indices intact for paging, search and the local outbox.
+    pub(super) fn layout_bots(&mut self, active: Option<usize>) {
+        let mut hidden = std::collections::HashSet::new();
+        if let Some(chat) = active.map(|i| &self.chats[i])
+            && self.timeline.people_only.as_ref() == Some(&chat.id)
+        {
+            for msg in &chat.messages {
+                if self.routine_bot(msg)
+                    && !self.timeline.expanded_bots.contains(&msg.id)
+                    && !self.attention.is_saved(&chat.id, msg.id)
+                    && !self.is_action_target(chat, msg)
+                {
+                    hidden.insert(msg.id);
+                }
+            }
+            for msg in &chat.messages {
+                if let Some(parent) = msg.meta.reply_to {
+                    hidden.remove(&parent);
+                }
+            }
+        }
+        if hidden != self.timeline.hidden_bots {
+            self.timeline.hidden_bots = hidden;
+            self.history.remeasure();
+        }
+        if self
+            .timeline
+            .cursor
+            .is_some_and(|id| self.timeline.hidden_bots.contains(&id))
+        {
+            self.timeline.cursor = None;
+        }
+    }
+
+    pub(super) fn people_bar(&self, cx: &Context<Self>) -> Div {
+        let count = self.timeline.hidden_bots.len();
+        let theme = cx.theme();
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .bg(theme.muted)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(super::panel_label("People only", cx))
+            .child(
+                super::metadata(cx)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{count} hidden · Auto-read paused")),
+            )
+            .child(
+                Button::new("show-all-posts")
+                    .xsmall()
+                    .ghost()
+                    .label("Show all")
+                    .tooltip("Show routine bot posts and resume normal read tracking")
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_people_only(cx))),
+            )
     }
 
     // An offset inside an expanded post is invalid once it folds again.
     pub(super) fn folded_bot(&self, chat: &Conversation, msg: &crate::chat::Message) -> bool {
-        !self.timeline.expanded_bots.contains(&msg.id) && self.can_fold_bot(chat, msg)
+        self.timeline.hidden_bots.contains(&msg.id)
+            || (!self.timeline.expanded_bots.contains(&msg.id) && self.can_fold_bot(chat, msg))
     }
 
     pub(super) fn reveal_bot_row(&mut self, id: u32, cx: &mut Context<Self>) {
         if !self.timeline.expanded_bots.contains(&id)
             && let Some(chat) = self.active_chat(cx)
             && let Ok(i) = chat.messages.binary_search_by_key(&id, |m| m.id)
-            && self.can_fold_bot(chat, &chat.messages[i])
+            && (self.can_fold_bot(chat, &chat.messages[i])
+                || (self.timeline.people_only.as_ref() == Some(&chat.id)
+                    && self.routine_bot(&chat.messages[i])))
         {
             self.toggle_bot_row(id, cx);
         }
@@ -622,7 +727,11 @@ impl Inbox {
                                 return None;
                             }
                             let idx = (rel * (msgs.len() - 1) as f32).round() as usize;
-                            Some(msgs[idx.min(msgs.len() - 1)].id)
+                            msgs.iter()
+                                .enumerate()
+                                .filter(|(_, m)| !s.timeline.hidden_bots.contains(&m.id))
+                                .min_by_key(|(i, _)| i.abs_diff(idx))
+                                .map(|(_, m)| m.id)
                         });
                         if let Some(target) = target {
                             if s.panel_is(PanelKind::Find) {
@@ -731,7 +840,7 @@ impl Inbox {
         };
         let local = outgoing(index);
         let range = self.timeline.galleries.range(index);
-        if range.start != index {
+        if range.start != index || self.timeline.hidden_bots.contains(&msg.id) {
             return div().h(px(0.)).into_any_element();
         }
         let gallery = range.len() > 1;
@@ -741,7 +850,10 @@ impl Inbox {
             msg
         };
         let theme = cx.theme();
-        let prev = index.checked_sub(1).and_then(at);
+        let prev = (0..index)
+            .rev()
+            .filter_map(at)
+            .find(|m| !self.timeline.hidden_bots.contains(&m.id));
         let day = !msg.day.is_empty() && prev.is_none_or(|m| m.day != msg.day);
         let read = self.timeline.read_boundary(chat);
         let unread = read < last.id
@@ -1191,6 +1303,103 @@ mod tests {
     use gpui_kit::{
         AppContext, ListOffset, TestAppContext, base::Root, px, size, test::TestWindowExt,
     };
+
+    #[test]
+    fn hidden_prefix_does_not_block_older_history() {
+        let mut chat = preview::conversations().remove(0);
+        chat.messages = page(1..=10).messages;
+        let mut timeline = super::Timeline::default();
+        timeline.hidden_bots.extend(1..=6);
+        assert!(timeline.near_top(&chat, 6));
+        assert!(timeline.near_top(&chat, 9));
+        assert!(!timeline.near_top(&chat, 10));
+    }
+
+    #[gpui_kit::test]
+    fn people_only_skips_a_hidden_prefix_in_the_virtual_list(cx: &mut TestAppContext) {
+        cx.update(init);
+        let handle = cx.open_window(size(px(940.), px(620.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), w, cx);
+                inbox.selected = Some("api".into());
+                inbox.chats[0].messages.clear();
+                inbox.reset_history(cx);
+                let mut rows = page(1..=100);
+                for msg in &mut rows.messages[..10] {
+                    msg.meta.bot = true;
+                    msg.meta.text = true;
+                }
+                inbox.accept_history(rows, cx);
+                inbox.toggle_people_only(cx);
+                inbox
+            });
+            Root::new(v, w, cx)
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.press("j", cx);
+            w.render_frame(cx);
+            assert!(w.find(("message", 11usize)).visible());
+            assert!(w.within(("message", 11usize)).find("cursor-rail").visible());
+            assert!(w.try_find(("message", 10usize)).is_none());
+            w.click("show-all-posts", cx);
+            w.press("j", cx);
+            assert!(w.find(("message", 1usize)).visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn people_only_keeps_context_and_skips_hidden_rows(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(1100.), px(720.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                let chat = &mut chats[0];
+                chat.read = 1;
+                let rows = &mut chat.messages;
+                rows[0].meta.bot = true;
+                rows[1].meta.reply_to = Some(1);
+                rows[2].author = "buildbot".into();
+                rows[3].meta.bot = true;
+                rows[4].meta.bot = true; // replies to the current user
+                let mut inbox = Inbox::new(chats, w, cx);
+                inbox.settings.bots.insert("buildbot".into());
+                inbox.toggle_saved("api", 4, cx);
+                inbox
+            });
+            entity = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        let v = entity.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("toggle-details", cx);
+            w.click("detail-people-only", cx);
+            assert_eq!(w.find("detail-people-only").checked(), Some(true));
+            for i in 1usize..=5 {
+                assert_eq!(w.try_find(("message", i)).is_some(), i != 3);
+            }
+            v.update(cx, |s, cx| {
+                s.timeline.cursor = Some(2);
+                assert!(s.step_cursor(false, cx));
+                assert_eq!(s.timeline.cursor, Some(4));
+                assert!(s.step_cursor(true, cx));
+                assert_eq!(s.timeline.cursor, Some(2));
+                s.jump_to_message("api", 3, cx);
+            });
+            w.render_frame(cx);
+            assert!(w.find(("message", 3usize)).visible());
+            w.click("show-all-posts", cx);
+            assert_eq!(w.find("detail-people-only").checked(), Some(false));
+            w.click("detail-people-only", cx);
+            w.press("ctrl-tab", cx);
+            assert!(w.try_find("show-all-posts").is_none());
+            assert_eq!(v.read(cx).chats[0].read, 1);
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn compact_bots_keep_people_and_attention_visible(cx: &mut TestAppContext) {
