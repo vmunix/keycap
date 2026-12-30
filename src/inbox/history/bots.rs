@@ -140,7 +140,7 @@ impl Inbox {
             .flex()
             .items_center()
             .gap_1p5()
-            .child(msg.time.clone());
+            .child(div().w(rems(2.75)).flex_shrink_0().child(msg.time.clone()));
         let (title, hint) = if let Some(pr) = event {
             let color = match pr.action {
                 "merged" => theme.green,
@@ -150,7 +150,11 @@ impl Inbox {
             let url = pr.url();
             let link = url.clone();
             info = info
-                .child(status_chip(pr.action.to_uppercase(), Some(color), cx))
+                .child(
+                    status_chip(pr.action.to_uppercase(), Some(color), cx)
+                        .w(px(68.))
+                        .text_center(),
+                )
                 .child(
                     div()
                         .id("open-pull")
@@ -159,7 +163,6 @@ impl Inbox {
                         .aria_label(format!("Open {url}"))
                         .cursor_pointer()
                         .text_color(Self::readable_accent(theme.primary, theme.is_dark()))
-                        .max_w(rems(11.))
                         .min_w_0()
                         .truncate()
                         .child(pr.reference())
@@ -194,7 +197,9 @@ impl Inbox {
             .border_color(theme.border)
             .when(narrow, |row| row.flex_col())
             .when(!narrow, |row| row.items_center())
-            .child(info.when(!narrow, |el| el.max_w(relative(0.5))))
+            .child(info.when(!narrow && event.is_some(), |el| {
+                el.w(rems(18.)).max_w(relative(0.5)).flex_shrink_0()
+            }))
             .child(
                 div()
                     .id("pr-title")
