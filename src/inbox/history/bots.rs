@@ -139,6 +139,16 @@ impl Inbox {
     }
 }
 
+fn pr_metadata(msg: &Message, cx: &App) -> Div {
+    metadata(cx)
+        .text_size(rems(0.6875))
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(div().w(rems(2.5)).flex_shrink_0().child(msg.time.clone()))
+}
+
 impl Inbox {
     pub(super) fn toggle_dependencies(&mut self, id: u32, cx: &mut Context<Self>) {
         let Some(group) = self.timeline.dependency_group(id).map(<[_]>::to_vec) else {
@@ -195,21 +205,17 @@ impl Inbox {
             .flex_col()
             .min_w_0()
             .child(
-                metadata(cx)
+                pr_metadata(msg, cx)
                     .id("dependency-group")
                     .test_support()
                     .role(Role::Button)
                     .aria_label(format!("{action} {label}"))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
                     .px_1p5()
                     .py_0p5()
                     .border_l_2()
                     .border_color(cx.theme().border)
                     .cursor_pointer()
                     .hover(|row| row.bg(cx.theme().muted))
-                    .child(div().w(rems(2.75)).flex_shrink_0().child(msg.time.clone()))
                     .child(status_chip("DEPS", None, cx).w(px(68.)).text_center())
                     .child(
                         Icon::new(if open {
@@ -235,12 +241,7 @@ impl Inbox {
                 .as_deref()
                 .is_some_and(|me| pr.requested_from(me))
         });
-        let mut info = metadata(cx)
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(div().w(rems(2.75)).flex_shrink_0().child(msg.time.clone()));
+        let mut info = pr_metadata(msg, cx);
         let (title, hint) = if let Some(pr) = event {
             let color = match pr.action {
                 _ if personal => theme.warning,
@@ -250,7 +251,13 @@ impl Inbox {
                 _ => theme.muted_foreground,
             };
             let url = pr.url();
-            let link = url.clone();
+            let count = if pr.events.len() > 1 {
+                format!(" · ×{} updates", pr.events.len())
+            } else {
+                String::new()
+            };
+            let link = format!("{url}{count}");
+            let accent = Self::readable_accent(theme.primary, theme.is_dark());
             info = info
                 .child(
                     status_chip(pr.action.to_uppercase(), Some(color), cx)
@@ -264,11 +271,8 @@ impl Inbox {
                         .role(Role::Link)
                         .aria_label(format!("Open {url}"))
                         .cursor_pointer()
-                        .text_color(if quiet {
-                            theme.muted_foreground
-                        } else {
-                            Self::readable_accent(theme.primary, theme.is_dark())
-                        })
+                        .text_color(theme.muted_foreground)
+                        .hover(move |el| el.text_color(accent).underline())
                         .min_w_0()
                         .flex()
                         .child(
@@ -291,11 +295,8 @@ impl Inbox {
                             component::tooltip::Tooltip::new(link.clone()).build(w, cx)
                         })
                         .on_click(move |_, _, cx| cx.open_url(&url)),
-                )
-                .when(pr.events.len() > 1, |row| {
-                    row.child(format!("×{}", pr.events.len()))
-                });
-            let mut hint = format!("{} · {} by {}", pr.reference(), pr.action, pr.actor);
+                );
+            let mut hint = format!("{}{count} · {} by {}", pr.reference(), pr.action, pr.actor);
             if !pr.reviewers.is_empty() {
                 hint.push_str(&format!(" · reviewers: {}", pr.reviewers.join(", ")));
             }
@@ -317,7 +318,7 @@ impl Inbox {
             .when(narrow, |row| row.flex_col())
             .when(!narrow, |row| row.items_center())
             .child(info.when(!narrow && event.is_some(), |el| {
-                el.w(rems(18.)).max_w(relative(0.6)).flex_shrink_0()
+                el.w(rems(16.)).max_w(relative(0.55)).flex_shrink_0()
             }))
             .child(
                 div()
