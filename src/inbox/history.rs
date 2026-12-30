@@ -2,6 +2,7 @@ mod bots;
 mod identity;
 mod pulls;
 pub(super) use identity::{initials, username};
+pub(super) use pulls::review_for;
 
 use super::*;
 use crate::{
@@ -1280,6 +1281,8 @@ impl Inbox {
             let mut label = String::new();
             let mut badges = Vec::new();
             let mut has_pulls = false;
+            let me = self.username.as_deref().unwrap_or_default();
+            let personal;
             if let Some(run) = run {
                 let mut badge = |name: &'static str, text: String, color| {
                     label.push_str(&text);
@@ -1297,6 +1300,7 @@ impl Inbox {
                     Some(theme.info),
                 );
                 let digest = pulls::Summary::new(&chat.messages[run.clone()]);
+                personal = digest.requests_review(me);
                 let count = digest.linked;
                 let outcomes = digest.outcomes();
                 if !outcomes.is_empty() {
@@ -1310,6 +1314,11 @@ impl Inbox {
                         None,
                     );
                 }
+            } else {
+                personal = review_for(msg, me);
+            }
+            if personal {
+                summary = format!("@YOU · {summary}");
             }
             label.push_str(&summary);
             let action = if listed {
@@ -1379,6 +1388,9 @@ impl Inbox {
                         .flex_1()
                         .truncate()
                         .when(rollup, |text| text.text_color(theme.muted_foreground))
+                        .when(personal, |text| {
+                            text.text_color(Self::readable_accent(theme.warning, theme.is_dark()))
+                        })
                         .child(summary),
                 );
             body.flex()
@@ -1880,6 +1892,42 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_personal_review_stays_visible_when_combined_or_filtered(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(1000.), px(520.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                let mut rows = page(1..=2);
+                for (msg, name) in rows.messages.iter_mut().zip(["jo", "sam"]) {
+                    msg.meta.text = true;
+                    msg.meta.bot = true;
+                    msg.body = format!("? app#9 review requested from {name} by kai: Cache files\nhttps://github.com/team/app/pull/9");
+                }
+                chats[0].messages = rows.messages;
+                let mut s = Inbox::new(chats, w, cx);
+                s.username = Some("Jo".into());
+                s.settings.update_channel("api", |c| c.compact_bots = true);
+                s
+            });
+            entity = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("bot-rollup").label().unwrap().contains("@YOU"));
+            w.click("bot-rollup", cx);
+            assert!(w.within(("message", 2usize)).find("review-you").visible());
+            assert!(w.within(("message", 1usize)).try_find("pr-title").is_none());
+            entity.unwrap().update(cx, |s, cx| s.toggle_people_only(cx));
+            w.render_frame(cx);
+            assert!(w.find(("message", 1usize)).visible());
+            assert!(w.try_find(("message", 2usize)).is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn pr_list_keeps_latest_events_and_reaches_the_originals(cx: &mut TestAppContext) {
         fn posts(end: u32) -> ThreadPage {
             let mut rows = page(1..=end);
@@ -2013,7 +2061,7 @@ mod tests {
                 let mut chats = preview::conversations();
                 let rows = &mut chats[0].messages;
                 *rows = page(1..=55).messages;
-                for m in rows {
+                for m in rows.iter_mut() {
                     m.meta.text = true;
                     m.meta.bot = true;
                     m.author = "long_automation_account".into();
@@ -2022,7 +2070,9 @@ mod tests {
                         m.id % 35 + 1
                     );
                 }
+                rows[20].body = "? app#22 review requested from jo by june: Update files\nhttps://github.com/example/app/pull/22".into();
                 let mut s = Inbox::new(chats, w, cx);
+                s.username = Some("jo".into());
                 s.settings.font_size = 22;
                 s.settings.update_channel("api", |c| c.compact_bots = true);
                 s
@@ -2051,6 +2101,7 @@ mod tests {
             let title = row.find("pr-title").bounds();
             assert!(link.size.width < title.size.width / 2.);
             assert!(link.bottom() <= title.top());
+            assert!(row.find("review-you").bounds().size.width < title.size.width / 2.);
             assert!(title.right() <= edge && link.right() <= edge);
         })
         .unwrap();
