@@ -721,6 +721,14 @@ mod tests {
             gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(17.6));
             w.render_frame(cx);
             assert!(w.find("composer").bounds().right() > w.find("detail-pane").bounds().left());
+
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(19.2));
+            w.render_frame(cx);
+            let pane = w.find("detail-pane").bounds();
+            let first = w.find("channel-github-default").bounds();
+            let last = w.find("channel-github-off").bounds();
+            assert_eq!(first.top(), last.top());
+            assert!(first.left() >= pane.left() && last.right() <= pane.right());
         })
         .unwrap();
     }
