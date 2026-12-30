@@ -27,7 +27,7 @@ use gpui_kit::{
     base::Selectable,
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{Input, InputEvent, InputState},
     },
     prelude::*,
@@ -64,6 +64,40 @@ pub(super) fn on_visible(
                 });
             }
         },
+    )
+}
+
+// Keep the frame and separators outside the individual hit targets.
+fn control_strip(cx: &App, controls: impl IntoIterator<Item = impl IntoElement>) -> Div {
+    let theme = cx.theme();
+    let mut strip = div()
+        .flex()
+        .flex_shrink_0()
+        .h_6()
+        .border_1()
+        .border_color(theme.input)
+        .rounded(px(2.))
+        .bg(theme.background);
+    for (i, control) in controls.into_iter().enumerate() {
+        if i > 0 {
+            strip = strip.child(div().w(px(1.)).flex_shrink_0().bg(theme.border));
+        }
+        strip = strip.child(control);
+    }
+    strip
+}
+
+fn segment(button: Button) -> Button {
+    button.ghost().compact().rounded(px(0.)).h_full()
+}
+
+fn accent_segment(button: Button, cx: &App) -> Button {
+    let theme = cx.theme();
+    segment(button).custom(
+        ButtonCustomVariant::new(cx)
+            .foreground(Inbox::readable_accent(theme.primary, theme.is_dark()))
+            .hover(theme.accent)
+            .active(theme.list_active),
     )
 }
 

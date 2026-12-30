@@ -3,7 +3,7 @@ mod viewer;
 pub(super) use video::Video;
 pub(super) use viewer::Viewer;
 
-use super::{Backend, Conversation, Inbox};
+use super::{Backend, Conversation, Inbox, accent_segment, control_strip, segment};
 use crate::chat::{ChatKind, Message};
 use crate::media::{Attachment, CacheKey, Card, Item, Preview, State, Target};
 use gpui_kit::{
@@ -937,14 +937,15 @@ impl Inbox {
                                         card.host()
                                     ))
                             };
-                            let row = line.child(action);
                             if manual_github || item.auto(Some(&chat.id), &self.settings) {
-                                row
+                                line.child(action)
                             } else {
-                                row.child(
-                                    button(card.allow_label(), Intent::Always)
-                                        .tooltip(card.allow_hint_for(&chat.id, &self.settings)),
-                                )
+                                let allow = button(card.allow_label(), Intent::Always)
+                                    .tooltip(card.allow_hint_for(&chat.id, &self.settings));
+                                line.child(control_strip(
+                                    cx,
+                                    [accent_segment(action, cx), segment(allow)],
+                                ))
                             }
                         }
                     };
@@ -1320,10 +1321,17 @@ mod tests {
                 "object":{"mimeType":"image/gif","size":24}
             }),
         );
+        cx.simulate_window_resize(window.into(), size(px(720.), px(620.)));
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find("Load once").visible());
             assert!(window.find("Always allow").visible());
+            let once = window.find("Load once").bounds();
+            let allow = window.find("Always allow").bounds();
+            assert_eq!(once.top(), allow.top());
+            assert_eq!(once.bottom(), allow.bottom());
+            assert_eq!(once.right() + px(1.), allow.left());
+            assert!(allow.right() <= window.find(("message", 1usize)).bounds().right());
             assert!(window.find("Play").visible());
             assert!(window.try_find("Stop").is_none());
         })
