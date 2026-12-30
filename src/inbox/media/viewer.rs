@@ -962,7 +962,7 @@ mod tests {
     #[gpui_kit::test]
     fn portrait_fits_the_viewport_and_zoom_scrolls_on_both_axes(cx: &mut TestAppContext) {
         cx.update(crate::init);
-        let window = cx.open_window(size(px(800.), px(480.)), |window, cx| {
+        let window = cx.open_window(size(px(380.), px(240.)), |window, cx| {
             let frame = image::Frame::new(image::RgbaImage::new(600, 1400));
             let slide = Slide {
                 preview: Arc::new(RenderImage::new(vec![frame])),
@@ -977,11 +977,13 @@ mod tests {
             w.set_scale_factor(1.);
             w.render_frame(cx);
             let area = w.find("image-viewport").bounds();
-            assert!(area.bottom() <= px(480.));
+            assert!(area.bottom() <= px(240.));
             assert_eq!(w.find("viewer-image").bounds(), area);
             let fit = w.find("Fit").bounds();
             let actual = w.find("100%").bounds();
             let double = w.find("200%").bounds();
+            assert_eq!(fit.top(), double.top());
+            assert!(double.right() <= px(380.));
             assert_eq!(fit.right() + px(1.), actual.left());
             assert_eq!(actual.right() + px(1.), double.left());
             assert_eq!(w.find("Fit").checked(), Some(true));
