@@ -254,6 +254,7 @@ impl Inbox {
             .or_default()
             .observe(&page.messages);
         let mut jump = None;
+        let mut reveal = None;
         if adding {
             if let Some(first) = chat.messages.first() {
                 page.messages.retain(|m| m.id < first.id);
@@ -339,6 +340,14 @@ impl Inbox {
         } else if let Some(position) = anchor {
             let i = chat.messages.partition_point(|m| m.id < position.message);
             if i < chat.messages.len() {
+                // Catch up can target read + 1 before its scan completes.
+                // If that ID is a control event, reveal the row we scroll to
+                // without highlighting it as an exact search or saved hit.
+                if self.timeline.highlight == Some(position.message)
+                    && chat.messages[i].id != position.message
+                {
+                    reveal = Some(chat.messages[i].id);
+                }
                 self.history.scroll_to(ListOffset {
                     item_ix: self.timeline.galleries.row(i),
                     offset_in_item: if self.timeline.galleries.row(i) == i
@@ -375,7 +384,11 @@ impl Inbox {
         if let Some(id) = self.timeline.highlight.take()
             && self.panel.is_none()
         {
-            self.flash_hit(id, cx);
+            if let Some(row) = reveal {
+                self.reveal_bot_row(row, cx);
+            } else {
+                self.flash_hit(id, cx);
+            }
         }
         self.sync_media(cx);
     }
@@ -1674,6 +1687,38 @@ mod tests {
                 s.layout_bots(Some(0));
                 assert_eq!(s.history.logical_scroll_top().item_ix, 0);
                 assert_eq!(s.timeline.cursor, Some(1));
+            });
+            Root::new(v, w, cx)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn catch_up_reveals_a_filtered_post_after_a_control_event(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |w, cx| {
+            let v = cx.new(|cx| Inbox::new(preview::conversations(), w, cx));
+            v.update(cx, |s, cx| {
+                s.selected = Some("api".into());
+                s.chats[0].messages.clear();
+                s.chats[0].read = 1;
+                s.reset_history(cx);
+                s.toggle_people_only(cx);
+                s.timeline.positions.insert(
+                    "api".into(),
+                    super::Position {
+                        message: 2,
+                        offset: 0.,
+                    },
+                );
+                s.timeline.highlight = Some(2);
+                let mut rows = page(1..=5);
+                rows.messages.remove(1);
+                rows.messages[1].meta.text = true;
+                rows.messages[1].meta.bot = true;
+                s.accept_history(rows, cx);
+                assert!(s.timeline.expanded_bots.contains(&3));
+                assert!(s.find_hit.is_none());
+                assert_eq!(s.chats[0].read, 1);
             });
             Root::new(v, w, cx)
         });
