@@ -1,3 +1,4 @@
+mod bots;
 mod identity;
 pub(super) use identity::{initials, username};
 
@@ -18,6 +19,7 @@ pub(super) struct Timeline {
     pub cursor: Option<u32>,
     pub people_only: Option<String>,
     hidden_bots: std::collections::HashSet<u32>,
+    bot_runs: HashMap<u32, std::ops::Range<usize>>,
     pub expanded_bots: std::collections::BTreeSet<u32>,
     pub galleries: gallery::Galleries,
     opening_read: Option<u32>,
@@ -480,40 +482,6 @@ impl Inbox {
         cx.notify();
     }
 
-    // Keep message indices intact for paging, search and the local outbox.
-    pub(super) fn layout_bots(&mut self, active: Option<usize>) {
-        let mut hidden = std::collections::HashSet::new();
-        if let Some(chat) = active.map(|i| &self.chats[i])
-            && self.timeline.people_only.as_ref() == Some(&chat.id)
-        {
-            for msg in &chat.messages {
-                if self.routine_bot(msg)
-                    && !self.timeline.expanded_bots.contains(&msg.id)
-                    && !self.attention.is_saved(&chat.id, msg.id)
-                    && !self.is_action_target(chat, msg)
-                {
-                    hidden.insert(msg.id);
-                }
-            }
-            for msg in &chat.messages {
-                if let Some(parent) = msg.meta.reply_to {
-                    hidden.remove(&parent);
-                }
-            }
-        }
-        if hidden != self.timeline.hidden_bots {
-            self.timeline.hidden_bots = hidden;
-            self.history.remeasure();
-        }
-        if self
-            .timeline
-            .cursor
-            .is_some_and(|id| self.timeline.hidden_bots.contains(&id))
-        {
-            self.timeline.cursor = None;
-        }
-    }
-
     pub(super) fn people_bar(&self, cx: &Context<Self>) -> Div {
         let count = self.timeline.hidden_bots.len();
         let theme = cx.theme();
@@ -559,22 +527,51 @@ impl Inbox {
                 || (self.timeline.people_only.as_ref() == Some(&chat.id)
                     && self.routine_bot(&chat.messages[i])))
         {
-            self.toggle_bot_row(id, cx);
+            self.timeline.expanded_bots.insert(id);
+            if !matches!(self.status, Status::Preview) {
+                self.history.remeasure_items(i..i + 1);
+            }
+            cx.notify();
         }
     }
 
     fn toggle_bot_row(&mut self, id: u32, cx: &mut Context<Self>) {
-        let Some(chat) = self.active_chat(cx) else {
+        let (chats, active) = self.visible(cx);
+        let Some(&index) = chats.get(active) else {
             return;
         };
+        self.layout_bots(Some(index));
+        let chat = &self.chats[index];
         let Ok(i) = chat.messages.binary_search_by_key(&id, |m| m.id) else {
             return;
         };
-        if !self.timeline.expanded_bots.remove(&id) {
-            self.timeline.expanded_bots.insert(id);
+        let range = self.timeline.bot_runs.get(&id).cloned().unwrap_or(i..i + 1);
+        let ids: Vec<_> = chat.messages[range.clone()].iter().map(|m| m.id).collect();
+        let collapse = self.timeline.expanded_bots.contains(&id);
+        if ids.len() > 1 {
+            if self
+                .timeline
+                .cursor
+                .is_some_and(|cursor| ids.contains(&cursor))
+            {
+                self.timeline.cursor = Some(ids[0]);
+            }
+            if matches!(self.status, Status::Preview) {
+                self.preview_scroll.scroll_to_item(range.start);
+            } else {
+                self.history.pause_following_tail();
+                self.history.scroll_to_reveal_item(range.start);
+            }
+        }
+        for key in ids {
+            if collapse {
+                self.timeline.expanded_bots.remove(&key);
+            } else {
+                self.timeline.expanded_bots.insert(key);
+            }
         }
         if !matches!(self.status, Status::Preview) {
-            self.history.remeasure_items(i..i + 1);
+            self.history.remeasure_items(range);
         }
         cx.notify();
     }
@@ -597,6 +594,13 @@ impl Inbox {
         let msg = &chat.messages[index];
         let msg_id = msg.id;
         let chat_id = chat.id.clone();
+        if self.collapsed_run(msg_id) {
+            if matches!(key, "space" | "enter") {
+                self.toggle_bot_row(msg_id, cx);
+                return true;
+            }
+            return false;
+        }
         match key {
             "c" => {
                 if msg.body.is_empty() {
@@ -740,7 +744,20 @@ impl Inbox {
                             } else if s.timeline.cursor.is_some() {
                                 s.timeline.cursor = Some(target);
                             }
-                            s.jump_to_message(&chat_id, target, cx);
+                            if !s.panel_is(PanelKind::Find) && s.collapsed_run(target) {
+                                s.cancel_seek(cx);
+                                let row = s.timeline.bot_runs[&target].start;
+                                if matches!(s.status, Status::Preview) {
+                                    s.preview_scroll.scroll_to_item(row);
+                                }
+                                s.history.scroll_to(ListOffset {
+                                    item_ix: row,
+                                    offset_in_item: px(0.),
+                                });
+                                cx.notify();
+                            } else {
+                                s.jump_to_message(&chat_id, target, cx);
+                            }
                         }
                     }),
                 )
@@ -844,8 +861,11 @@ impl Inbox {
             return div().h(px(0.)).into_any_element();
         }
         let gallery = range.len() > 1;
-        let last = if gallery {
-            &chat.messages[range.end - 1]
+        let run = self.timeline.bot_runs.get(&msg.id);
+        let rollup = self.collapsed_run(msg.id);
+        let end = run.filter(|_| rollup).map_or(range.end, |r| r.end);
+        let last = if end > index + 1 {
+            &chat.messages[end - 1]
         } else {
             msg
         };
@@ -877,7 +897,7 @@ impl Inbox {
         // Reserve the same space beside the text through hover and local echo
         // confirmation. Gallery actions belong to the individual photos.
         let line_height = self.prose_line_height();
-        let strip_height = (self.has_composer() && !gallery)
+        let strip_height = (self.has_composer() && !gallery && !rollup)
             .then_some(rems(line_height.0.max(if compact { 1.5 } else { 1.625 })));
         let mut gutter = if grouped {
             div()
@@ -988,8 +1008,16 @@ impl Inbox {
                                 .xsmall()
                                 .compact()
                                 .icon(IconName::ChevronDown)
-                                .accessibility_label("Collapse bot post")
-                                .tooltip("Collapse bot post · Space")
+                                .accessibility_label(if run.is_some() {
+                                    "Collapse bot updates"
+                                } else {
+                                    "Collapse bot post"
+                                })
+                                .tooltip(if run.is_some() {
+                                    "Collapse bot updates · Space"
+                                } else {
+                                    "Collapse bot post · Space"
+                                })
                                 .on_click(cx.listener(move |s, _, _, cx| s.toggle_bot_row(id, cx))),
                         )
                     })
@@ -1046,26 +1074,35 @@ impl Inbox {
         };
         let body = if folded {
             let id = msg.id;
-            let summary = crate::actions::attention_preview(&msg.body);
+            let summary = if let Some(run) = run {
+                bots::summary(&chat.messages[run.clone()])
+            } else {
+                crate::actions::attention_preview(&msg.body)
+            };
+            let action = if rollup {
+                "Expand bot updates"
+            } else {
+                "Expand bot post"
+            };
             gutter = div().into_any_element();
-            body.id("compact-post")
-                .when(self.has_composer(), react)
+            body.id(if rollup { "bot-rollup" } else { "compact-post" })
+                .when(self.has_composer() && !rollup, react)
                 .test_support()
                 .role(Role::Button)
                 .aria_label(format!(
-                    "Expand bot post · {} · {} · {summary}",
-                    msg.time, msg.author
+                    "{action} · {} · {} · {summary}",
+                    last.time, msg.author
                 ))
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .gap_2()
-                .tooltip(|w, cx| {
-                    component::tooltip::Tooltip::new("Expand bot post · Space").build(w, cx)
+                .tooltip(move |w, cx| {
+                    component::tooltip::Tooltip::new(format!("{action} · Space")).build(w, cx)
                 })
                 .on_click(cx.listener(move |s, _, _, cx| s.toggle_bot_row(id, cx)))
                 .child(Icon::new(IconName::ChevronRight).xsmall())
-                .child(super::metadata(cx).flex_shrink_0().child(msg.time.clone()))
+                .child(super::metadata(cx).flex_shrink_0().child(last.time.clone()))
                 .child(
                     div()
                         .max_w(relative(0.27))
@@ -1107,7 +1144,7 @@ impl Inbox {
             .when(
                 self.has_composer()
                     && self.settings.mark_read
-                    && range.end == chat.messages.len()
+                    && end == chat.messages.len()
                     && chat.read < chat.latest,
                 |row| row.child(self.read_marker(chat, cx)),
             )
@@ -1402,6 +1439,115 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn bot_rollups_expand_without_targeting_the_first_post(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(940.), px(720.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.selected = Some("api".into());
+                s.backend = Some(crate::backend::Backend("unused".into()));
+                s.settings.mark_read = false;
+                s.settings.update_channel("api", |c| c.compact_bots = true);
+                s.chats[0].messages.clear();
+                s.reset_history(cx);
+                let mut rows = page(1..=4);
+                for msg in &mut rows.messages {
+                    msg.meta.bot = true;
+                    msg.meta.text = true;
+                    msg.body = format!("https://github.com/acme/test/pull/{}", msg.id % 2 + 1);
+                }
+                s.accept_history(rows, cx);
+                s
+            });
+            entity = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        let v = entity.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let label = w.find("bot-rollup");
+            assert!(label.label().unwrap().contains("4 updates · 2 PRs"));
+            assert!(w.try_find("message-reply").is_none());
+            assert!(w.try_find(("message", 2usize)).is_none());
+            v.update(cx, |s, cx| {
+                s.timeline.cursor = Some(1);
+                assert!(!s.cursor_action("r", w, cx));
+                assert!(!s.cursor_action("s", w, cx));
+            });
+            w.click("bot-rollup", cx);
+            for i in 1usize..=4 {
+                assert!(
+                    w.within(("message", i))
+                        .find("message-reply")
+                        .bounds()
+                        .size
+                        .width
+                        > px(0.)
+                );
+            }
+            w.within(("message", 3usize)).click("collapse-bot", cx);
+            assert!(w.find("bot-rollup").visible());
+            v.update(cx, |s, cx| {
+                s.timeline.cursor = Some(1);
+                assert!(s.cursor_action("space", w, cx));
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("bot-rollup").is_none());
+            v.update(cx, |s, cx| {
+                assert!(s.cursor_action("space", w, cx));
+            });
+            w.render_frame(cx);
+            v.update(cx, |s, cx| s.jump_to_message("api", 3, cx));
+            w.render_frame(cx);
+            assert!(
+                w.within(("message", 3usize))
+                    .find("reaction-target")
+                    .visible()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn rollups_respect_unread_day_sender_and_conversation_boundaries(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.settings.update_channel("api", |c| c.compact_bots = true);
+                let chat = &mut s.chats[0];
+                chat.read = 2;
+                chat.latest = 12;
+                chat.messages = page(1..=12).messages;
+                for msg in &mut chat.messages {
+                    msg.meta.text = true;
+                    msg.meta.bot = true;
+                    if msg.id > 4 {
+                        msg.day = "Tomorrow".into();
+                    }
+                    if msg.id > 6 {
+                        msg.author = "buildbot".into();
+                    }
+                }
+                chat.messages[8]
+                    .meta
+                    .reactions
+                    .push((":wave:".into(), vec!["eli".into()]));
+                chat.messages[11].meta.reply_to = Some(10);
+                s.layout_bots(Some(0));
+                for id in [1, 3, 5, 7] {
+                    assert!(s.collapsed_run(id));
+                    assert!(s.timeline.hidden_bots.contains(&(id + 1)));
+                }
+                assert_eq!(s.timeline.bot_runs.len(), 8);
+                s
+            });
+            Root::new(v, w, cx)
+        });
+    }
+
+    #[gpui_kit::test]
     fn compact_bots_keep_people_and_attention_visible(cx: &mut TestAppContext) {
         cx.update(init);
         let mut entity = None;
@@ -1510,6 +1656,14 @@ mod tests {
                 let top = s.history.logical_scroll_top();
                 assert_eq!(top.item_ix, 1);
                 assert_eq!(top.offset_in_item, px(0.));
+
+                let first = &mut s.chats[0].messages[0];
+                first.meta.text = true;
+                first.meta.bot = true;
+                s.timeline.cursor = Some(2);
+                s.layout_bots(Some(0));
+                assert_eq!(s.history.logical_scroll_top().item_ix, 0);
+                assert_eq!(s.timeline.cursor, Some(1));
             });
             Root::new(v, w, cx)
         });
