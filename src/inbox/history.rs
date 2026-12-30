@@ -9,6 +9,9 @@ use crate::{
     settings::{Position, Session},
 };
 
+// Bound live refreshes to two batches of four pages, even after manual paging.
+const COMPACT_TAIL_LIMIT: usize = 8 * crate::chat::PAGE_SIZE;
+
 #[derive(Default)]
 pub(super) struct Timeline {
     pub next: Option<Vec<u8>>,
@@ -33,6 +36,7 @@ pub(super) struct Timeline {
     seam: Option<(usize, Pixels)>,
     compact_pages: usize,
     previous_first: Option<u32>,
+    loaded_events: usize,
 }
 
 impl Timeline {
@@ -157,6 +161,7 @@ impl Inbox {
             .find(|chat| Some(&chat.id) == self.selected.as_ref() && chat.read < chat.latest)
             .map(|chat| chat.read);
         self.timeline.start_fill();
+        self.timeline.loaded_events = 0;
         self.timeline.seam = None;
         self.timeline.next = None;
         self.timeline.loading_older = false;
@@ -215,9 +220,17 @@ impl Inbox {
         });
         HistoryQuery {
             goal: through.map(Goal::Through),
-            // A tail refresh should keep the wider window we just filled.
-            count: if through.is_some() || self.timeline.previous_first.is_some() {
+            count: if through.is_some() {
                 160
+            } else if self.timeline.loaded_events > crate::chat::PAGE_SIZE
+                && chat.is_some_and(|c| {
+                    self.settings
+                        .channels
+                        .get(&c.id)
+                        .is_some_and(|cfg| cfg.compact_bots)
+                })
+            {
+                self.timeline.loaded_events.clamp(160, COMPACT_TAIL_LIMIT)
             } else {
                 crate::chat::PAGE_SIZE
             },
@@ -263,8 +276,26 @@ impl Inbox {
         };
         let seek = self.timeline.seek.take();
         let searching = matches!(seek, Some(Goal::Find(_)));
-        if seek.is_some() || page.offline {
+        let tail = !adding && self.history.is_following_tail();
+        if seek.is_some() || (tail && page.events >= COMPACT_TAIL_LIMIT) {
             self.timeline.compact_pages = 0;
+        } else if tail
+            && !first
+            && !page.offline
+            && matches!(
+                self.status,
+                Status::Ready {
+                    thread_offline: false
+                }
+            )
+            && page.newest > self.timeline.newest
+            && self.timeline.loaded_events < COMPACT_TAIL_LIMIT
+            && self.timeline.compact_pages == 0
+        {
+            // A burst can push human rows off the page. Allow one measured
+            // extension without changing the budget of a fill in progress.
+            self.timeline.previous_first = None;
+            self.timeline.compact_pages = 1;
         }
         self.timeline.loading_older = false;
         if page.offline && (page.events == 0 || (!adding && !first)) {
@@ -277,6 +308,11 @@ impl Inbox {
         }
         self.timeline.older_error = page.offline && adding;
         // The service cursor includes control events that aren't rendered.
+        self.timeline.loaded_events = if adding {
+            self.timeline.loaded_events + page.events
+        } else {
+            page.events
+        };
         let galleries = self.has_composer();
         let chat = &mut self.chats[index];
         self.timeline
@@ -287,16 +323,8 @@ impl Inbox {
         let mut jump = None;
         let mut reveal = None;
         if adding {
-            // Keep this boundary across a queued refresh. A 40-event page
-            // can contain far fewer than 40 visible messages.
-            if self
-                .settings
-                .channels
-                .get(&chat.id)
-                .is_some_and(|c| c.compact_bots)
-            {
-                self.timeline.previous_first = chat.messages.first().map(|m| m.id);
-            }
+            // Keep the boundary through any queued refresh until layout.
+            self.timeline.previous_first = chat.messages.first().map(|m| m.id);
             if let Some(first) = chat.messages.first() {
                 page.messages.retain(|m| m.id < first.id);
             }
@@ -890,51 +918,62 @@ impl Inbox {
         )
     }
 
+    fn can_fill_compact_history(&self) -> bool {
+        self.timeline.compact_pages > 0
+            && !self.timeline.loading_older
+            && !self.timeline.older_error
+            && self.timeline.next.is_some()
+            && self.timeline.people_only.is_none()
+            && self.has_composer()
+            && !self.inbox_offline
+            && matches!(
+                self.status,
+                Status::Ready {
+                    thread_offline: false
+                }
+            )
+            && self.panel.is_none()
+            && self.lightbox.is_none()
+    }
+
     pub(super) fn fill_compact_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.timeline.compact_pages == 0
-            || self.timeline.loading_older
-            || self.timeline.bot_runs.is_empty()
-            || self.timeline.next.is_none()
-        {
+        if !self.can_fill_compact_history() {
+            return;
+        }
+        // An ordinary first page finishes the initial fill immediately.
+        if self.timeline.bot_runs.is_empty() {
+            if self.showing_thread(cx) {
+                self.timeline.compact_pages = 0;
+            }
             return;
         }
         let selected = self.selected.clone();
         let next = self.timeline.next.clone();
         cx.on_next_frame(window, move |s, _, cx| {
-            if s.timeline.compact_pages == 0
-                || s.selected != selected
+            if s.selected != selected
                 || s.timeline.next != next
-                || s.timeline.loading_older
-                || s.timeline.older_error
-                || !s.has_composer()
-                || s.inbox_offline
-                || !matches!(
-                    s.status,
-                    Status::Ready {
-                        thread_offline: false
-                    }
-                )
-                || s.panel.is_some()
-                || s.lightbox.is_some()
-                || !s.showing_thread(cx)
-                || s.timeline.people_only.is_some()
                 || s.timeline.bot_runs.is_empty()
+                || !s.can_fill_compact_history()
             {
                 return;
             }
-            // Wait for the virtual list to measure the folded rows. A manual
-            // Older can also add zero rows to an already scrollable thread.
+            let Some(chat) = s
+                .active_chat(cx)
+                .filter(|c| Some(&c.id) == selected.as_ref())
+            else {
+                return;
+            };
+            // Older can add zero rows to a scrollable thread when all new
+            // posts join the top group or repeat PRs already in its list.
             let swallowed = s.timeline.previous_first.is_some_and(|id| {
                 s.collapsed_run(id)
                     && s.timeline.bot_runs[&id].start == 0
-                    && s.active_chat(cx).is_some_and(|chat| {
-                        chat.messages[0].id < id
-                            && !chat
-                                .messages
-                                .iter()
-                                .take_while(|m| m.id < id)
-                                .any(|m| s.timeline.pr_rows.contains_key(&m.id))
-                    })
+                    && chat.messages.first().is_some_and(|m| m.id < id)
+                    && !chat
+                        .messages
+                        .iter()
+                        .take_while(|m| m.id < id)
+                        .any(|m| s.timeline.pr_rows.contains_key(&m.id))
             });
             let fits = s.history.viewport_bounds().size.height > px(0.)
                 && s.history.max_offset_for_scrollbar().y == px(0.);
@@ -1618,6 +1657,7 @@ mod tests {
             ("visible older", false),
             ("budget spent", false),
             ("offline", false),
+            ("reconnected", true),
             ("seek", false),
             ("people", false),
             ("error", false),
@@ -1645,6 +1685,11 @@ mod tests {
                     for m in &mut rows.messages[..bots] {
                         m.meta.text = true;
                         m.meta.bot = true;
+                    }
+                    if case == "reconnected" {
+                        let mut cached = page(120..=135);
+                        cached.offline = true;
+                        s.accept_history(cached, cx);
                     }
                     rows.offline = case == "offline";
                     s.accept_history(rows, cx);
@@ -1696,7 +1741,7 @@ mod tests {
     #[gpui_kit::test]
     fn older_duplicate_prs_survive_a_queued_refresh(cx: &mut TestAppContext) {
         cx.update(init);
-        for distinct in [false, true] {
+        for (distinct, scrolled) in [(false, false), (true, false), (false, true)] {
             let mut entity = None;
             let handle = cx.open_window(size(px(940.), px(520.)), |w, cx| {
                 let v = cx.new(|cx| {
@@ -1723,7 +1768,12 @@ mod tests {
                     s.timeline.loading_older = true;
                     s.accept_history(posts(38..=40), cx);
                     assert_eq!(s.history_query().count, 160);
-                    s.accept_history(posts(38..=66), cx);
+                    let mut refresh = posts(38..=66);
+                    if scrolled {
+                        s.history.pause_following_tail();
+                        refresh.events = 360;
+                    }
+                    s.accept_history(refresh, cx);
                     s
                 });
                 entity = Some(v.clone());
@@ -1735,6 +1785,9 @@ mod tests {
                 assert!(v.read(cx).history.max_offset_for_scrollbar().y > px(0.));
                 w.simulate_next_frame(cx);
                 assert_eq!(v.read(cx).timeline.loading_older, !distinct);
+                if !distinct {
+                    assert_eq!(v.read(cx).timeline.compact_pages, 2);
+                }
             })
             .unwrap();
         }
@@ -1918,6 +1971,7 @@ mod tests {
             w.render_frame(cx);
             assert!(w.find("show-bot-posts").visible());
             v.update(cx, |s, cx| {
+                s.timeline.cursor = Some(2);
                 s.accept_history(posts(5), cx);
             });
             w.render_frame(cx);
@@ -1930,8 +1984,9 @@ mod tests {
                     .contains("Faster cache")
             );
             v.update(cx, |s, cx| {
-                assert!(s.step_cursor(false, cx));
                 assert_eq!(s.timeline.cursor, Some(3));
+                assert!(s.step_cursor(true, cx));
+                assert_eq!(s.timeline.cursor, Some(1));
                 s.timeline.cursor = Some(5);
                 assert!(s.cursor_action("enter", w, cx));
                 assert_eq!(s.timeline.cursor, Some(5));

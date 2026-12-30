@@ -382,6 +382,11 @@ impl Inbox {
         goal: Option<crate::chat::Goal>,
         cx: &mut Context<Self>,
     ) -> bool {
+        // An explicit jump or search takes priority over plain paging.
+        // Drop only the in-flight page, keeping any queued refresh.
+        if goal.is_some() && self.timeline.loading_older && self.timeline.seek.is_none() {
+            self.updates.thread.active = None;
+        }
         if self.timeline.next.is_some()
             && self.updates.thread.active.is_none()
             && self.selected.is_some()
@@ -748,6 +753,126 @@ mod tests {
         init, preview,
     };
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn compact_fill_stops_after_three_extra_pages_and_older_rearms_it(cx: &mut TestAppContext) {
+        use crate::chat::{Message, ThreadPage};
+        let page = |first: u32, count: u32| ThreadPage {
+            messages: (first..first + count)
+                .map(|id| {
+                    let mut msg = Message {
+                        id,
+                        author: "builder".into(),
+                        body: "Update".into(),
+                        ..Default::default()
+                    };
+                    msg.meta.bot = true;
+                    msg.meta.text = true;
+                    msg
+                })
+                .collect(),
+            newest: first + count - 1,
+            events: count as usize,
+            next: Some(first.to_be_bytes().to_vec()),
+            offline: false,
+        };
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(940.), px(620.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.backend = Some(crate::backend::Backend("unused".into()));
+                s.settings.mark_read = false;
+                s.selected = Some("api".into());
+                s.settings.update_channel("api", |c| c.compact_bots = true);
+                s.chats[0].messages.clear();
+                s.reset_history(cx);
+                s.accept_history(page(401, 40), cx);
+                s
+            });
+            entity = Some(v.clone());
+            Root::new(v, w, cx)
+        });
+        let v = entity.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            for first in [361, 321, 281, 241] {
+                w.render_frame(cx);
+                w.simulate_next_frame(cx);
+                v.update(cx, |s, cx| {
+                    if first == 241 {
+                        assert!(!s.timeline.loading_older);
+                        s.older(cx);
+                    }
+                    assert!(s.timeline.loading_older);
+                    s.updates.thread = Default::default();
+                    s.apply(Ok(Page::Thread(page(first, 40))), true, cx);
+                    cx.notify();
+                });
+            }
+            w.render_frame(cx);
+            w.simulate_next_frame(cx);
+            v.update(cx, |s, cx| {
+                assert!(s.timeline.loading_older);
+                s.updates.thread = Default::default();
+                s.apply(Err("unavailable"), true, cx);
+                assert!(s.timeline.older_error);
+                assert_eq!(s.history_query().count, 200);
+                s.older(cx);
+                s.updates.thread = Default::default();
+                s.apply(Err("unavailable"), true, cx);
+                assert_eq!(s.history_query().count, 200);
+            });
+            // A live burst pushes the last scrollable rows off the tail.
+            v.update(cx, |s, cx| {
+                let mut mixed = page(241, 200);
+                for m in &mut mixed.messages {
+                    m.meta.bot = false;
+                }
+                s.apply(Ok(Page::Thread(mixed)), true, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.simulate_next_frame(cx);
+            assert!(!v.read(cx).timeline.loading_older);
+            for (first, count, fill) in [(281, 200, true), (282, 320, false)] {
+                v.update(cx, |s, cx| {
+                    s.apply(Ok(Page::Thread(page(first, count))), true, cx);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                w.simulate_next_frame(cx);
+                v.update(cx, |s, cx| {
+                    assert_eq!(s.timeline.loading_older, fill);
+                    if fill {
+                        s.updates.thread = Default::default();
+                        s.apply(Ok(Page::Thread(page(241, 40))), true, cx);
+                        cx.notify();
+                    }
+                });
+                w.render_frame(cx);
+                w.simulate_next_frame(cx);
+                assert!(!v.read(cx).timeline.loading_older);
+            }
+            v.update(cx, |s, cx| {
+                s.older(cx);
+                s.updates.thread = Default::default();
+                s.apply(Ok(Page::Thread(page(242, 40))), true, cx);
+                assert_eq!(s.history_query().count, 320);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.simulate_next_frame(cx);
+            v.update(cx, |s, cx| {
+                assert!(s.timeline.loading_older);
+                s.jump_to_message("api", 100, cx);
+                assert!(matches!(
+                    s.history_query().goal,
+                    Some(crate::chat::Goal::Through(100))
+                ));
+            });
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn direct_labels_follow_the_account_and_drive_sort_and_search(cx: &mut TestAppContext) {

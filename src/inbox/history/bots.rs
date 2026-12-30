@@ -98,14 +98,26 @@ impl Inbox {
         let Some(chat) = chat else { return };
         // Collapsing a search hit or restoring a position can leave the
         // viewport anchored to a zero-height member inside the new group.
+        let visible_anchor = |id| {
+            self.timeline.bot_runs.get(&id).map(|run| {
+                // A newer event can supersede a listed PR while reading.
+                // Keep the next visible row in place, or the folded header.
+                run.clone()
+                    .find(|&i| {
+                        let msg = &chat.messages[i];
+                        msg.id > id && self.timeline.pr_rows.contains_key(&msg.id)
+                    })
+                    .unwrap_or(run.start)
+            })
+        };
         if !self.timeline.bot_runs.is_empty() && !self.history.is_following_tail() {
             let top = self.history.logical_scroll_top().item_ix;
             if let Some(msg) = chat.messages.get(top)
                 && self.timeline.hidden_bots.contains(&msg.id)
-                && let Some(run) = self.timeline.bot_runs.get(&msg.id)
+                && let Some(item_ix) = visible_anchor(msg.id)
             {
                 self.history.scroll_to(ListOffset {
-                    item_ix: run.start,
+                    item_ix,
                     offset_in_item: px(0.),
                 });
             }
@@ -113,11 +125,7 @@ impl Inbox {
         if let Some(id) = self.timeline.cursor
             && self.timeline.hidden_bots.contains(&id)
         {
-            self.timeline.cursor = self
-                .timeline
-                .bot_runs
-                .get(&id)
-                .map(|r| chat.messages[r.start].id);
+            self.timeline.cursor = visible_anchor(id).map(|i| chat.messages[i].id);
         }
     }
 }
