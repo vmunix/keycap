@@ -174,7 +174,10 @@ fn scan(last: LastPage) -> Option<Vec<(u32, Hit)>> {
         futures_lite::future::block_on(walk.step(&backend, "you", &[1], &Default::default()))
     };
     assert_eq!(step(&mut scan), Step::More);
-    let result = matches!(step(&mut scan), Step::Complete(105)).then_some(scan.hits);
+    let result = matches!(step(&mut scan), Step::Complete(105)).then(|| {
+        assert_eq!(scan.digest.counts(), "1 human post · 100 bot posts");
+        scan.hits
+    });
     drop(std::os::unix::net::UnixStream::connect(path));
     server.join().unwrap();
     result

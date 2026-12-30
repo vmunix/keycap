@@ -12,6 +12,20 @@ fn message(author: &str, time: &str, body: &str) -> Message {
     }
 }
 
+// Start the interactive preview with a reply and a mention to catch up on.
+pub fn sample_inbox() -> Vec<Conversation> {
+    let mut chats = conversations();
+    for chat in &mut chats {
+        chat.latest = chat.messages.last().unwrap().id;
+        chat.read = match chat.id.as_str() {
+            "api" => 1,
+            "dm-1" => 0,
+            _ => chat.latest,
+        };
+    }
+    chats
+}
+
 pub fn conversations() -> Vec<Conversation> {
     let mut chats = vec![
         Conversation {

@@ -12,6 +12,7 @@ pub(super) enum PanelKind {
     Sections,
     Feeds,
     Attention,
+    CatchUp,
     Find,
     SearchInbox,
 }
@@ -28,6 +29,7 @@ pub(super) enum Panel {
     },
     Feeds,
     Attention,
+    CatchUp,
     Find {
         hits: Vec<usize>,
     },
@@ -53,6 +55,7 @@ impl Panel {
             Self::Sections { .. } => PanelKind::Sections,
             Self::Feeds => PanelKind::Feeds,
             Self::Attention => PanelKind::Attention,
+            Self::CatchUp => PanelKind::CatchUp,
             Self::Find { .. } => PanelKind::Find,
             Self::SearchInbox { .. } => PanelKind::SearchInbox,
         }
@@ -71,6 +74,7 @@ impl Panel {
             },
             PanelKind::Feeds => Self::Feeds,
             PanelKind::Attention => Self::Attention,
+            PanelKind::CatchUp => Self::CatchUp,
             PanelKind::Find => Self::Find { hits: Vec::new() },
             PanelKind::SearchInbox => Self::SearchInbox {
                 query: String::new(),
@@ -102,6 +106,7 @@ enum Command {
     Sections,
     Feeds,
     Attention,
+    CatchUp,
     Saved,
     Latest,
     Unread,
@@ -138,6 +143,10 @@ const COMMANDS: &[(Command, &str)] = &[
     (Command::Next, "Next conversation"),
     (Command::Previous, "Previous conversation"),
     (Command::Preferences, "Preferences and capabilities"),
+    (
+        Command::CatchUp,
+        "Catch up · unread activity by conversation",
+    ),
     (Command::Attention, "Needs me · mentions and replies"),
     (Command::Saved, "Saved messages · read later"),
     (Command::Feeds, "Manage quiet feeds"),
@@ -288,7 +297,7 @@ impl Inbox {
                     }
                 }
                 Some(Panel::Feeds) => inbox.save_bots(cx),
-                Some(Panel::Attention) => {}
+                Some(Panel::Attention | Panel::CatchUp) => {}
                 Some(Panel::Sections { .. }) => inbox.save_section(window, cx),
                 Some(Panel::Settings) => inbox.apply_repository(cx),
                 None => {}
@@ -358,7 +367,7 @@ impl Inbox {
             PanelKind::Settings => "owner/repo",
             PanelKind::Sections => "Section name",
             PanelKind::Feeds => "Automated usernames, separated by commas",
-            PanelKind::Attention => "",
+            PanelKind::Attention | PanelKind::CatchUp => "",
         };
         self.tool_input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
@@ -373,6 +382,9 @@ impl Inbox {
             }
             self.open_preferences_pickers(window, cx);
             self.focus.focus(window, cx)
+        } else if panel == PanelKind::CatchUp {
+            self.focus.focus(window, cx);
+            self.start_catch_up(cx);
         } else if panel == PanelKind::Attention {
             self.resume_attention();
             self.focus.focus(window, cx);
@@ -500,6 +512,7 @@ impl Inbox {
                 self.settings.order = order;
                 self.arrange(cx);
             }
+            Command::CatchUp => self.show_panel(PanelKind::CatchUp, window, cx),
             Command::Attention => self.show_attention(false, window, cx),
             Command::Saved => self.show_attention(true, window, cx),
             Command::Feeds => self.show_panel(PanelKind::Feeds, window, cx),
@@ -532,11 +545,7 @@ impl Inbox {
                         self.jump_latest(cx);
                         return;
                     }
-                    self.preview_scroll.scroll_to_item(index);
-                    self.history.scroll_to(ListOffset {
-                        item_ix: self.timeline.galleries.row(index),
-                        offset_in_item: px(0.),
-                    });
+                    self.jump_to_message(&chat.id.clone(), chat.messages[index].id, cx);
                 }
             }
             Command::MarkRead => self.mark_chat_read(cx),
@@ -1381,6 +1390,30 @@ mod tests {
     use gpui_kit::{
         AppContext, Focusable, TestAppContext, base::Root, px, size, test::TestWindowExt,
     };
+
+    #[gpui_kit::test]
+    fn explicit_unread_jump_reveals_a_filtered_post(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (handle, view) = composer_window(cx);
+        cx.update_window(handle.into(), |_, w, cx| {
+            view.update(cx, |s, cx| {
+                let c = s.chats.iter_mut().find(|c| c.id == "api").unwrap();
+                c.read = 1;
+                c.messages[0].meta.bot = true;
+                c.messages[1].meta.bot = true;
+                s.timeline.next = Some(vec![1]);
+                s.toggle_people_only(cx);
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(("message", 2usize)).is_none());
+            assert!(w.find("unread").visible());
+            view.update(cx, |s, cx| s.execute(super::Command::Unread, w, cx));
+            w.render_frame(cx);
+            assert!(w.find(("message", 2usize)).visible());
+            assert_eq!(view.read(cx).chat("api").unwrap().read, 1);
+        })
+        .unwrap();
+    }
 
     fn composer_window(
         cx: &mut TestAppContext,

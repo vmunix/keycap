@@ -12,6 +12,7 @@ struct Visit {
 }
 
 enum Destination {
+    CatchUp(Option<String>),
     Attention(bool, Option<attention::AttentionItem>),
     Search(String, Option<(String, u32)>),
 }
@@ -48,6 +49,9 @@ impl Inbox {
             self.position(chat)
         };
         let panel = match &self.panel {
+            Some(Panel::CatchUp) => {
+                Some(Destination::CatchUp(self.attention.catch_selection.clone()))
+            }
             Some(Panel::Attention) => Some(Destination::Attention(
                 self.attention.viewing_saved,
                 self.attention.selected.clone(),
@@ -162,6 +166,10 @@ impl Inbox {
             self.focus.focus(window, cx);
         }
         match dest.panel {
+            Some(Destination::CatchUp(selected)) => {
+                self.attention.catch_selection = selected;
+                self.show_panel(PanelKind::CatchUp, window, cx);
+            }
             Some(Destination::Attention(saved, selected)) => {
                 self.show_attention(saved, window, cx);
                 self.attention.selected = selected;

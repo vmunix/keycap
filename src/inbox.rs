@@ -589,6 +589,7 @@ impl Inbox {
 
     fn refresh(&mut self, _: &Refresh, _window: &mut Window, cx: &mut Context<Self>) {
         if self.backend.is_some() && !matches!(self.status, Status::Preview | Status::Starting) {
+            self.attention.catch_failed.clear();
             self.connect(cx);
             cx.notify();
         }
@@ -1393,6 +1394,10 @@ impl Inbox {
                     false,
                     |s, w, cx| s.close_panel(w, cx),
                 )),
+            Some(PanelKind::CatchUp) => middle
+                .child(hint("J/K", "MOVE"))
+                .child(hint("⏎", "FIRST UNREAD"))
+                .child(hint("ESC", "CLOSE")),
             Some(PanelKind::Attention) => middle
                 .when(
                     (if self.attention.viewing_saved {
@@ -1706,6 +1711,13 @@ impl Render for Inbox {
                         return;
                     }
                 }
+                if s.panel_is(PanelKind::CatchUp)
+                    && s.focus.is_focused(window)
+                    && ((e.is_held && key == "enter") || s.catch_up_key(key, window, cx))
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if s.panel_is(PanelKind::Attention)
                     && s.focus.is_focused(window)
                     && ((e.is_held && matches!(key, "enter" | "d" | "s" | "v"))
@@ -1844,6 +1856,7 @@ impl Render for Inbox {
                 px(0.)
             };
         let content: AnyElement = match self.panel {
+            Some(Panel::CatchUp) => self.catch_up_panel(window, cx).into_any_element(),
             Some(Panel::Attention) => self.attention_panel(window, cx).into_any_element(),
             Some(Panel::SearchInbox { .. }) => {
                 self.search_inbox_panel(window, cx).into_any_element()
