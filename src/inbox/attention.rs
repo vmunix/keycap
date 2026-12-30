@@ -139,13 +139,18 @@ impl Progress {
         max_new
     }
 
-    fn reclassify(&mut self, bots: &BTreeSet<String>) {
+    fn reclassify(&mut self, bots: &BTreeSet<String>, removed: &BTreeSet<String>) {
         self.walk = None;
         self.through = self.read;
-        // Sender names live in memory only. Rebuild restored unread feed hits
-        // from the service with the new list.
-        self.pending.retain(|_, h| {
-            h.reason != Reason::Review && (h.reason != Reason::Feed || !h.author.is_empty())
+        // Restored hits have no sender. A new bot can invalidate a feed
+        // hit, but only removing a bot can invalidate a review request.
+        self.pending.retain(|_, h| match h.reason {
+            Reason::Feed => !h.author.is_empty(),
+            Reason::Review if !removed.is_empty() => {
+                !h.author.is_empty()
+                    && !removed.contains(&history::username(&h.author).to_ascii_lowercase())
+            }
+            _ => true,
         });
         self.exclude_bots(bots);
     }
@@ -580,6 +585,7 @@ impl Inbox {
         if self.settings.bots == bots {
             return;
         }
+        let removed = self.settings.bots.difference(&bots).cloned().collect();
         self.settings.bots = bots;
         self.persist_settings(cx);
         self.history.remeasure();
@@ -593,7 +599,7 @@ impl Inbox {
                 if p.read < p.target {
                     // Suppress old hits while preserving unscanned alerts.
                     self.updates.advance_notify_through(&c.id, p.through);
-                    p.reclassify(&self.settings.bots);
+                    p.reclassify(&self.settings.bots, &removed);
                 }
             }
         }

@@ -2061,7 +2061,7 @@ mod tests {
                 let mut chats = preview::conversations();
                 let rows = &mut chats[0].messages;
                 *rows = page(1..=55).messages;
-                for m in rows {
+                for m in rows.iter_mut() {
                     m.meta.text = true;
                     m.meta.bot = true;
                     m.author = "long_automation_account".into();
@@ -2070,7 +2070,9 @@ mod tests {
                         m.id % 35 + 1
                     );
                 }
+                rows[20].body = "? app#22 review requested from jo by june: Update files\nhttps://github.com/example/app/pull/22".into();
                 let mut s = Inbox::new(chats, w, cx);
+                s.username = Some("jo".into());
                 s.settings.font_size = 22;
                 s.settings.update_channel("api", |c| c.compact_bots = true);
                 s
@@ -2099,6 +2101,7 @@ mod tests {
             let title = row.find("pr-title").bounds();
             assert!(link.size.width < title.size.width / 2.);
             assert!(link.bottom() <= title.top());
+            assert!(row.find("review-you").bounds().size.width < title.size.width / 2.);
             assert!(title.right() <= edge && link.right() <= edge);
         })
         .unwrap();

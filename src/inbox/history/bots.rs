@@ -229,6 +229,7 @@ impl Inbox {
             .when(personal, |row| {
                 row.child(
                     status_chip("@YOU", Some(theme.warning), cx)
+                        .when(narrow, |chip| chip.self_start())
                         .id("review-you")
                         .test_support(),
                 )

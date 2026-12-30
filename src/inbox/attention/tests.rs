@@ -504,9 +504,42 @@ fn changing_bot_accounts_rescans_unread_feed_hits_after_restart() {
     }
     let mut p: Progress = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
     p.observe(4, 12, true);
-    p.reclassify(&["reporter".into()].into());
+    p.reclassify(&["reporter".into()].into(), &Default::default());
     assert_eq!(p.pending.keys().copied().collect::<Vec<_>>(), [10]);
     assert_eq!((p.through, p.target), (4, 12));
+}
+
+#[gpui_kit::test]
+fn unrelated_bot_changes_keep_unread_reviews_offline(cx: &mut TestAppContext) {
+    cx.update(init);
+    cx.open_window(size(px(940.), px(620.)), |window, cx| {
+        let view = cx.new(|cx| {
+            let mut inbox = Inbox::new(preview::conversations(), window, cx);
+            inbox.inbox_offline = true;
+            inbox.settings.bots = ["reporter".into()].into();
+            let p = inbox.attention.index.entry("api".into()).or_default();
+            p.observe(0, 4, false);
+            for (id, author) in [(1, "reporter"), (2, "other"), (3, "")] {
+                p.pending.insert(
+                    id,
+                    Hit {
+                        reason: Reason::Review,
+                        author: author.into(),
+                        ..reply()
+                    },
+                );
+            }
+            p.through = 3;
+            inbox.apply_bots(["reporter".into(), "added".into()].into(), cx);
+            assert_eq!(inbox.attention.index["api"].pending.len(), 3);
+            inbox.apply_bots(["added".into()].into(), cx);
+            let p = &inbox.attention.index["api"];
+            assert_eq!(p.pending.keys().copied().collect::<Vec<_>>(), [2]);
+            assert_eq!((p.through, p.target), (0, 4));
+            inbox
+        });
+        Root::new(view, window, cx)
+    });
 }
 
 #[gpui_kit::test]
