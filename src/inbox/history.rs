@@ -1885,10 +1885,10 @@ mod tests {
             let mut rows = page(1..=end);
             for (msg, text) in rows.messages.iter_mut().zip([
                 "○ app#9 opened by jun: Draft\nhttps://github.com/team/app/pull/9",
-                "○ app#10 opened by jun: Cache files\nhttps://github.com/team/app/pull/10",
+                "○ build-and-release#10 reopened by jun: Cache files\nhttps://github.com/team/build-and-release/pull/10",
                 "✓ app#9 merged by mo: Build: cache targets\nhttps://github.com/team/app/pull/9",
                 "deployment started",
-                "✓ app#10 merged by jun: Faster cache https://github.com/team/app/pull/10",
+                "✓ build-and-release#10 merged by jun: Faster cache https://github.com/team/build-and-release/pull/10",
             ]) {
                 msg.meta.bot = true;
                 msg.meta.text = true;
@@ -1920,12 +1920,16 @@ mod tests {
                 w.find("bot-rollup")
                     .label()
                     .unwrap()
-                    .contains("1 merged · 1 opened · 1 other")
+                    .contains("1 merged · 1 reopened · 1 other")
             );
             w.click("bot-rollup", cx);
             assert!(w.find("show-bot-posts").visible());
             assert!(w.try_find("message-reply").is_none());
             assert!(w.within(("message", 1usize)).try_find("pr-title").is_none());
+            for column in ["open-pull", "pr-title"] {
+                let mut left = |id: usize| w.within(("message", id)).find(column).bounds().left();
+                assert_eq!(left(2), left(3), "{column}");
+            }
             let row = w.within(("message", 3usize));
             assert!(
                 row.find("pr-title")
@@ -2040,7 +2044,14 @@ mod tests {
             w.click("bot-rollup", cx);
             let posts = w.find("show-bot-posts").bounds();
             assert!(w.find("bot-prs").bounds().right() <= posts.left());
-            assert!(posts.right() <= w.find("detail-pane").bounds().left());
+            let edge = w.find("detail-pane").bounds().left();
+            assert!(posts.right() <= edge);
+            let row = w.within(("message", 21usize));
+            let link = row.find("open-pull").bounds();
+            let title = row.find("pr-title").bounds();
+            assert!(link.size.width < title.size.width / 2.);
+            assert!(link.bottom() <= title.top());
+            assert!(title.right() <= edge && link.right() <= edge);
         })
         .unwrap();
     }
