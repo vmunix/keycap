@@ -33,7 +33,7 @@ signed-out service and use local Unix sockets. If you change media playback,
 install FFmpeg and FFplay and run `cargo test --locked video -- --ignored`.
 
 Open a pull request against `main`. Explain the change and list the checks
-you ran. CI checks Linux and macOS. A maintainer may need to approve a
-workflow run from a fork.
+you ran. CI runs on Linux. A maintainer may need to approve a workflow
+run from a fork.
 
 Contributions use the same [dual license](README.md#license) as Keycap.

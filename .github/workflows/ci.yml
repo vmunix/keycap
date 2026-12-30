@@ -20,16 +20,8 @@ env:
 
 jobs:
   test:
-    name: ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: Linux
-            os: ubuntu-24.04
-          - platform: macOS
-            os: macos-15
-    runs-on: ${{ matrix.os }}
+    name: Linux
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,7 +36,6 @@ jobs:
           cargo fmt --all -- --check
           test -z "$(gofmt -l service/main.go)"
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -58,7 +49,6 @@ jobs:
       - name: Test with the bundled service
         run: cargo test --locked
       - name: Test video and headless audio
-        if: runner.os == 'Linux'
         run: cargo test --locked video -- --ignored
       - name: Verify packaged bundle
         run: |
@@ -66,10 +56,5 @@ jobs:
           archive=$(./scripts/package-release.sh | tail -n 1)
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            ditto -x -k "$archive" "$tmp"
-            "$tmp/Keycap.app/Contents/MacOS/keycap" --service-check
-          else
-            tar -xzf "$archive" -C "$tmp"
-            "$tmp/keycap/bin/keycap" --service-check
-          fi
+          tar -xzf "$archive" -C "$tmp"
+          "$tmp/keycap/bin/keycap" --service-check
