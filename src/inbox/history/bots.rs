@@ -72,8 +72,12 @@ impl Inbox {
                                 .iter()
                                 .any(|m| self.timeline.listed_bots.contains(&m.id))
                         {
-                            let summary = pulls::Summary::new(messages);
+                            let mut summary = pulls::Summary::new(messages);
                             if summary.rows.values().any(Option::is_some) {
+                                summary.group_dependencies(
+                                    messages,
+                                    &self.timeline.expanded_dependencies,
+                                );
                                 pr_rows.extend(summary.rows);
                             }
                         }
@@ -136,10 +140,96 @@ impl Inbox {
 }
 
 impl Inbox {
+    pub(super) fn toggle_dependencies(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(group) = self.timeline.dependency_group(id).map(<[_]>::to_vec) else {
+            return;
+        };
+        let opening = id != group[0];
+        let target = if opening {
+            group[0]
+        } else {
+            *group.last().unwrap()
+        };
+        if self.timeline.cursor.is_some_and(|key| group.contains(&key)) {
+            self.timeline.cursor = Some(target);
+        }
+        for key in group {
+            if opening {
+                self.timeline.expanded_dependencies.insert(key);
+            } else if let Some(Some(pr)) = self.timeline.pr_rows.get(&key) {
+                for event in &pr.events {
+                    self.timeline.expanded_dependencies.remove(event);
+                }
+            }
+        }
+        if let Some(chat) = self.active_chat(cx)
+            && let Ok(i) = chat.messages.binary_search_by_key(&target, |m| m.id)
+        {
+            if matches!(self.status, Status::Preview) {
+                self.preview_scroll.scroll_to_item(i);
+            } else {
+                self.history.pause_following_tail();
+                if opening {
+                    self.history.scroll_to(ListOffset {
+                        item_ix: i,
+                        offset_in_item: px(0.),
+                    });
+                } else {
+                    self.history.scroll_to_reveal_item(i);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn pr_row(&self, msg: &Message, narrow: bool, cx: &Context<Self>) -> Div {
+        let id = msg.id;
+        let Some(group) = self.timeline.dependency_group(id) else {
+            return self.pr_entry(msg, narrow, cx);
+        };
+        let open = id == group[0];
+        let action = if open { "Collapse" } else { "Expand" };
+        let label = format!("{} dependency PRs", group.len());
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(
+                metadata(cx)
+                    .id("dependency-group")
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("{action} {label}"))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_1p5()
+                    .py_0p5()
+                    .border_l_2()
+                    .border_color(cx.theme().border)
+                    .cursor_pointer()
+                    .hover(|row| row.bg(cx.theme().muted))
+                    .child(div().w(rems(2.75)).flex_shrink_0().child(msg.time.clone()))
+                    .child(status_chip("DEPS", None, cx).w(px(68.)).text_center())
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall(),
+                    )
+                    .child(div().min_w_0().truncate().child(label))
+                    .on_click(cx.listener(move |s, _, _, cx| s.toggle_dependencies(id, cx))),
+            )
+            .when(open, |row| row.child(self.pr_entry(msg, narrow, cx)))
+    }
+
+    fn pr_entry(&self, msg: &Message, narrow: bool, cx: &Context<Self>) -> Div {
         let id = msg.id;
         let theme = cx.theme();
         let event = self.timeline.pr_rows[&id].as_ref();
+        let quiet = event.is_some_and(pulls::Pull::dependency);
         let personal = event.is_some_and(|pr| {
             self.username
                 .as_deref()
@@ -154,6 +244,7 @@ impl Inbox {
         let (title, hint) = if let Some(pr) = event {
             let color = match pr.action {
                 _ if personal => theme.warning,
+                _ if quiet => theme.muted_foreground,
                 "merged" => theme.green,
                 "opened" | "reopened" => theme.info,
                 _ => theme.muted_foreground,
@@ -173,7 +264,11 @@ impl Inbox {
                         .role(Role::Link)
                         .aria_label(format!("Open {url}"))
                         .cursor_pointer()
-                        .text_color(Self::readable_accent(theme.primary, theme.is_dark()))
+                        .text_color(if quiet {
+                            theme.muted_foreground
+                        } else {
+                            Self::readable_accent(theme.primary, theme.is_dark())
+                        })
                         .min_w_0()
                         .flex()
                         .child(
@@ -197,7 +292,9 @@ impl Inbox {
                         })
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 )
-                .when(pr.events > 1, |row| row.child(format!("×{}", pr.events)));
+                .when(pr.events.len() > 1, |row| {
+                    row.child(format!("×{}", pr.events.len()))
+                });
             let mut hint = format!("{} · {} by {}", pr.reference(), pr.action, pr.actor);
             if !pr.reviewers.is_empty() {
                 hint.push_str(&format!(" · reviewers: {}", pr.reviewers.join(", ")));
@@ -216,6 +313,7 @@ impl Inbox {
             .py_0p5()
             .border_l_2()
             .border_color(theme.border)
+            .when(quiet, |row| row.text_color(theme.muted_foreground))
             .when(narrow, |row| row.flex_col())
             .when(!narrow, |row| row.items_center())
             .child(info.when(!narrow && event.is_some(), |el| {

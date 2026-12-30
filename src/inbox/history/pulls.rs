@@ -10,8 +10,10 @@ pub(super) struct Pull {
     pub action: &'static str,
     pub title: String,
     pub actor: String,
-    pub events: usize,
+    pub events: Vec<u32>,
+    automated: bool,
     pub reviewers: Vec<String>,
+    pub dependency_group: Vec<u32>,
 }
 
 impl Pull {
@@ -21,6 +23,10 @@ impl Pull {
 
     pub fn reference(&self) -> String {
         format!("{}#{}", self.name(), self.number)
+    }
+
+    pub fn dependency(&self) -> bool {
+        self.reviewers.is_empty() && self.automated
     }
 
     pub fn requested_from(&self, me: &str) -> bool {
@@ -80,8 +86,12 @@ impl Pull {
             action,
             title: crate::actions::attention_preview(title),
             actor: actor.to_owned(),
-            events: 1,
+            events: Vec::new(),
+            automated: ["dependabot[bot]", "renovate[bot]"]
+                .iter()
+                .any(|bot| actor.eq_ignore_ascii_case(bot)),
             reviewers,
+            dependency_group: Vec::new(),
         })
     }
 }
@@ -121,7 +131,7 @@ impl Summary {
                     }
                 }
             }
-            if let Some((key, pull)) = event {
+            if let Some((key, mut pull)) = event {
                 // Walking backwards, a close or merge ends the current set
                 // of requests. Ordinary updates retain the reviewers.
                 if matches!(pull.action, "closed" | "merged") {
@@ -129,7 +139,10 @@ impl Summary {
                 }
                 if let Some(id) = latest.get(&key) {
                     if let Some(Some(row)) = result.rows.get_mut(id) {
-                        row.events += 1;
+                        row.events.push(msg.id);
+                        if pull.action == "opened" {
+                            row.automated = pull.automated;
+                        }
                         if pull.action == "review" && !resolved.contains(&key) {
                             for name in pull.reviewers {
                                 if !row.reviewers.contains(&name) {
@@ -139,6 +152,7 @@ impl Summary {
                         }
                     }
                 } else {
+                    pull.events.push(msg.id);
                     latest.insert(key, msg.id);
                     result.rows.insert(msg.id, Some(pull));
                 }
@@ -148,6 +162,47 @@ impl Summary {
         }
         result.linked = links.len();
         result
+    }
+
+    // Group adjacent rows after resolving repeated events for the same PR.
+    // Keep the last slot when folded so the read marker stays on the tail.
+    pub fn group_dependencies(&mut self, messages: &[Message], expanded: &HashSet<u32>) {
+        let mut group = Vec::new();
+        for msg in messages {
+            match self.rows.get(&msg.id) {
+                None => continue,
+                Some(Some(pr)) if pr.dependency() => group.push(msg.id),
+                _ => self.finish_group(&mut group, expanded),
+            }
+        }
+        self.finish_group(&mut group, expanded);
+    }
+
+    fn finish_group(&mut self, group: &mut Vec<u32>, expanded: &HashSet<u32>) {
+        if group.len() < 2 {
+            group.clear();
+            return;
+        }
+        let open = group.iter().any(|id| {
+            self.rows[id]
+                .as_ref()
+                .is_some_and(|pr| pr.events.iter().any(|event| expanded.contains(event)))
+        });
+        let leader = if open {
+            group[0]
+        } else {
+            let (last, rest) = group.split_last().unwrap();
+            for id in rest {
+                self.rows.remove(id);
+            }
+            *last
+        };
+        self.rows
+            .get_mut(&leader)
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .dependency_group = std::mem::take(group);
     }
 
     pub fn requests_review(&self, me: &str) -> bool {
@@ -229,7 +284,7 @@ mod tests {
         );
         assert!(!result.rows.contains_key(&1));
         let merged = result.rows[&3].as_ref().unwrap();
-        assert_eq!(merged.events, 2);
+        assert_eq!(merged.events.len(), 2);
         assert_eq!(merged.title, "Build: cache targets");
         assert_eq!(merged.actor, "mo");
         assert_eq!(merged.url(), "https://github.com/Team/app/pull/9");
@@ -253,7 +308,7 @@ mod tests {
         assert!(summary.requests_review("jo"));
         assert!(summary.requests_review("SAM"));
         assert!(!summary.requests_review("kai"));
-        assert_eq!(summary.rows[&2].as_ref().unwrap().events, 2);
+        assert_eq!(summary.rows[&2].as_ref().unwrap().events.len(), 2);
         messages.push(post(
             3,
             "app#4 updated by mo: Cache\nhttps://github.com/team/app/pull/4",
@@ -273,6 +328,32 @@ mod tests {
         let summary = Summary::new(&messages);
         assert!(summary.requests_review("sam"));
         assert!(!summary.requests_review("jo"));
+    }
+
+    #[test]
+    fn updating_every_dependency_preserves_an_open_group() {
+        let messages = [
+            post(
+                1,
+                "app#1 opened by dependabot[bot]: Tool https://github.com/team/app/pull/1",
+            ),
+            post(
+                2,
+                "app#2 opened by renovate[bot]: Fix https://github.com/team/app/pull/2",
+            ),
+            post(
+                3,
+                "app#1 merged by kai: Tool https://github.com/team/app/pull/1",
+            ),
+            post(
+                4,
+                "app#2 closed by renovate[bot]: Fix https://github.com/team/app/pull/2",
+            ),
+        ];
+        let mut summary = Summary::new(&messages);
+        summary.group_dependencies(&messages, &[1, 2].into());
+        assert_eq!(summary.rows[&3].as_ref().unwrap().dependency_group, [3, 4]);
+        assert!(summary.rows.contains_key(&4));
     }
 
     #[test]
