@@ -126,7 +126,13 @@ impl Inbox {
                 self.frequent_reactions = frequent;
             }
             Change::Posted(_) => {}
-            _ => self.refresh_summaries(&change, cx),
+            _ => {
+                self.attention.invalidate_digests(&change);
+                if self.panel_is(super::PanelKind::CatchUp) {
+                    cx.notify();
+                }
+                self.refresh_summaries(&change, cx);
+            }
         }
         self.reload(selected, cx);
     }

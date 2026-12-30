@@ -1,9 +1,11 @@
 //! Unread activity for this account. Done hides an item without marking the chat read.
 use super::*;
+mod catch_up;
 use crate::{
     chat::{Goal, HistoryQuery, Message, Page, Request},
     worker::Pending,
 };
+use catch_up::Digest;
 use gpui_kit::component::ElementExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -28,6 +30,16 @@ struct Hit {
     author: String,
 }
 
+fn directed(msg: &Message, uid: &[u8]) -> Option<Reason> {
+    if msg.meta.reply_uid.as_deref() == Some(uid) {
+        Some(Reason::Reply)
+    } else if msg.meta.mentions.iter().any(|id| id == uid) {
+        Some(Reason::Mention)
+    } else {
+        None
+    }
+}
+
 impl Hit {
     fn from_message(
         msg: &Message,
@@ -40,15 +52,10 @@ impl Hit {
         if (!msg.meta.text && !msg.meta.attachment) || sender.eq_ignore_ascii_case(me) {
             return None;
         }
-        let reason = if msg.meta.reply_uid.as_deref() == Some(uid) {
-            Reason::Reply
-        } else if msg.meta.mentions.iter().any(|id| id == uid) {
-            Reason::Mention
-        } else if quiet && !msg.meta.bot && !bots.contains(&sender.to_ascii_lowercase()) {
-            Reason::Feed
-        } else {
-            return None;
-        };
+        let reason = directed(msg, uid).or_else(|| {
+            (quiet && !msg.meta.bot && !bots.contains(&sender.to_ascii_lowercase()))
+                .then_some(Reason::Feed)
+        })?;
         Some(Self {
             reason,
             author: msg.author.clone(),
@@ -71,6 +78,12 @@ struct Progress {
     dismissed: BTreeSet<u32>,
     #[serde(skip)]
     walk: Option<Scan>,
+    #[serde(skip)]
+    digest: Option<Digest>,
+    #[serde(skip)]
+    restore: Option<Box<Scan>>,
+    #[serde(skip)]
+    revision: u64,
 }
 
 impl Progress {
@@ -88,6 +101,8 @@ impl Progress {
             self.through = read;
         }
         if changed {
+            self.digest = None;
+            self.restore = None;
             self.read = read;
             self.quiet = quiet;
             self.pending
@@ -147,6 +162,9 @@ struct Scan {
     end: u32,
     quiet: bool,
     hits: Vec<(u32, Hit)>,
+    digest: Digest,
+    summary_only: bool,
+    revision: u64,
 }
 
 impl Scan {
@@ -165,6 +183,9 @@ impl Scan {
             end,
             quiet,
             hits: Vec::new(),
+            digest: Digest::default(),
+            summary_only: false,
+            revision: 0,
         }
     }
 
@@ -182,8 +203,11 @@ impl Scan {
             return Step::Failed;
         }
         for msg in page.messages {
-            if msg.id > self.start
-                && msg.id <= self.end
+            if msg.id <= self.start || msg.id > self.end {
+                continue;
+            }
+            self.digest.add(&msg, me, uid, bots);
+            if !self.summary_only
                 && let Some(hit) = Hit::from_message(&msg, me, uid, self.quiet, bots)
             {
                 self.hits.push((msg.id, hit));
@@ -216,6 +240,11 @@ pub(super) struct Attention {
     other_selection: Option<AttentionItem>,
     visible_selection: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     scroll: UniformListScrollHandle,
+    pub(super) catch_selection: Option<String>,
+    catch_scroll: UniformListScrollHandle,
+    catch_index: usize,
+    restore_from: usize,
+    pub(super) catch_failed: BTreeSet<String>,
 }
 
 impl Attention {
@@ -238,6 +267,9 @@ impl Attention {
                 continue;
             }
             let p = self.index.entry(chat.id.clone()).or_default();
+            if p.read != chat.read {
+                self.catch_failed.remove(&chat.id);
+            }
             changed |= p.observe(chat.read, chat.latest, settings.quiet.contains(&chat.id));
             if p.through >= p.target {
                 self.failed.remove(&chat.id);
@@ -250,21 +282,107 @@ impl Attention {
         }
     }
 
+    // Keybase reports edits and deletions without identifying the affected
+    // post. Discard excerpts even if the read and latest IDs stay the same.
+    pub(super) fn invalidate_digests(&mut self, change: &crate::chat::Change) {
+        for (id, p) in &mut self.index {
+            if change.affects(id) {
+                p.revision += 1;
+                // Retain only the previous counts for a stable sort during refresh.
+                if let Some(d) = &mut p.digest {
+                    d.invalidate();
+                }
+                self.catch_failed.remove(id);
+                p.restore = None;
+            }
+        }
+    }
+
+    fn next_walk(&mut self, chats: &[Conversation], catch_up: bool) -> Option<(String, Scan)> {
+        // A live mention should wait at most one page behind Catch up.
+        while let Some(id) = self.queue.pop_front() {
+            let p = self.index.get_mut(&id).unwrap();
+            if p.through >= p.target || !chats.iter().any(|c| c.id == id && !c.muted) {
+                continue;
+            }
+            let walk = p.walk.take().unwrap_or_else(|| {
+                let mut walk = Scan::new(id.clone(), p.through, p.target, p.quiet);
+                walk.revision = p.revision;
+                walk
+            });
+            return Some((id, walk));
+        }
+        if !catch_up || self.uid.is_empty() {
+            return None;
+        }
+        // Give each unmuted chat one page per turn, even when a busy
+        // conversation keeps invalidating its own excerpt.
+        let i = (0..chats.len())
+            .map(|offset| (self.restore_from + offset) % chats.len())
+            .find(|&i| {
+                let c = &chats[i];
+                !c.muted
+                    && c.read < c.latest
+                    && !self.catch_failed.contains(&c.id)
+                    && self.index.get(&c.id).is_some_and(|p| {
+                        p.digest.as_ref().is_none_or(|d| d.stale)
+                            && p.read < p.through
+                            && p.through >= p.target
+                    })
+            })?;
+        self.restore_from = i + 1;
+        let id = &chats[i].id;
+        let p = self.index.get_mut(id).unwrap();
+        let walk = p.restore.take().map(|w| *w).unwrap_or_else(|| {
+            let mut walk = Scan::new(id.clone(), p.read, p.through, p.quiet);
+            walk.summary_only = true;
+            walk.revision = p.revision;
+            walk
+        });
+        Some((id.clone(), walk))
+    }
+
     fn apply_page(&mut self, id: String, walk: Scan, result: Step) -> Option<u32> {
         self.active = None;
         let p = self.index.get_mut(&id).unwrap();
-        if p.quiet != walk.quiet || p.through != walk.start {
+        let start = if walk.summary_only { p.read } else { p.through };
+        let current = p.revision == walk.revision;
+        if p.quiet != walk.quiet || start != walk.start || (walk.summary_only && !current) {
             return None;
         }
         match result {
             Step::More => {
-                p.walk = Some(walk);
-                if !self.queue.contains(&id) {
-                    self.queue.push_back(id);
+                if walk.summary_only {
+                    p.restore = Some(Box::new(walk));
+                } else {
+                    if !self.queue.contains(&id) {
+                        self.queue.push_back(id);
+                    }
+                    p.walk = Some(walk);
                 }
                 None
             }
             Step::Complete(through) => {
+                if walk.summary_only {
+                    // A restored cursor has no in-memory excerpt. Filling it must
+                    // never advance Needs me or trigger historical notifications.
+                    if through == walk.end {
+                        p.digest = Some(walk.digest);
+                    } else {
+                        self.catch_failed.insert(id);
+                    }
+                    return None;
+                }
+                if current {
+                    if p.read == walk.start {
+                        p.digest = Some(walk.digest);
+                    } else if let Some(digest) = p.digest.as_mut().filter(|d| !d.stale) {
+                        digest.append(walk.digest);
+                    } else if let Some(restore) = &mut p.restore {
+                        // A live page can finish while older summaries are paused.
+                        restore.digest.append(walk.digest);
+                    }
+                }
                 let max_new = p.finish(through, walk.hits);
                 self.failed.remove(&id);
                 if p.target > walk.end && !self.queue.contains(&id) {
@@ -274,7 +392,11 @@ impl Attention {
                 max_new
             }
             Step::Failed => {
-                self.failed.insert(id);
+                if walk.summary_only {
+                    self.catch_failed.insert(id);
+                } else {
+                    self.failed.insert(id);
+                }
                 None
             }
         }
@@ -382,19 +504,12 @@ impl Inbox {
 
     // Process one page per chat, round-robin. The cursor stays in memory.
     pub(super) fn next_scan(&mut self, cx: &mut Context<Self>) {
+        let catch_up = self.panel_is(PanelKind::CatchUp);
         let state = &mut self.attention;
         if state.active.is_some() || self.inbox_offline {
             return;
         }
-        while let Some(id) = state.queue.pop_front() {
-            let p = state.index.get_mut(&id).unwrap();
-            if p.through >= p.target || !self.chats.iter().any(|c| c.id == id && !c.muted) {
-                continue;
-            }
-            let mut walk = p
-                .walk
-                .take()
-                .unwrap_or_else(|| Scan::new(id.clone(), p.through, p.target, p.quiet));
+        if let Some((id, mut walk)) = state.next_walk(&self.chats, catch_up) {
             let uid = state.uid.clone();
             let me = self.username.clone().expect("identified account");
             let bots = self.settings.bots.clone();
@@ -437,7 +552,6 @@ impl Inbox {
                     })
                 },
             ));
-            break;
         }
     }
 
@@ -458,10 +572,13 @@ impl Inbox {
         // Discard a walk using the old account list. Reclassify unread feed posts.
         self.attention.active = None;
         for c in &self.chats {
-            if let Some(p) = self.attention.index.get_mut(&c.id)
-                && p.quiet
-            {
-                p.reclassify(&self.settings.bots);
+            if let Some(p) = self.attention.index.get_mut(&c.id) {
+                p.digest = None;
+                p.restore = None;
+                p.walk = None;
+                if p.quiet {
+                    p.reclassify(&self.settings.bots);
+                }
             }
         }
         self.attention.save();
@@ -1179,6 +1296,14 @@ impl Inbox {
                 &format!("{title} · {}", items.len()),
                 window,
                 cx,
+            )
+            .child(
+                Button::new("show-catch-up")
+                    .xsmall()
+                    .ghost()
+                    .label("Catch up")
+                    .tooltip("Summarize unread posts by conversation")
+                    .on_click(cx.listener(|s, _, w, cx| s.show_panel(PanelKind::CatchUp, w, cx))),
             )
             .child(
                 Button::new("switch-attention")

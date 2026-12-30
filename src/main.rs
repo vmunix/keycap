@@ -204,7 +204,7 @@ fn run() -> Result<(), &'static str> {
                     let mut inbox = if live {
                         Inbox::starting(window, cx)
                     } else {
-                        Inbox::new(preview::conversations(), window, cx)
+                        Inbox::new(preview::sample_inbox(), window, cx)
                     };
                     inbox.load_settings(window, cx);
                     inbox
