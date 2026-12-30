@@ -1097,11 +1097,35 @@ impl Inbox {
         };
         let body = if folded {
             let id = msg.id;
-            let summary = if let Some(run) = run {
-                bots::summary(&chat.messages[run.clone()])
-            } else {
-                crate::actions::attention_preview(&msg.body)
-            };
+            let summary = crate::actions::attention_preview(&last.body);
+            let mut label = String::new();
+            let mut badges = Vec::new();
+            if let Some(run) = run {
+                let mut badge = |name: &'static str, text: String, color| {
+                    label.push_str(&text);
+                    label.push_str(" · ");
+                    badges.push(
+                        status_chip(text.clone(), color, cx)
+                            .id(name)
+                            .test_support()
+                            .aria_label(text),
+                    );
+                };
+                badge(
+                    "bot-updates",
+                    format!("{} updates", run.len()),
+                    Some(theme.info),
+                );
+                let count = bots::pull_count(&chat.messages[run.clone()]);
+                if count > 0 {
+                    badge(
+                        "bot-prs",
+                        format!("{count} PR{}", if count == 1 { "" } else { "s" }),
+                        None,
+                    );
+                }
+            }
+            label.push_str(&summary);
             let action = if rollup {
                 "Expand bot updates"
             } else {
@@ -1113,27 +1137,50 @@ impl Inbox {
                 .test_support()
                 .role(Role::Button)
                 .aria_label(format!(
-                    "{action} · {} · {} · {summary}",
+                    "{action} · {} · {} · {label}",
                     last.time, msg.author
                 ))
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1p5()
+                .when(rollup, |row| {
+                    row.border_1()
+                        .border_color(theme.border)
+                        .bg(theme.muted.opacity(0.45))
+                        .rounded(theme.radius)
+                        .px_1p5()
+                        .py_1()
+                        .hover(|row| row.border_color(theme.info))
+                })
                 .tooltip(move |w, cx| {
-                    component::tooltip::Tooltip::new(format!("{action} · Space")).build(w, cx)
+                    component::tooltip::Tooltip::new(format!("{action} · Space\n{label}"))
+                        .max_w(rems(28.))
+                        .build(w, cx)
                 })
                 .on_click(cx.listener(move |s, _, _, cx| s.toggle_bot_row(id, cx)))
                 .child(Icon::new(IconName::ChevronRight).xsmall())
                 .child(super::metadata(cx).flex_shrink_0().child(last.time.clone()))
                 .child(
                     div()
+                        .min_w_0()
                         .max_w(relative(0.27))
-                        .truncate()
                         .font_weight(FontWeight::MEDIUM)
+                        .when(rollup, |name| {
+                            name.text_xs().font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .truncate()
                         .child(msg.author.clone()),
                 )
-                .child(div().min_w_0().flex_1().truncate().child(summary))
+                .children(badges)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .when(rollup, |text| text.text_color(theme.muted_foreground))
+                        .child(summary),
+                )
                 .into_any_element()
         } else if gallery {
             body.child(self.gallery(chat, &chat.messages[range.clone()], cx))
@@ -1462,6 +1509,46 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn bot_rollups_fit_both_counts_in_a_narrow_thread(cx: &mut TestAppContext) {
+        cx.update(init);
+        let handle = cx.open_window(size(px(896.), px(520.)), |w, cx| {
+            let v = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                let rows = &mut chats[0].messages;
+                *rows = page(1..=55).messages;
+                for m in rows {
+                    m.meta.text = true;
+                    m.meta.bot = true;
+                    m.author = "long_automation_account".into();
+                    m.body = format!(
+                        "A very long title with a link https://github.com/example/app/pull/{}",
+                        m.id % 35 + 1
+                    );
+                }
+                let mut s = Inbox::new(chats, w, cx);
+                s.settings.font_size = 22;
+                s.settings.update_channel("api", |c| c.compact_bots = true);
+                s
+            });
+            Root::new(v, w, cx)
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("toggle-details", cx);
+            w.render_frame(cx);
+            let row = w.find("bot-rollup").bounds();
+            assert!(row.right() <= w.find("detail-pane").bounds().left());
+            let updates = w.find("bot-updates");
+            let prs = w.find("bot-prs");
+            assert_eq!(updates.label(), Some("55 updates"));
+            assert_eq!(prs.label(), Some("35 PRs"));
+            assert!(updates.bounds().right() < prs.bounds().left());
+            assert!(prs.bounds().right() <= row.right());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn bot_rollups_expand_without_targeting_the_first_post(cx: &mut TestAppContext) {
         cx.update(init);
         let mut entity = None;
@@ -1491,6 +1578,9 @@ mod tests {
             w.render_frame(cx);
             let label = w.find("bot-rollup");
             assert!(label.label().unwrap().contains("4 updates · 2 PRs"));
+            assert_eq!(w.find("bot-updates").label(), Some("4 updates"));
+            assert_eq!(w.find("bot-prs").label(), Some("2 PRs"));
+            assert!(w.find("bot-prs").bounds().right() <= label.bounds().right());
             assert!(w.try_find("message-reply").is_none());
             assert!(w.try_find(("message", 2usize)).is_none());
             v.update(cx, |s, cx| {
