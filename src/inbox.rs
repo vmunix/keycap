@@ -97,6 +97,7 @@ fn accent_segment(button: Button, cx: &App) -> Button {
         ButtonCustomVariant::new(cx)
             .foreground(Inbox::readable_accent(theme.primary, theme.is_dark()))
             .hover(theme.accent)
+            .hover_foreground(theme.accent_foreground)
             .active(theme.list_active),
     )
 }
