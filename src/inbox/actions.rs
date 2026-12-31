@@ -5,8 +5,8 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Disableable, Icon, IconName, Sizable,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
     },
     prelude::*,
     *,
@@ -15,6 +15,24 @@ use gpui_kit::{
 use super::reactions::{COMMON, Origin, glyph, smile_icon};
 
 const REPLY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 5 3 12l7 7M3 12h10q8 0 8 8"/></svg>"#;
+
+fn own_reaction(chip: Button, active: bool, cx: &App) -> Button {
+    let theme = cx.theme();
+    if !active {
+        return chip.border_color(theme.primary.opacity(0.5));
+    }
+    // The default button replaces its border on hover and press.
+    chip.custom(
+        ButtonCustomVariant::new(cx)
+            .color(theme.primary)
+            .foreground(theme.button_foreground)
+            .hover(theme.button_hover)
+            .active(theme.button_active),
+    )
+    .border_1()
+    .border_color(theme.primary)
+    .bg(theme.tokens.button)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mode {
@@ -226,7 +244,8 @@ impl Inbox {
                                     }
                                     None => chip.label(format!("{} {count}", glyph(&name))),
                                 })
-                                .selected(mine)
+                                .toggled(mine)
+                                .when(mine, |chip| own_reaction(chip, active, cx))
                                 .tooltip(format!("Toggle {name} · {}", users.join(", ")))
                                 .disabled(!active)
                                 .on_click(cx.listener(move |inbox, _, window, cx| {
