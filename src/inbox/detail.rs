@@ -22,6 +22,7 @@ pub(super) struct Detail {
     card: Option<member::Card>,
     card_focus: FocusHandle,
     members_focus: FocusHandle,
+    pane_focus: FocusHandle,
 }
 
 impl Detail {
@@ -59,6 +60,7 @@ impl Detail {
             card: None,
             card_focus: cx.focus_handle(),
             members_focus: cx.focus_handle(),
+            pane_focus: cx.focus_handle(),
         }
     }
 }
@@ -94,13 +96,7 @@ impl Inbox {
             self.detail.members_loading = None;
             self.detail.members_error = None;
             self.detail._members_pending = None;
-            if self
-                .detail
-                .repo_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            {
+            if self.detail.pane_focus.contains_focused(window, cx) {
                 self.focus.focus(window, cx);
             }
             self.history.remeasure();
@@ -312,6 +308,7 @@ impl Inbox {
         let pane = div()
             .id("detail-pane")
             .test_support()
+            .track_focus(&self.detail.pane_focus)
             .when(overlay, |pane| {
                 pane.occlude()
                     .absolute()

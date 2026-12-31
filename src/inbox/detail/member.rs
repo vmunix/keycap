@@ -45,7 +45,7 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus.focus(window, cx);
+        self.detail.card_focus.focus(window, cx);
         self.detail.settings_open = false;
         let peer = member.username.clone();
         let lookup = self.backend.clone().map(|Backend(path)| {
@@ -205,6 +205,8 @@ impl Inbox {
         div()
             .id("member-card")
             .track_focus(&self.detail.card_focus)
+            .tab_index(0)
+            .tab_stop(false)
             .test_support()
             .flex_1()
             .min_h_0()
@@ -329,6 +331,13 @@ mod tests {
             let members = view.read(cx).detail.members_focus.clone();
             members.focus(w, cx);
             w.focus_next(cx);
+            w.press("escape", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("detail-pane").is_none());
+            assert!(view.read(cx).focus.is_focused(w));
+            w.click("toggle-details", cx);
+            members.focus(w, cx);
+            w.focus_next(cx);
             assert!(members.contains_focused(w, cx));
             w.press("enter", cx);
             w.render_frame(cx);
@@ -344,12 +353,8 @@ mod tests {
             for key in ["escape", "enter"] {
                 w.click(("detail-member", 0usize), cx);
                 let card = view.read(cx).detail.card_focus.clone();
-                for _ in 0..64 {
-                    w.focus_next(cx);
-                    if card.contains_focused(w, cx) {
-                        break;
-                    }
-                }
+                assert!(card.is_focused(w));
+                w.focus_next(cx);
                 assert!(card.contains_focused(w, cx));
                 w.press(key, cx);
                 w.render_frame(cx);
@@ -454,15 +459,22 @@ mod tests {
                 );
                 let draft = inbox.draft("api", window, cx).input.clone();
                 draft.read(cx).focus_handle(cx).focus(window, cx);
-                let mut dm = preview::conversations().pop().unwrap();
-                dm.name = "you,eli".into();
-                dm.id = "new".into();
-                dm.messages.clear();
-                inbox.finish_dm(Ok(dm), false, window, cx);
+                let dm = || {
+                    let mut dm = preview::conversations().pop().unwrap();
+                    dm.name = "you,eli".into();
+                    dm.id = "new".into();
+                    dm.messages.clear();
+                    dm
+                };
+                inbox.finish_dm(Ok(dm()), false, window, cx);
                 assert!(draft.read(cx).focus_handle(cx).is_focused(window));
                 assert_eq!(inbox.selected.as_deref(), Some("api"));
                 assert_eq!(inbox.existing_dm("eli").unwrap().id, "new");
-                inbox.message_member(false, false, window, cx);
+                inbox.focus.focus(window, cx);
+                inbox.finish_dm(Ok(dm()), false, window, cx);
+                assert_eq!(inbox.selected.as_deref(), Some("api"));
+                inbox.detail.card_focus.focus(window, cx);
+                inbox.finish_dm(Ok(dm()), false, window, cx);
                 assert_eq!(inbox.selected.as_deref(), Some("new"));
                 assert!(inbox.detail.open);
                 assert!(inbox.detail.card.is_none());
