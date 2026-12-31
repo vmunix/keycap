@@ -6,7 +6,7 @@ pub(super) use pulls::review_for;
 
 use super::*;
 use crate::{
-    chat::{Goal, HistoryQuery, ThreadPage},
+    chat::{Goal, HistoryQuery, Message, ThreadPage},
     settings::{Position, Session},
 };
 
@@ -17,7 +17,7 @@ const COMPACT_TAIL_LIMIT: usize = 8 * crate::chat::PAGE_SIZE;
 pub(super) struct Timeline {
     pub next: Option<Vec<u8>>,
     pub positions: HashMap<String, Position>,
-    senders: HashMap<String, identity::SenderColors>,
+    senders: HashMap<String, Senders>,
     pub last: Option<String>,
     pub newest: u32,
     pub highlight: Option<u32>,
@@ -41,7 +41,33 @@ pub(super) struct Timeline {
     loaded_events: usize,
 }
 
+#[derive(Default)]
+struct Senders {
+    palette: identity::SenderColors,
+    bots: std::collections::HashSet<String>,
+}
+
+impl Senders {
+    fn observe(&mut self, messages: &[Message]) {
+        self.palette.observe(messages);
+        // Keybase flags bot senders on messages, not on the participant list.
+        // Remember them when a refresh replaces older posts in this chat.
+        self.bots.extend(
+            messages
+                .iter()
+                .filter(|msg| msg.meta.bot)
+                .map(|msg| username(&msg.author).to_ascii_lowercase()),
+        );
+    }
+}
+
 impl Timeline {
+    pub(super) fn bot_sender(&self, chat: &str, lowercase_name: &str) -> bool {
+        self.senders
+            .get(chat)
+            .is_some_and(|s| s.bots.contains(lowercase_name))
+    }
+
     // Bound extra reads even when a bot has posted all day without a break.
     pub(super) fn start_fill(&mut self) {
         self.compact_pages = 3;
@@ -1222,7 +1248,9 @@ impl Inbox {
             let (ink, tint) = if local.is_some() {
                 identity::OWN[usize::from(theme.mode.is_dark())]
             } else {
-                self.timeline.senders[&chat.id].colors(name, account, theme.mode.is_dark())
+                self.timeline.senders[&chat.id]
+                    .palette
+                    .colors(name, account, theme.mode.is_dark())
             };
             gutter = self.message_badge(name, (ink, tint), cx);
             let is_me = account.is_some_and(|me| me.eq_ignore_ascii_case(name));

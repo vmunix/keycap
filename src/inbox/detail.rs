@@ -294,7 +294,6 @@ impl Inbox {
         let pin_id = id.clone();
         let quiet_id = id.clone();
         let feed_id = id.clone();
-        let participants = &chat.participants;
         let headline = chat.headline.clone();
         let loading_members = self.detail.members_loading.as_deref() == Some(chat.id.as_str());
         let members_error = self.detail.members_error;
@@ -361,6 +360,18 @@ impl Inbox {
         if let Some(card) = &self.detail.card {
             return pane.child(self.member_card(card, overlay, cx));
         }
+
+        let participants = &chat.participants;
+        let mut people = Vec::new();
+        let mut bots = Vec::new();
+        for (i, member) in participants.iter().enumerate() {
+            let name = member.username.to_ascii_lowercase();
+            let marked = self.settings.bots.contains(&name);
+            let is_bot = marked || self.timeline.bot_sender(&chat.id, &name);
+            let group = if is_bot { &mut bots } else { &mut people };
+            group.push(self.member_row(i, member.clone(), is_bot, marked, cx));
+        }
+        let heading = if bots.is_empty() { "Members" } else { "People" };
         pane.child(
                 div()
                     .id("detail-body")
@@ -546,10 +557,11 @@ impl Inbox {
                             .track_focus(&self.detail.members_focus)
                             .tab_index(0)
                             .tab_stop(false)
-                            .child(super::panel_label(
-                                &format!("Members · {}", participants.len()),
-                                cx,
-                            ).id("detail-members-label").test_support())
+                            .when(!people.is_empty() || bots.is_empty(), |list| {
+                                list.child(super::panel_label(
+                                    &format!("{heading} · {}", people.len()), cx,
+                                ).id("detail-members-label").test_support())
+                            })
                             .when(loading_members && participants.is_empty(), |el| {
                                 el.child(
                                     div().text_xs().text_color(muted).child("Loading members…"),
@@ -599,9 +611,13 @@ impl Inbox {
                                     )
                                 },
                             )
-                            .children(participants.iter().cloned().enumerate().map(|(i, member)| {
-                                self.member_row(i, member, cx)
-                            })),
+                            .children(people)
+                            .when(!bots.is_empty(), |list| {
+                                list.child(super::panel_label(&format!("Bots · {}", bots.len()), cx)
+                                    .when(bots.len() < participants.len(), |label| label.mt_2())
+                                    .id("detail-bots-label").test_support())
+                                    .children(bots)
+                            }),
                     ),
             )
     }
@@ -609,16 +625,14 @@ impl Inbox {
         &self,
         i: usize,
         member: crate::chat::Participant,
+        is_bot: bool,
+        marked: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let is_me = self
             .username
             .as_deref()
             .is_some_and(|u| u.eq_ignore_ascii_case(&member.username));
-        let is_bot = self
-            .settings
-            .bots
-            .contains(&member.username.to_ascii_lowercase());
         let handle = if member.username.contains('@') {
             member.username.clone()
         } else {
@@ -671,8 +685,10 @@ impl Inbox {
                     component::tooltip::Tooltip::new(full.clone()).build(w, cx)
                 })
             });
-        let can_toggle_bot =
-            !is_me && !member.username.contains('@') && member.username != "Keybase";
+        let can_toggle_bot = !is_me
+            && !member.username.contains('@')
+            && member.username != "Keybase"
+            && (!is_bot || marked);
         let user = member.username;
         row.when(can_toggle_bot, |row| {
             row.on_mouse_down(
@@ -683,7 +699,7 @@ impl Inbox {
                     let user = user.clone();
                     s.open_context_menu(
                         e.position,
-                        move |menu, _, _| menu.item(Inbox::bot_menu_item(user, is_bot, view)),
+                        move |menu, _, _| menu.item(Inbox::bot_menu_item(user, marked, view)),
                         window,
                         cx,
                     );
@@ -699,6 +715,67 @@ mod tests {
     use super::Inbox;
     use crate::{init, preview};
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn inspector_groups_known_bots_and_preserves_member_targets(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let window = cx.open_window(size(px(1080.), px(640.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut inbox = Inbox::new(preview::conversations(), window, cx);
+                inbox.selected = Some("api".into());
+                inbox.detail.open = true;
+                inbox.settings.bots.extend(["eli".into(), "maya".into()]);
+                inbox
+            });
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let entity = entity.unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let page = |messages: Vec<crate::chat::Message>| crate::chat::ThreadPage {
+                newest: messages.last().unwrap().id,
+                events: messages.len(),
+                messages,
+                next: None,
+                offline: false,
+            };
+            entity.update(cx, |inbox, cx| {
+                let mut posts = preview::conversations().remove(0).messages;
+                posts[1].author = "ELI (revoked)".into();
+                posts[1].meta.bot = true;
+                inbox.accept_history(page(posts), cx);
+                assert!(!inbox.timeline.bot_sender("dm-1", "eli"));
+            });
+            window.render_frame(cx);
+            let member_top = |i: usize| window.find(("detail-member", i)).bounds().top();
+            let heading = window.find("detail-bots-label").bounds().top();
+            assert!(member_top(2) < heading && heading < member_top(0));
+            assert!(member_top(0) < member_top(1));
+            assert!(window.find("detail-bot-eli").visible());
+            assert!(window.find("detail-bot-maya").visible());
+            entity.update(cx, |inbox, cx| {
+                inbox.settings.bots.clear();
+                let posts = preview::conversations().remove(0).messages.split_off(2);
+                inbox.accept_history(page(posts), cx);
+            });
+            window.render_frame(cx);
+            assert!(window.find("detail-bot-eli").visible());
+            assert!(window.try_find("detail-bot-maya").is_none());
+            assert!(
+                window.find(("detail-member", 1usize)).bounds().top()
+                    < window.find("detail-bots-label").bounds().top()
+            );
+            window.right_click(("detail-member", 0usize), cx);
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_none());
+            window.click(("detail-member", 0usize), cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("member-card").label(), Some("eli"));
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn inspector_docks_when_the_sidebar_leaves_room_for_the_composer(cx: &mut TestAppContext) {
