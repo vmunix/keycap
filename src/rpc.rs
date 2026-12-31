@@ -11,6 +11,7 @@ use serde_json::json;
 use std::{os::unix::net::UnixStream, path::Path};
 
 mod actions;
+pub(crate) mod members;
 pub(crate) use actions::user_emojis;
 pub(crate) mod media;
 mod search;
@@ -313,6 +314,9 @@ struct Row {
     participants: Vec<RawParticipant>,
     #[serde(rename = "membersType")]
     members_type: Option<i32>,
+    visibility: Option<u8>,
+    #[serde(rename = "topicType")]
+    topic_type: Option<u8>,
     time: i64,
     #[serde(rename = "readMsgID")]
     read: u32,
@@ -419,63 +423,69 @@ struct Text {
     body: Vec<u8>,
 }
 
+impl Row {
+    fn conversation(self, zone: &TimeZone) -> Result<Conversation, &'static str> {
+        let row = self;
+        // Only explicit teams are channels. Keybase also uses implicit
+        // teams for one-to-one and group DMs.
+        let kind = if row.members_type.map_or(!row.channel.is_empty(), |t| t == 1) {
+            ChatKind::Channel
+        } else {
+            ChatKind::Direct
+        };
+        let mut name = row.name;
+        if !row.channel.is_empty() {
+            name.push_str(" #");
+            name.push_str(&row.channel);
+        }
+        let mut participants: Vec<crate::chat::Participant> = row
+            .participants
+            .into_iter()
+            .filter_map(|p| {
+                let username = p.assertion.trim().to_owned();
+                (!username.is_empty()).then(|| crate::chat::Participant {
+                    username,
+                    full_name: p
+                        .full_name
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                })
+            })
+            .collect();
+        participants.sort_by_cached_key(|p| p.username.to_ascii_lowercase());
+        Ok(Conversation {
+            kind,
+            private_chat: row.visibility == Some(2)
+                && row.topic_type == Some(1)
+                && matches!(row.members_type, Some(0..=3)),
+            activity: row.time,
+            id: row.id,
+            name,
+            topic: Timestamp::from_millisecond(row.time)
+                .map_err(|_| INVALID)?
+                .to_zoned_datetime(zone.clone())
+                .strftime("%b %d · %H:%M")
+                .to_string(),
+            headline: row.headline.trim().to_owned(),
+            participants,
+            read: row.read,
+            latest: row.latest,
+            muted: row.status == 4,
+            messages: Vec::new(),
+        })
+    }
+}
+
 pub fn decode(request: &Request, bytes: &[u8]) -> Result<Page, &'static str> {
     let zone = TimeZone::system();
-    let time = |ms| {
-        Timestamp::from_millisecond(ms)
-            .map_err(|_| INVALID)
-            .map(|t| {
-                t.to_zoned_datetime(zone.clone())
-                    .strftime("%b %d · %H:%M")
-                    .to_string()
-            })
-    };
     match request {
         Request::Inbox => {
             let list: List = reply(1, bytes)?;
-            let mut chats = Vec::new();
-            for row in list.conversations {
-                // Only explicit teams are channels. Keybase also uses implicit
-                // teams for one-to-one and group DMs.
-                let kind = if row.members_type.map_or(!row.channel.is_empty(), |t| t == 1) {
-                    ChatKind::Channel
-                } else {
-                    ChatKind::Direct
-                };
-                let mut name = row.name;
-                if !row.channel.is_empty() {
-                    name.push_str(" #");
-                    name.push_str(&row.channel);
-                }
-                let mut participants: Vec<crate::chat::Participant> = row
-                    .participants
-                    .into_iter()
-                    .filter_map(|p| {
-                        let username = p.assertion.trim().to_owned();
-                        (!username.is_empty()).then(|| crate::chat::Participant {
-                            username,
-                            full_name: p
-                                .full_name
-                                .map(|s| s.trim().to_owned())
-                                .filter(|s| !s.is_empty()),
-                        })
-                    })
-                    .collect();
-                participants.sort_by_cached_key(|p| p.username.to_ascii_lowercase());
-                chats.push(Conversation {
-                    kind,
-                    activity: row.time,
-                    id: row.id,
-                    name,
-                    topic: time(row.time)?,
-                    headline: row.headline.trim().to_owned(),
-                    participants,
-                    read: row.read,
-                    latest: row.latest,
-                    muted: row.status == 4,
-                    messages: Vec::new(),
-                });
-            }
+            let chats = list
+                .conversations
+                .into_iter()
+                .map(|row| row.conversation(&zone))
+                .collect::<Result<_, _>>()?;
             Ok(Page::Inbox(chats, list.offline))
         }
         Request::Thread(_, query) => {

@@ -546,6 +546,7 @@ impl Inbox {
             cx.notify();
             return;
         }
+        self.dismiss_member(cx);
         self.picker = None;
         self.timeline.cursor = None;
         self.reads.failed.remove(&id);
@@ -1635,6 +1636,7 @@ impl Render for Inbox {
         self.finish_prepend(window, cx);
         self.check_dwell(window, cx);
         self.sync_detail(window, cx);
+        self.restore_member_focus(window, cx);
         if !self.panel_is(PanelKind::Attention) {
             self.attention.close_summaries();
         }
@@ -1756,7 +1758,10 @@ impl Render for Inbox {
                         .is_some_and(composer::Draft::has_completion);
                     let active_search = s.search.read(cx).focus_handle(cx).is_focused(window)
                         && !s.search.read(cx).value().is_empty();
-                    if s.detail
+                    if !has_completion && !active_search && s.dismiss_member(cx) {
+                        cx.stop_propagation();
+                    } else if s
+                        .detail
                         .repo_input
                         .read(cx)
                         .focus_handle(cx)
