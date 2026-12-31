@@ -170,7 +170,7 @@ impl Inbox {
                 self.timeline.expanded_automation.insert(key);
             } else if let Some(Some(pr)) = self.timeline.pr_rows.get(&key) {
                 for event in &pr.events {
-                    self.timeline.expanded_automation.remove(event);
+                    self.timeline.expanded_automation.remove(&event.id);
                 }
             }
         }
@@ -309,14 +309,7 @@ impl Inbox {
                         })
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 );
-            let mut hint = format!("{name}{suffix}{count} · {}", pr.action);
-            if !pr.actor.is_empty() {
-                hint.push_str(&format!(" by {}", pr.actor));
-            }
-            if !pr.reviewers.is_empty() {
-                hint.push_str(&format!(" · reviewers: {}", pr.reviewers.join(", ")));
-            }
-            (pr.title.clone(), format!("{hint} · {}", pr.title))
+            (pr.title.clone(), pr.hint(&format!("{name}{suffix}{count}")))
         } else {
             let title = crate::actions::attention_preview(&msg.body);
             (title.clone(), title)

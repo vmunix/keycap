@@ -68,8 +68,12 @@ fn excerpt_body(body: &str) -> String {
 
 // Keep a bounded, memory-only preview for the wrapped hover text.
 pub fn attention_preview(body: &str) -> String {
+    preview_text(body, 480)
+}
+
+pub fn preview_text(body: &str, limit: usize) -> String {
     let mut chars = body.chars();
-    let line: String = chars.by_ref().take(480).collect();
+    let line: String = chars.by_ref().take(limit).collect();
     let mut text = line.split_whitespace().collect::<Vec<_>>().join(" ");
     if chars.next().is_some() {
         text.push('…');

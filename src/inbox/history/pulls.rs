@@ -1,7 +1,10 @@
 //! Interpret routine GitHub and Linear notifications locally. Each row shows
 //! the last update in this run. Remote state can change independently.
 use crate::{chat::Message, media::Preview};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::{self, Write},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::inbox) enum Automation {
@@ -25,16 +28,43 @@ enum Source {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(super) struct Event {
+    pub id: u32,
+    time: String,
+    action: &'static str,
+    actor: String,
+    reviewer: Option<String>,
+}
+
+impl fmt::Display for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}  ", self.time)?;
+        if let Some(reviewer) = &self.reviewer {
+            write!(f, "review requested from @{reviewer}")?;
+        } else {
+            f.write_str(self.action)?;
+        }
+        if !self.actor.is_empty() {
+            write!(f, " by {}", self.actor)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Update {
     source: Source,
     pub action: &'static str,
     pub title: String,
-    pub actor: String,
-    pub events: Vec<u32>,
+    // Newest first, including requests that a later merge or close resolved.
+    pub events: Vec<Event>,
     dependency_bot: bool,
     pub reviewers: Vec<String>,
     pub automation_group: Vec<u32>,
 }
+
+// Some notifications include a description between the title and URL.
+const TITLE_LIMIT: usize = 640;
 
 impl Update {
     pub fn single(msg: &Message) -> Option<Self> {
@@ -42,6 +72,34 @@ impl Update {
             .rows
             .remove(&msg.id)
             .flatten()
+    }
+
+    pub fn hint(&self, reference: &str) -> String {
+        let mut hint = format!("{reference}\n{}", self.title);
+        // A review request can arrive before the opening notification.
+        // Keep the opener and the latest events on busy threads.
+        const LIMIT: usize = 8;
+        let events = if self.events.len() > LIMIT {
+            let (recent, earlier) = self.events.split_at(LIMIT - 1);
+            let first = earlier
+                .iter()
+                .rev()
+                .find(|e| e.action == "opened")
+                .unwrap_or_else(|| earlier.last().unwrap());
+            let skipped = self.events.len() - LIMIT;
+            let noun = if skipped == 1 { "update" } else { "updates" };
+            write!(hint, "\n{first}\n… {skipped} more {noun}").unwrap();
+            recent
+        } else {
+            &self.events[..]
+        };
+        for event in events.iter().rev() {
+            write!(hint, "\n{event}").unwrap();
+        }
+        if self.events.len() > LIMIT && !self.reviewers.is_empty() {
+            write!(hint, "\nReviewers: {}", self.reviewers.join(", ")).unwrap();
+        }
+        hint
     }
 
     pub fn label_parts(&self) -> (&str, String) {
@@ -98,7 +156,7 @@ impl Update {
             .find(|&a| a == name)
     }
 
-    fn linear(body: &str, workspace: String, issue: String) -> Option<Self> {
+    fn linear(msg: &Message, body: &str, workspace: String, issue: String) -> Option<Self> {
         let issue = issue.to_ascii_uppercase();
         let (key, number) = issue.rsplit_once('-')?;
         let (head, title) = body.trim().split_once(": ")?;
@@ -117,19 +175,24 @@ impl Update {
         Some(Self {
             source: Source::Linear { workspace, issue },
             action,
-            title: crate::actions::attention_preview(title),
-            actor: String::new(),
-            events: Vec::new(),
+            title: crate::actions::preview_text(title, TITLE_LIMIT),
+            events: vec![Event {
+                id: msg.id,
+                time: msg.time.clone(),
+                action,
+                actor: String::new(),
+                reviewer: None,
+            }],
             dependency_bot: false,
             reviewers: Vec::new(),
             automation_group: Vec::new(),
         })
     }
 
-    fn parse(body: &str, repo: &str, number: &str) -> Option<Self> {
+    fn parse(msg: &Message, body: &str, repo: &str, number: &str) -> Option<Self> {
         let (head, title) = body.trim().split_once(": ")?;
         let (event, actor) = head.rsplit_once(" by ")?;
-        let (reference, action, reviewers) =
+        let (reference, action, reviewer) =
             if let Some((reference, name)) = event.split_once(" review requested from ") {
                 let name = name.strip_prefix('@').unwrap_or(name);
                 if name.is_empty()
@@ -139,7 +202,7 @@ impl Update {
                 {
                     return None;
                 }
-                (reference, "review", vec![name.to_ascii_lowercase()])
+                (reference, "review", Some(name))
             } else {
                 let (reference, action) = event.rsplit_once(' ')?;
                 let action = if action == "merged" {
@@ -147,7 +210,7 @@ impl Update {
                 } else {
                     Self::action(action)?
                 };
-                (reference, action, Vec::new())
+                (reference, action, None)
             };
         let reference = reference
             .trim_start_matches([
@@ -170,13 +233,18 @@ impl Update {
                 number: number.to_owned(),
             },
             action,
-            title: crate::actions::attention_preview(title),
-            actor: actor.to_owned(),
-            events: Vec::new(),
+            title: crate::actions::preview_text(title, TITLE_LIMIT),
+            events: vec![Event {
+                id: msg.id,
+                time: msg.time.clone(),
+                action,
+                actor: actor.to_owned(),
+                reviewer: reviewer.map(str::to_owned),
+            }],
             dependency_bot: ["dependabot[bot]", "renovate[bot]"]
                 .iter()
                 .any(|bot| actor.eq_ignore_ascii_case(bot)),
-            reviewers,
+            reviewers: reviewer.into_iter().map(str::to_ascii_lowercase).collect(),
             automation_group: Vec::new(),
         })
     }
@@ -210,18 +278,18 @@ impl Summary {
                             links.insert(key.clone());
                             if last {
                                 let (repo, number) = Preview::github_reference(&api);
-                                event = Update::parse(text, repo, number).map(|pr| (key, pr));
+                                event = Update::parse(msg, text, repo, number).map(|pr| (key, pr));
                             }
                         }
                         Some(Preview::Linear { workspace, issue }) if last => {
-                            event = Update::linear(text, workspace, issue)
+                            event = Update::linear(msg, text, workspace, issue)
                                 .map(|item| (item.url(), item));
                         }
                         _ => {}
                     }
                 }
             }
-            if let Some((key, mut pull)) = event {
+            if let Some((key, pull)) = event {
                 // Walking backwards, a close or merge ends the current set
                 // of requests. Ordinary updates retain the reviewers.
                 if matches!(pull.action, "closed" | "merged") {
@@ -229,7 +297,7 @@ impl Summary {
                 }
                 if let Some(id) = latest.get(&key) {
                     if let Some(Some(row)) = result.rows.get_mut(id) {
-                        row.events.push(msg.id);
+                        row.events.extend(pull.events);
                         if pull.action == "opened" {
                             row.dependency_bot = pull.dependency_bot;
                         }
@@ -242,7 +310,6 @@ impl Summary {
                         }
                     }
                 } else {
-                    pull.events.push(msg.id);
                     latest.insert(key, msg.id);
                     result.rows.insert(msg.id, Some(pull));
                 }
@@ -283,7 +350,7 @@ impl Summary {
         let open = group.iter().any(|id| {
             self.rows[id]
                 .as_ref()
-                .is_some_and(|pr| pr.events.iter().any(|event| expanded.contains(event)))
+                .is_some_and(|pr| pr.events.iter().any(|event| expanded.contains(&event.id)))
         });
         let leader = if open {
             group[0]
@@ -399,10 +466,68 @@ mod tests {
         assert_eq!(summary.outcomes().join(" · "), "2 issues · 2 other");
         assert!(!summary.rows.contains_key(&1));
         let issue = summary.rows[&2].as_ref().unwrap();
-        assert_eq!(issue.events, [2, 1]);
+        assert_eq!(
+            issue.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [2, 1]
+        );
         assert_eq!(issue.title, "New: title");
         assert_eq!(issue.url(), "https://linear.app/demo/issue/UX-42");
         assert!(summary.rows[&4].is_none() && summary.rows[&5].is_none());
+    }
+
+    #[test]
+    fn hint_keeps_the_full_title_and_reports_actors_in_order() {
+        let title = format!("{}the final detail", "word ".repeat(100));
+        let notify = |id, time: &str, action: &str| {
+            let mut msg = post(
+                id,
+                &format!("app#9 {action}: {title}\nhttps://github.com/team/app/pull/9"),
+            );
+            msg.time = time.into();
+            msg
+        };
+        let posts = [
+            notify(1, "08:00", "opened by jun"),
+            notify(2, "08:15", "review requested from Maya by eli"),
+            notify(3, "08:30", "merged by mo"),
+        ];
+        let summary = Summary::new(&posts);
+        let pr = summary.rows[&3].as_ref().unwrap();
+        assert!(pr.reviewers.is_empty());
+        assert_eq!(
+            pr.hint("app#9"),
+            format!(
+                "app#9\n{title}\n08:00  opened by jun\n08:15  review requested from @Maya by eli\n08:30  merged by mo"
+            )
+        );
+        let single = super::Update::single(&posts[2]).unwrap();
+        assert_eq!(
+            single.hint("app#9"),
+            format!("app#9\n{title}\n08:30  merged by mo")
+        );
+    }
+
+    #[test]
+    fn long_histories_show_the_opener_and_latest_activity() {
+        let posts: Vec<_> = (1..=10)
+            .map(|id| {
+                let action = match id {
+                    1 => "review requested from maya by jun",
+                    2 => "opened by jun",
+                    _ => "updated by eli",
+                };
+                let mut msg = post(
+                    id,
+                    &format!("app#9 {action}: Build\nhttps://github.com/team/app/pull/9"),
+                );
+                msg.time = format!("08:{id:02}");
+                msg
+            })
+            .collect();
+        let summary = Summary::new(&posts);
+        let hint = summary.rows[&10].as_ref().unwrap().hint("app#9");
+        assert!(hint.contains("08:02  opened by jun\n… 2 more updates\n08:04"));
+        assert!(hint.ends_with("08:10  updated by eli\nReviewers: maya"));
     }
 
     #[test]
@@ -435,7 +560,7 @@ mod tests {
         let merged = result.rows[&3].as_ref().unwrap();
         assert_eq!(merged.events.len(), 2);
         assert_eq!(merged.title, "Build: cache targets");
-        assert_eq!(merged.actor, "mo");
+        assert_eq!(merged.events[0].actor, "mo");
         assert_eq!(merged.url(), "https://github.com/Team/app/pull/9");
         assert!(result.rows[&5].is_none());
     }
