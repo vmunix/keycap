@@ -1321,7 +1321,6 @@ impl Inbox {
         } else if folded {
             let id = msg.id;
             let last = run.map_or(msg, |r| &chat.messages[r.end - 1]);
-            let mut summary = crate::actions::attention_preview(&last.body);
             let mut label = String::new();
             let mut badges = Vec::new();
             let mut outcomes = Vec::new();
@@ -1361,16 +1360,12 @@ impl Inbox {
                 label.push_str("@YOU · ");
             }
             let has_updates = !outcomes.is_empty();
-            if has_updates {
-                // The full breakdown stays in the tooltip and accessible label.
-                label.push_str(&outcomes.join(" · "));
-                summary = outcomes[..outcomes.len().min(2)].join(" · ");
-                if outcomes.len() > 2 {
-                    summary.push_str(" …");
-                }
+            let summary = if has_updates {
+                outcomes.join(" · ")
             } else {
-                label.push_str(&summary);
-            }
+                crate::actions::attention_preview(&last.body)
+            };
+            label.push_str(&summary);
             let action = if listed {
                 "Collapse update list"
             } else if has_updates {
@@ -1447,13 +1442,32 @@ impl Inbox {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .truncate()
                         .when(rollup, |text| text.text_color(theme.muted_foreground))
-                        .when(has_updates, |text| text.text_xs())
                         .id("bot-summary")
                         .test_support()
                         .aria_label(summary.clone())
-                        .child(summary),
+                        .map(|text| {
+                            if !has_updates {
+                                return text.truncate().child(summary);
+                            }
+                            // Keep each count with its label. Only the first flex line
+                            // is visible. The header tooltip includes every outcome.
+                            text.text_xs()
+                                .flex()
+                                .flex_wrap()
+                                .h(rems(1.))
+                                .line_height(rems(1.))
+                                .overflow_hidden()
+                                .children(outcomes.into_iter().enumerate().map(|(i, part)| {
+                                    div()
+                                        .id(("bot-outcome", i))
+                                        .test_support()
+                                        .flex_shrink_0()
+                                        .max_w_full()
+                                        .truncate()
+                                        .child(if i == 0 { part } else { format!(" · {part}") })
+                                }))
+                        }),
                 );
             body.flex()
                 .flex_col()
@@ -2251,8 +2265,22 @@ mod tests {
             );
             assert_eq!(
                 w.find("bot-summary").label(),
-                Some("1 merged · 1 reopened …")
+                Some("1 merged · 1 reopened · 1 issue · 1 other")
             );
+            let summary = w.find("bot-summary").bounds();
+            let last = w.find(("bot-outcome", 3usize)).bounds();
+            assert_eq!(last.top(), summary.top());
+            assert!(last.right() <= summary.right());
+            w.click("toggle-details", cx);
+            w.render_frame(cx);
+            let narrow = w.find("bot-summary").bounds();
+            assert!(narrow.size.width < summary.size.width);
+            let first = w.find(("bot-outcome", 0usize)).bounds();
+            assert_eq!(first.top(), narrow.top());
+            assert!(first.size.width > px(0.) && first.right() <= narrow.right());
+            assert!(w.find(("bot-outcome", 3usize)).bounds().top() >= narrow.bottom());
+            assert_eq!(narrow.size.height, summary.size.height);
+            w.click("toggle-details", cx);
             w.click("bot-rollup", cx);
             assert!(w.find("show-bot-posts").visible());
             assert!(w.try_find("message-reply").is_none());
