@@ -175,8 +175,23 @@ impl Inbox {
                         .cursor_pointer()
                         .text_color(Self::readable_accent(theme.primary, theme.is_dark()))
                         .min_w_0()
-                        .truncate()
-                        .child(pr.reference())
+                        .flex()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .child(pr.name().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .id("pr-number")
+                                .test_support()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child(format!("#{}", pr.number)),
+                        )
                         .tooltip(move |w, cx| {
                             component::tooltip::Tooltip::new(link.clone()).build(w, cx)
                         })
@@ -204,7 +219,7 @@ impl Inbox {
             .when(narrow, |row| row.flex_col())
             .when(!narrow, |row| row.items_center())
             .child(info.when(!narrow && event.is_some(), |el| {
-                el.w(rems(18.)).max_w(relative(0.5)).flex_shrink_0()
+                el.w(rems(18.)).max_w(relative(0.6)).flex_shrink_0()
             }))
             .child(
                 div()

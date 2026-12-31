@@ -15,8 +15,12 @@ pub(super) struct Pull {
 }
 
 impl Pull {
+    pub fn name(&self) -> &str {
+        self.repo.rsplit('/').next().unwrap()
+    }
+
     pub fn reference(&self) -> String {
-        format!("{}#{}", self.repo.rsplit('/').next().unwrap(), self.number)
+        format!("{}#{}", self.name(), self.number)
     }
 
     pub fn requested_from(&self, me: &str) -> bool {

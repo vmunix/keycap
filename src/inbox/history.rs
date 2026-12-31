@@ -1895,17 +1895,18 @@ mod tests {
     fn a_personal_review_stays_visible_when_combined_or_filtered(cx: &mut TestAppContext) {
         cx.update(init);
         let mut entity = None;
-        let handle = cx.open_window(size(px(1000.), px(520.)), |w, cx| {
+        let handle = cx.open_window(size(px(388.), px(520.)), |w, cx| {
             let v = cx.new(|cx| {
                 let mut chats = preview::conversations();
                 let mut rows = page(1..=2);
                 for (msg, name) in rows.messages.iter_mut().zip(["jo", "sam"]) {
                     msg.meta.text = true;
                     msg.meta.bot = true;
-                    msg.body = format!("? app#9 review requested from {name} by kai: Cache files\nhttps://github.com/team/app/pull/9");
+                    msg.body = format!("? long-private-project-name#123456 review requested from {name} by kai: Cache files\nhttps://github.com/team/long-private-project-name/pull/123456");
                 }
                 chats[0].messages = rows.messages;
                 let mut s = Inbox::new(chats, w, cx);
+                s.sidebar_collapsed = true;
                 s.username = Some("Jo".into());
                 s.settings.update_channel("api", |c| c.compact_bots = true);
                 s
@@ -1914,10 +1915,19 @@ mod tests {
             Root::new(v, w, cx)
         });
         cx.update_window(handle.into(), |_, w, cx| {
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(12.8));
             w.render_frame(cx);
             assert!(w.find("bot-rollup").label().unwrap().contains("@YOU"));
             w.click("bot-rollup", cx);
-            assert!(w.within(("message", 2usize)).find("review-you").visible());
+            let row = w.within(("message", 2usize));
+            assert!(row.find("review-you").visible());
+            let number = row.find("pr-number").bounds();
+            let link = row.find("open-pull").bounds();
+            assert!(
+                number.right() <= link.right(),
+                "{number:?} outside {link:?}"
+            );
+            assert!(link.right() < row.find("pr-title").bounds().left());
             assert!(w.within(("message", 1usize)).try_find("pr-title").is_none());
             entity.unwrap().update(cx, |s, cx| s.toggle_people_only(cx));
             w.render_frame(cx);
@@ -1933,10 +1943,10 @@ mod tests {
             let mut rows = page(1..=end);
             for (msg, text) in rows.messages.iter_mut().zip([
                 "○ app#9 opened by jun: Draft\nhttps://github.com/team/app/pull/9",
-                "○ build-and-release#10 reopened by jun: Cache files\nhttps://github.com/team/build-and-release/pull/10",
+                "○ build-and-release-private-service#12345 reopened by jun: Cache files\nhttps://github.com/team/build-and-release-private-service/pull/12345",
                 "✓ app#9 merged by mo: Build: cache targets\nhttps://github.com/team/app/pull/9",
                 "deployment started",
-                "✓ build-and-release#10 merged by jun: Faster cache https://github.com/team/build-and-release/pull/10",
+                "✓ build-and-release-private-service#12345 merged by jun: Faster cache https://github.com/team/build-and-release-private-service/pull/12345",
             ]) {
                 msg.meta.bot = true;
                 msg.meta.text = true;
@@ -1978,6 +1988,17 @@ mod tests {
                 let mut left = |id: usize| w.within(("message", id)).find(column).bounds().left();
                 assert_eq!(left(2), left(3), "{column}");
             }
+            let long = w.within(("message", 2usize));
+            let number = long.find("pr-number").bounds();
+            let link = long.find("open-pull");
+            assert!(
+                link.label()
+                    .unwrap()
+                    .ends_with("build-and-release-private-service/pull/12345")
+            );
+            assert!(number.size.width >= px(30.));
+            assert!(number.right() <= link.bounds().right());
+            assert!(number.right() < long.find("pr-title").bounds().left());
             let row = w.within(("message", 3usize));
             assert!(
                 row.find("pr-title")
