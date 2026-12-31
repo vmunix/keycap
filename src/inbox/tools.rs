@@ -418,7 +418,9 @@ impl Inbox {
         let Some(chat) = self.active_chat(cx) else {
             return false;
         };
-        (self.detail.open && *handle == self.detail.repo_input.read(cx).focus_handle(cx))
+        (self.detail.open
+            && self.detail.settings_open
+            && *handle == self.detail.repo_input.read(cx).focus_handle(cx))
             || (self.selected.as_ref() == Some(&chat.id)
                 && self
                     .drafts
@@ -1565,6 +1567,7 @@ mod tests {
         cx.update_window(window.into(), |_, w, cx| {
             w.render_frame(cx);
             w.click("kb-details", cx);
+            w.click("detail-settings", cx);
             assert_eq!(
                 w.find("channel-repo").label(),
                 Some("Conversation GitHub repository")
@@ -1573,6 +1576,10 @@ mod tests {
             w.click("kb-settings", cx);
             w.press("escape", cx);
             assert_eq!(w.find("channel-repo").focused(), Some(true));
+            w.click("detail-settings", cx);
+            assert!(w.try_find("channel-repo").is_none());
+            w.press("j", cx);
+            assert!(w.find("cursor-rail").visible());
             w.click("search", cx);
             w.click("kb-settings", cx);
             w.press("escape", cx);

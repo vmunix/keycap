@@ -1,13 +1,14 @@
 //! Right-side conversation inspector with per-channel overrides and members.
 use super::*;
 use crate::{chat::ChatKind, worker::Pending};
-use gpui_kit::base::Selectable;
+use gpui_kit::component::switch::Switch;
 use std::collections::HashSet;
 
 pub(super) const WIDTH: Pixels = px(280.);
 
 pub(super) struct Detail {
     pub open: bool,
+    pub(super) settings_open: bool,
     pub repo_input: Entity<InputState>,
     _repo_events: Subscription,
     synced_chat: Option<String>,
@@ -40,6 +41,7 @@ impl Detail {
         });
         Self {
             open: false,
+            settings_open: false,
             repo_input,
             _repo_events: events,
             synced_chat: None,
@@ -135,6 +137,16 @@ impl Inbox {
             self.detail.synced_chat = active_id.clone();
             self.detail.synced_placeholder = placeholder.clone();
             if chat_changed {
+                self.detail.settings_open = false;
+                if self
+                    .detail
+                    .repo_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    self.focus.focus(window, cx);
+                }
                 self.detail.error = None;
                 self.detail.members_error = None;
                 self.detail.members_loading = None;
@@ -253,6 +265,7 @@ impl Inbox {
         let has_repo_override = channel_cfg.is_some_and(|c| !c.repository.is_empty());
         let github_override = channel_cfg.and_then(|c| c.github);
         let linear_override = channel_cfg.and_then(|c| c.linear);
+        let custom = has_repo_override || github_override.is_some() || linear_override.is_some();
         let global_gh = if self.settings.github { "On" } else { "Off" };
         let global_lin = if self.settings.linear { "On" } else { "Off" };
 
@@ -292,9 +305,7 @@ impl Inbox {
         let pin_id = id.clone();
         let quiet_id = id.clone();
         let feed_id = id.clone();
-        let me = self.username.as_deref();
-        let participants = chat.participants.clone();
-        let bots = self.settings.bots.clone();
+        let participants = &chat.participants;
         let headline = chat.headline.clone();
         let loading_members = self.detail.members_loading.as_deref() == Some(chat.id.as_str());
         let members_error = self.detail.members_error;
@@ -349,7 +360,9 @@ impl Inbox {
                         Button::new("close-details")
                             .xsmall()
                             .ghost()
-                            .label("Close")
+                            .icon(IconName::PanelRightClose)
+                            .accessibility_label("Close Inspector")
+                            .tooltip("Close Inspector")
                             .on_click(cx.listener(|s, _, w, cx| s.close_details(w, cx))),
                     ),
             )
@@ -385,58 +398,36 @@ impl Inbox {
                                         .child(headline),
                                 )
                             })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("detail-pin")
-                                            .xsmall()
-                                            .outline()
-                                            .selected(pinned)
-                                            .label(if pinned { "Pinned" } else { "Pin" })
-                                            .on_click(cx.listener(move |s, _, _, cx| {
-                                                s.toggle_pin(&pin_id, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("detail-quiet")
-                                            .xsmall()
-                                            .outline()
-                                            .selected(quiet)
-                                            .label(if quiet { "Quiet feed" } else { "Make quiet" })
-                                            .on_click(cx.listener(move |s, _, _, cx| {
-                                                s.toggle_quiet(&quiet_id, cx);
-                                            })),
-                                    )
-                                    .when(self.showing_thread(cx), |row| {
-                                        let active = self.timeline.people_only.as_ref() == Some(&chat.id);
-                                        row.child(Button::new("detail-people-only")
-                                            .xsmall()
-                                            .outline()
-                                            .selected(active)
-                                            .toggled(active)
-                                            .label("People only")
-                                            .tooltip("Temporarily hide routine bot posts in this chat. Auto-read pauses.")
-                                            .on_click(cx.listener(|s, _, _, cx| s.toggle_people_only(cx))))
-                                    })
-                                    .child(
-                                        Button::new("detail-compact-bots")
-                                            .xsmall()
-                                            .outline()
-                                            .selected(channel_cfg.is_some_and(|c| c.compact_bots))
-                                            .label("Compact bots")
-                                            .tooltip("Group consecutive bot updates. Click or press Space for a PR and issue list when available. Choose Posts for originals.")
-                                            .on_click(cx.listener(move |s, _, _, cx| {
-                                                s.settings.update_channel(&feed_id, |c| {
-                                                    c.compact_bots = !c.compact_bots;
-                                                });
-                                                s.timeline.reset_bot_view();
-                                                s.save_settings(cx);
-                                            })),
-                                    ),
-                            ),
+                            .child(control_strip(cx, [
+                                choice_segment(Button::new("detail-pin").xsmall().flex_1()
+                                    .label(if pinned { "Pinned" } else { "Pin" }), pinned)
+                                    .tooltip(if pinned { "Remove from pinned" } else { "Pin to the sidebar" })
+                                    .on_click(cx.listener(move |s, _, _, cx| s.toggle_pin(&pin_id, cx))),
+                                choice_segment(Button::new("detail-quiet").xsmall().flex_1()
+                                    .label("Quiet feed"), quiet)
+                                    .tooltip(if quiet { "Remove from quiet feeds" } else { "Make quiet feed" })
+                                    .on_click(cx.listener(move |s, _, _, cx| s.toggle_quiet(&quiet_id, cx))),
+                            ]).w_full())
+                            .when(self.showing_thread(cx), |row| {
+                                row.child(Switch::new("detail-people-only")
+                                    .small()
+                                    .mt_1()
+                                    .checked(self.timeline.people_only.as_ref() == Some(&chat.id))
+                                    .label("People only")
+                                    .tooltip("Hide routine bot posts until you switch chats. Auto-read pauses.")
+                                    .on_change(cx.listener(|s, _, _, cx| s.toggle_people_only(cx))))
+                            })
+                            .child(Switch::new("detail-compact-bots")
+                                .small()
+                                .mt_1()
+                                .checked(channel_cfg.is_some_and(|c| c.compact_bots))
+                                .label("Compact bots")
+                                .tooltip("Group consecutive bot updates in this chat. Click a group or press Space to expand it.")
+                                .on_change(cx.listener(move |s, checked: &bool, _, cx| {
+                                    s.settings.update_channel(&feed_id, |c| c.compact_bots = *checked);
+                                    s.timeline.reset_bot_view();
+                                    s.save_settings(cx);
+                                }))),
                     )
                     .child(
                         div()
@@ -446,85 +437,105 @@ impl Inbox {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(super::panel_label("Conversation settings", cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("GitHub repository"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div().flex_1().min_w_0().child(
-                                                    Input::new(&self.detail.repo_input)
-                                                        .id("channel-repo")
-                                                        .aria_label("Conversation GitHub repository"),
-                                                ),
-                                            )
-                                            .child(
-                                                Button::new("apply-channel-repo")
-                                                    .xsmall()
-                                                    .label("Apply")
-                                                    .on_click(cx.listener(|s, _, _, cx| {
-                                                        s.apply_channel_repo(cx);
-                                                    })),
-                                            ),
-                                    )
-                                    .when(has_repo_override, |el| {
-                                        el.child(
-                                            Button::new("reset-channel-repo")
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Use global default")
-                                                .on_click(cx.listener(|s, _, w, cx| {
-                                                    s.reset_channel_repo(w, cx);
-                                                })),
-                                        )
-                                    })
-                                    .when_some(self.detail.error, |el, err| {
-                                        el.child(
+                            .child(Button::new("detail-settings")
+                                .ghost()
+                                .compact()
+                                .xsmall()
+                                .justify_start()
+                                .icon(if self.detail.settings_open { IconName::ChevronDown } else { IconName::ChevronRight })
+                                .child(super::panel_label("Settings", cx))
+                                .when(custom && !self.detail.settings_open, |button| {
+                                    button.child(status_chip("CUSTOM", None, cx).id("detail-custom").test_support())
+                                })
+                                .accessibility_label(if custom { "Custom conversation settings" } else { "Conversation settings" })
+                                .tooltip("Repository and link previews for this chat")
+                                .aria_expanded(self.detail.settings_open)
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.detail.settings_open = !s.detail.settings_open;
+                                    if !s.detail.settings_open && s.detail.repo_input.read(cx).focus_handle(cx).is_focused(window) {
+                                        s.focus.focus(window, cx);
+                                    }
+                                    cx.notify();
+                                })))
+                            .when(self.detail.settings_open, |panel| panel
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
                                             div()
-                                                .id("channel-repo-error")
-                                                .test_support()
                                                 .text_xs()
-                                                .text_color(theme.danger)
-                                                .child(err),
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child("GitHub repository"),
                                         )
-                                    })
-                                    .child(div().text_xs().text_color(muted).child(
-                                        "Expands #123 issue and PR shorthand in this chat.",
-                                    )),
-                            )
-                            .child(tri_state(
-                                "channel-github",
-                                "GitHub issue & PR cards",
-                                global_gh,
-                                github_override,
-                                id.clone(),
-                                |c, v| c.github = v,
-                            ))
-                            .when(chat.kind == ChatKind::Channel && !self.settings.github_for(Some(&id)), |panel| {
-                                panel.child(div().text_xs().text_color(muted).child(
-                                    "For one preview, choose Preview once from the message’s … menu.",
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div().flex_1().min_w_0().child(
+                                                        Input::new(&self.detail.repo_input)
+                                                            .id("channel-repo")
+                                                            .aria_label("Conversation GitHub repository"),
+                                                    ),
+                                                )
+                                                .child(
+                                                    Button::new("apply-channel-repo")
+                                                        .xsmall()
+                                                        .label("Apply")
+                                                        .on_click(cx.listener(|s, _, _, cx| {
+                                                            s.apply_channel_repo(cx);
+                                                        })),
+                                                ),
+                                        )
+                                        .when(has_repo_override, |el| {
+                                            el.child(
+                                                Button::new("reset-channel-repo")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Use global default")
+                                                    .on_click(cx.listener(|s, _, w, cx| {
+                                                        s.reset_channel_repo(w, cx);
+                                                    })),
+                                            )
+                                        })
+                                        .when_some(self.detail.error, |el, err| {
+                                            el.child(
+                                                div()
+                                                    .id("channel-repo-error")
+                                                    .test_support()
+                                                    .text_xs()
+                                                    .text_color(theme.danger)
+                                                    .child(err),
+                                            )
+                                        })
+                                        .child(div().text_xs().text_color(muted).child(
+                                            "Expands #123 issue and PR shorthand in this chat.",
+                                        )),
+                                )
+                                .child(tri_state(
+                                    "channel-github",
+                                    "GitHub issue & PR cards",
+                                    global_gh,
+                                    github_override,
+                                    id.clone(),
+                                    |c, v| c.github = v,
                                 ))
-                            })
-                            .child(tri_state(
-                                "channel-linear",
-                                "Linear issue cards",
-                                global_lin,
-                                linear_override,
-                                id,
-                                |c, v| c.linear = v,
-                            )),
+                                .when(chat.kind == ChatKind::Channel && !self.settings.github_for(Some(&id)), |panel| {
+                                    panel.child(div().text_xs().text_color(muted).child(
+                                        "For one preview, choose Preview once from the message’s … menu.",
+                                    ))
+                                })
+                                .child(tri_state(
+                                    "channel-linear",
+                                    "Linear issue cards",
+                                    global_lin,
+                                    linear_override,
+                                    id,
+                                    |c, v| c.linear = v,
+                                ))),
                     )
                     .child(
                         div()
@@ -587,92 +598,88 @@ impl Inbox {
                                     )
                                 },
                             )
-                            .children(participants.into_iter().enumerate().map(|(i, member)| {
-                                let is_me =
-                                    me.is_some_and(|u| u.eq_ignore_ascii_case(&member.username));
-                                let is_bot = bots.contains(&member.username.to_ascii_lowercase());
-                                let handle = if member.username.contains('@') {
-                                    member.username.clone()
-                                } else {
-                                    format!("@{}", member.username)
-                                };
-                                let row = div()
-                                    .id(("detail-member", i))
-                                    .test_support()
-                                    .aria_label(member.username.clone())
-                                    .py_1()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(handle),
-                                            )
-                                            .when(is_me, |row| {
-                                                row.child(
-                                                    div().text_xs().text_color(muted).child("You"),
-                                                )
-                                            })
-                                            .when(is_bot, |row| {
-                                                row.child(Inbox::bot_badge(
-                                                    Some(
-                                                        SharedString::from(format!(
-                                                            "detail-bot-{}",
-                                                            member.username
-                                                        ))
-                                                        .into(),
-                                                    ),
-                                                    false,
-                                                    cx,
-                                                ))
-                                            }),
-                                    )
-                                    .when_some(member.full_name, |row, full| {
-                                        row.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .truncate()
-                                                .child(full),
-                                        )
-                                    });
-                                let can_toggle_bot = !is_me
-                                    && !member.username.contains('@')
-                                    && member.username != "Keybase";
-                                let user = member.username;
-                                row.when(can_toggle_bot, |row| {
-                                    row.on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            let view = cx.weak_entity();
-                                            let user = user.clone();
-                                            s.open_context_menu(
-                                                e.position,
-                                                move |menu, _, _| {
-                                                    menu.item(Inbox::bot_menu_item(
-                                                        user, is_bot, view,
-                                                    ))
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                })
-                                .into_any_element()
+                            .children(participants.iter().cloned().enumerate().map(|(i, member)| {
+                                self.member_row(i, member, cx)
                             })),
                     ),
             )
+    }
+    fn member_row(
+        &self,
+        i: usize,
+        member: crate::chat::Participant,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let is_me = self
+            .username
+            .as_deref()
+            .is_some_and(|u| u.eq_ignore_ascii_case(&member.username));
+        let is_bot = self
+            .settings
+            .bots
+            .contains(&member.username.to_ascii_lowercase());
+        let handle = if member.username.contains('@') {
+            member.username.clone()
+        } else {
+            format!("@{}", member.username)
+        };
+        let row = div()
+            .id(("detail-member", i))
+            .test_support()
+            .aria_label(member.username.clone())
+            .py_0p5()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(handle),
+            )
+            .when(is_me, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("You"),
+                )
+            })
+            .when(is_bot, |row| {
+                row.child(Inbox::bot_badge(
+                    Some(SharedString::from(format!("detail-bot-{}", member.username)).into()),
+                    false,
+                    cx,
+                ))
+            })
+            .when_some(member.full_name, |row, full| {
+                row.tooltip(move |w, cx| {
+                    component::tooltip::Tooltip::new(full.clone()).build(w, cx)
+                })
+            });
+        let can_toggle_bot =
+            !is_me && !member.username.contains('@') && member.username != "Keybase";
+        let user = member.username;
+        row.when(can_toggle_bot, |row| {
+            row.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let view = cx.weak_entity();
+                    let user = user.clone();
+                    s.open_context_menu(
+                        e.position,
+                        move |menu, _, _| menu.item(Inbox::bot_menu_item(user, is_bot, view)),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+        })
+        .into_any_element()
     }
 }
 
@@ -737,6 +744,7 @@ mod tests {
             gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(19.2));
             w.render_frame(cx);
             let pane = w.find("detail-pane").bounds();
+            w.click("detail-settings", cx);
             let first = w.find("channel-github-default").bounds();
             let last = w.find("channel-github-off").bounds();
             assert_eq!(first.top(), last.top());
@@ -772,6 +780,16 @@ mod tests {
             assert!(window.try_find("detail-pane").is_some());
             assert_eq!(window.find(("detail-member", 0usize)).label(), Some("eli"));
 
+            assert!(window.try_find("channel-repo").is_none());
+            assert_eq!(window.find("detail-settings").expanded(), Some(false));
+            let pin = window.find("detail-pin").bounds();
+            let quiet = window.find("detail-quiet").bounds();
+            assert_eq!(pin.top(), quiet.top());
+            assert_eq!(pin.right() + px(1.), quiet.left());
+            assert!(window.find(("detail-member", 0usize)).bounds().size.height <= px(28.));
+            window.click("detail-settings", cx);
+            assert_eq!(window.find("detail-settings").expanded(), Some(true));
+
             // Invalid repo shows an error without persisting.
             entity.update(cx, |inbox, cx| {
                 inbox
@@ -803,6 +821,9 @@ mod tests {
                 "acme/global"
             );
 
+            window.click("detail-settings", cx);
+            assert!(window.find("detail-custom").visible());
+            window.click("detail-settings", cx);
             // Toggle per-channel GitHub/Linear overrides on and back to default (pruning map).
             let default = window.find("channel-github-default");
             assert_eq!(default.checked(), Some(true));
@@ -823,9 +844,12 @@ mod tests {
             assert!(entity.read(cx).settings.channels.is_empty());
 
             // Switching chats syncs the detail pane; Escape closes it.
+            window.click("channel-repo", cx);
             window.press("ctrl-tab", cx);
             window.render_frame(cx);
             assert_eq!(window.find("thread").label(), Some("forge #builds"));
+            assert!(window.try_find("channel-repo").is_none());
+            assert!(window.try_find("detail-custom").is_none());
             window.press("escape", cx);
             window.render_frame(cx);
             assert!(window.try_find("detail-pane").is_none());
