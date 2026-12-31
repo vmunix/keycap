@@ -27,7 +27,7 @@ pub(super) struct Timeline {
     // Remember the choice across sidebar filtering and temporary run merges.
     listed_bots: std::collections::HashSet<u32>,
     expanded_dependencies: std::collections::HashSet<u32>,
-    pr_rows: HashMap<u32, Option<pulls::Pull>>,
+    pr_rows: HashMap<u32, Option<pulls::Update>>,
     bot_runs: HashMap<u32, std::ops::Range<usize>>,
     expanded_bots: std::collections::BTreeSet<u32>,
     pub galleries: gallery::Galleries,
@@ -1291,7 +1291,7 @@ impl Inbox {
             let mut summary = crate::actions::attention_preview(&last.body);
             let mut label = String::new();
             let mut badges = Vec::new();
-            let mut has_pulls = false;
+            let mut has_updates = false;
             let me = self.username.as_deref().unwrap_or_default();
             let personal;
             if let Some(run) = run {
@@ -1315,7 +1315,7 @@ impl Inbox {
                 let count = digest.linked;
                 let outcomes = digest.outcomes();
                 if !outcomes.is_empty() {
-                    has_pulls = true;
+                    has_updates = true;
                     summary = outcomes;
                 }
                 if count > 0 {
@@ -1333,9 +1333,9 @@ impl Inbox {
             }
             label.push_str(&summary);
             let action = if listed {
-                "Collapse PR list"
-            } else if has_pulls {
-                "Show PR list"
+                "Collapse update list"
+            } else if has_updates {
+                "Show update list"
             } else if rollup {
                 "Expand bot updates"
             } else {
@@ -2028,6 +2028,7 @@ mod tests {
                 "○ app#9 opened by jun: Draft\nhttps://github.com/team/app/pull/9",
                 "○ build-and-release-private-service#12345 reopened by jun: Cache files\nhttps://github.com/team/build-and-release-private-service/pull/12345",
                 "✓ app#9 merged by mo: Build: cache targets\nhttps://github.com/team/app/pull/9",
+                "○ UX-12 opened: Update menu https://linear.app/demo/issue/UX-12/update-menu",
                 "deployment started",
                 "✓ build-and-release-private-service#12345 merged by jun: Faster cache https://github.com/team/build-and-release-private-service/pull/12345",
             ]) {
@@ -2048,7 +2049,7 @@ mod tests {
                 s.settings.update_channel("api", |c| c.compact_bots = true);
                 s.chats[0].messages.clear();
                 s.reset_history(cx);
-                s.accept_history(posts(4), cx);
+                s.accept_history(posts(5), cx);
                 s
             });
             entity = Some(v.clone());
@@ -2061,7 +2062,7 @@ mod tests {
                 w.find("bot-rollup")
                     .label()
                     .unwrap()
-                    .contains("1 merged · 1 reopened · 1 other")
+                    .contains("1 merged · 1 reopened · 1 issue · 1 other")
             );
             w.click("bot-rollup", cx);
             assert!(w.find("show-bot-posts").visible());
@@ -2070,6 +2071,7 @@ mod tests {
             for column in ["open-pull", "pr-title"] {
                 let mut left = |id: usize| w.within(("message", id)).find(column).bounds().left();
                 assert_eq!(left(2), left(3), "{column}");
+                assert_eq!(left(2), left(4), "{column}");
             }
             let long = w.within(("message", 2usize));
             let number = long.find("pr-number").bounds();
@@ -2097,7 +2099,7 @@ mod tests {
                     .ends_with("/app/pull/9")
             );
             assert!(
-                w.within(("message", 4usize))
+                w.within(("message", 5usize))
                     .find("pr-title")
                     .label()
                     .unwrap()
@@ -2129,12 +2131,12 @@ mod tests {
             assert!(w.find("show-bot-posts").visible());
             v.update(cx, |s, cx| {
                 s.timeline.cursor = Some(2);
-                s.accept_history(posts(5), cx);
+                s.accept_history(posts(6), cx);
             });
             w.render_frame(cx);
             assert!(w.try_find(("message", 2usize)).is_none());
             assert!(
-                w.within(("message", 5usize))
+                w.within(("message", 6usize))
                     .find("pr-title")
                     .label()
                     .unwrap()
@@ -2144,10 +2146,10 @@ mod tests {
                 assert_eq!(s.timeline.cursor, Some(3));
                 assert!(s.step_cursor(true, cx));
                 assert_eq!(s.timeline.cursor, Some(1));
-                s.timeline.cursor = Some(5);
+                s.timeline.cursor = Some(6);
                 assert!(s.cursor_action("enter", w, cx));
-                assert_eq!(s.timeline.cursor, Some(5));
-                assert_eq!(s.find_hit, Some(5));
+                assert_eq!(s.timeline.cursor, Some(6));
+                assert_eq!(s.find_hit, Some(6));
             });
             w.render_frame(cx);
             w.within(("message", 1usize)).click("collapse-bot", cx);
