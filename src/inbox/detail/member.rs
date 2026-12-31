@@ -204,6 +204,7 @@ impl Inbox {
                     .is_some_and(|me| !me.eq_ignore_ascii_case(&card.member.username));
         div()
             .id("member-card")
+            .aria_label(card.member.username.clone())
             .track_focus(&self.detail.card_focus)
             .tab_index(0)
             .tab_stop(false)
