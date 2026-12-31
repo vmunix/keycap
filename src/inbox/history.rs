@@ -2084,6 +2084,24 @@ mod tests {
             let row = w.within(("message", 32usize));
             assert!(row.find("cursor-rail").visible());
             assert!(row.find("review-you").visible());
+            let latest = w.find("latest").bounds();
+            assert!(latest.bottom() <= w.find("thread").bounds().bottom());
+            assert!(latest.right() <= w.find("toggle-details").bounds().left());
+        })
+        .unwrap();
+        cx.simulate_window_resize(handle.into(), size(px(720.), px(520.)));
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("latest").bounds().size.width <= px(32.));
+            w.click("toggle-details", cx);
+            w.render_frame(cx);
+            let latest = w.find("latest").bounds();
+            assert!(latest.left() >= w.find("detail-pane").bounds().left());
+            assert!(latest.right() <= w.find("close-details").bounds().left());
+            w.click("latest", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("latest").is_none());
+            assert!(w.find(("message", 60usize)).visible());
         })
         .unwrap();
     }

@@ -861,6 +861,34 @@ impl Inbox {
         })
     }
 
+    fn latest_button(
+        &self,
+        chat: &Conversation,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        if self.selected.as_ref() != Some(&chat.id)
+            || matches!(self.status, Status::Preview)
+            || self.history.is_following_tail()
+        {
+            return None;
+        }
+        Some(
+            Button::new("latest")
+                .xsmall()
+                .outline()
+                .icon(IconName::ChevronDown)
+                .when(!compact, |b| b.label("Latest"))
+                .accessibility_label("Jump to latest")
+                .tooltip(if cfg!(target_os = "macos") {
+                    "Jump to latest · ⌘End"
+                } else {
+                    "Jump to latest · Ctrl+End"
+                })
+                .on_click(cx.listener(|s, _, _, cx| s.jump_latest(cx))),
+        )
+    }
+
     fn thread(
         &self,
         chat: &Conversation,
@@ -965,7 +993,6 @@ impl Inbox {
             && !short_header
             && !(self.detail.open && !detail_overlay);
         let minimap = self.timeline_minimap(chat, cx);
-        let has_minimap = minimap.is_some();
         let timeline_focused =
             self.focus.is_focused(window) && self.panel.is_none() && self.timeline.cursor.is_some();
         div()
@@ -1003,6 +1030,9 @@ impl Inbox {
                             })
                             .when(!self.settings.keybind_bar, |row| {
                                 row.child(self.link_telemetry(cx))
+                            })
+                            .when(!detail_overlay || !self.detail.open, |row| {
+                                row.children(self.latest_button(chat, short_header, cx))
                             })
                             .when(
                                 self.selected.as_ref() == Some(&chat.id)
@@ -1099,58 +1129,7 @@ impl Inbox {
                             .min_h_0()
                             .flex()
                             .child(self.message_list(chat, short_header, cx))
-                            .children(minimap)
-                            .when(
-                                self.selected.as_ref() == Some(&chat.id)
-                                    && !matches!(self.status, Status::Preview)
-                                    && !self.history.is_following_tail(),
-                                |pane| {
-                                    let base_right = if has_minimap { px(24.) } else { px(16.) };
-                                    let pill_right = if detail_overlay && self.detail.open {
-                                        detail::WIDTH + base_right
-                                    } else {
-                                        base_right
-                                    };
-                                    pane.child(
-                                        div()
-                                            .occlude()
-                                            .absolute()
-                                            .right(pill_right)
-                                            .bottom_3()
-                                            .overflow_hidden()
-                                            .rounded(theme.radius)
-                                            .bg(theme.popover)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .when(theme.shadow, |el| el.shadow_md())
-                                            .child(
-                                                Button::new("latest")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .rounded(theme.radius)
-                                                    .font_family(theme.mono_font_family.clone())
-                                                    .label("↓ LATEST")
-                                                    .accessibility_label("Jump to latest")
-                                                    .tooltip("Jump to latest")
-                                                    .on_click(
-                                                        cx.listener(|s, _, _, cx| {
-                                                            s.jump_latest(cx)
-                                                        }),
-                                                    ),
-                                            )
-                                            .with_animation(
-                                                "latest-reveal",
-                                                Animation::new(std::time::Duration::from_millis(
-                                                    110,
-                                                ))
-                                                .with_easing(|t| 1. - (1. - t).powi(3)),
-                                                |el, delta| {
-                                                    el.opacity(delta).mb(px(-4. * (1. - delta)))
-                                                },
-                                            ),
-                                    )
-                                },
-                            ),
+                            .children(minimap),
                     )
                     .when(self.selected.as_ref() == Some(&chat.id), |view| {
                         if let Some(draft) = self.drafts.get(&chat.id) {

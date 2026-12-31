@@ -344,6 +344,7 @@ impl Inbox {
                         )
                         .child(super::panel_label(kind_label, cx).min_w_0().truncate()),
                     )
+                    .when(overlay, |row| row.children(self.latest_button(chat, true, cx)))
                     .child(
                         Button::new("close-details")
                             .xsmall()
