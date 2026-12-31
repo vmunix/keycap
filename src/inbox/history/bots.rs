@@ -235,7 +235,7 @@ impl Inbox {
         let id = msg.id;
         let theme = cx.theme();
         let event = self.timeline.pr_rows[&id].as_ref();
-        let quiet = event.is_some_and(pulls::Pull::dependency);
+        let quiet = event.is_some_and(pulls::Update::dependency);
         let personal = event.is_some_and(|pr| {
             self.username
                 .as_deref()
@@ -250,6 +250,7 @@ impl Inbox {
                 "opened" | "reopened" => theme.info,
                 _ => theme.muted_foreground,
             };
+            let (name, suffix) = pr.label_parts();
             let url = pr.url();
             let count = if pr.events.len() > 1 {
                 format!(" · ×{} updates", pr.events.len())
@@ -281,7 +282,7 @@ impl Inbox {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis_middle()
-                                .child(pr.name().to_owned()),
+                                .child(name.to_owned()),
                         )
                         .child(
                             div()
@@ -289,14 +290,17 @@ impl Inbox {
                                 .test_support()
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .child(format!("#{}", pr.number)),
+                                .child(suffix.clone()),
                         )
                         .tooltip(move |w, cx| {
                             component::tooltip::Tooltip::new(link.clone()).build(w, cx)
                         })
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 );
-            let mut hint = format!("{}{count} · {} by {}", pr.reference(), pr.action, pr.actor);
+            let mut hint = format!("{name}{suffix}{count} · {}", pr.action);
+            if !pr.actor.is_empty() {
+                hint.push_str(&format!(" by {}", pr.actor));
+            }
             if !pr.reviewers.is_empty() {
                 hint.push_str(&format!(" · reviewers: {}", pr.reviewers.join(", ")));
             }

@@ -1,12 +1,17 @@
-//! Interpret routine GitHub notifications locally. An event describes the
-//! last update in this run, not the current state on GitHub.
+//! Interpret routine GitHub and Linear notifications locally. Each row shows
+//! the last update in this run. Remote state can change independently.
 use crate::{chat::Message, media::Preview};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Pull {
-    pub repo: String,
-    pub number: String,
+enum Source {
+    GitHub { repo: String, number: String },
+    Linear { workspace: String, issue: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Update {
+    source: Source,
     pub action: &'static str,
     pub title: String,
     pub actor: String,
@@ -16,13 +21,17 @@ pub(super) struct Pull {
     pub dependency_group: Vec<u32>,
 }
 
-impl Pull {
-    pub fn name(&self) -> &str {
-        self.repo.rsplit('/').next().unwrap()
-    }
-
-    pub fn reference(&self) -> String {
-        format!("{}#{}", self.name(), self.number)
+impl Update {
+    pub fn label_parts(&self) -> (&str, String) {
+        match &self.source {
+            Source::GitHub { repo, number } => {
+                (repo.rsplit('/').next().unwrap(), format!("#{number}"))
+            }
+            Source::Linear { issue, .. } => {
+                let (key, number) = issue.rsplit_once('-').unwrap();
+                (key, format!("-{number}"))
+            }
+        }
     }
 
     pub fn dependency(&self) -> bool {
@@ -36,7 +45,46 @@ impl Pull {
     }
 
     pub fn url(&self) -> String {
-        format!("https://github.com/{}/pull/{}", self.repo, self.number)
+        match &self.source {
+            Source::GitHub { repo, number } => format!("https://github.com/{repo}/pull/{number}"),
+            Source::Linear { workspace, issue } => {
+                format!("https://linear.app/{workspace}/issue/{issue}")
+            }
+        }
+    }
+
+    fn action(name: &str) -> Option<&'static str> {
+        ["opened", "closed", "reopened", "updated"]
+            .into_iter()
+            .find(|&a| a == name)
+    }
+
+    fn linear(body: &str, workspace: String, issue: String) -> Option<Self> {
+        let issue = issue.to_ascii_uppercase();
+        let (key, number) = issue.rsplit_once('-')?;
+        let (head, title) = body.trim().split_once(": ")?;
+        let (reference, action) = head.rsplit_once(' ')?;
+        if key.is_empty()
+            || number.is_empty()
+            || !number.bytes().all(|b| b.is_ascii_digit())
+            || !reference
+                .trim_start_matches(['○', '◯', '✓', '×', '↻', ' '])
+                .eq_ignore_ascii_case(&issue)
+            || title.trim().is_empty()
+        {
+            return None;
+        }
+        let action = Self::action(action)?;
+        Some(Self {
+            source: Source::Linear { workspace, issue },
+            action,
+            title: crate::actions::attention_preview(title),
+            actor: String::new(),
+            events: Vec::new(),
+            automated: false,
+            reviewers: Vec::new(),
+            dependency_group: Vec::new(),
+        })
     }
 
     fn parse(body: &str, repo: &str, number: &str) -> Option<Self> {
@@ -55,13 +103,10 @@ impl Pull {
                 (reference, "review", vec![name.to_ascii_lowercase()])
             } else {
                 let (reference, action) = event.rsplit_once(' ')?;
-                let action = match action {
-                    "opened" => "opened",
-                    "merged" => "merged",
-                    "closed" => "closed",
-                    "reopened" => "reopened",
-                    "updated" => "updated",
-                    _ => return None,
+                let action = if action == "merged" {
+                    "merged"
+                } else {
+                    Self::action(action)?
                 };
                 (reference, action, Vec::new())
             };
@@ -81,8 +126,10 @@ impl Pull {
             return None;
         }
         Some(Self {
-            repo: repo.to_owned(),
-            number: number.to_owned(),
+            source: Source::GitHub {
+                repo: repo.to_owned(),
+                number: number.to_owned(),
+            },
             action,
             title: crate::actions::attention_preview(title),
             actor: actor.to_owned(),
@@ -101,7 +148,7 @@ pub(super) struct Summary {
     pub linked: usize,
     // The last occurrence keeps its chronological slot. Unrecognized posts
     // keep their own slot and always have a path to the original message.
-    pub rows: HashMap<u32, Option<Pull>>,
+    pub rows: HashMap<u32, Option<Update>>,
 }
 
 impl Summary {
@@ -112,22 +159,26 @@ impl Summary {
         let mut result = Self::default();
         for msg in messages.iter().rev() {
             let mut event = None;
-            if msg.body.contains("/pull/") {
+            if msg.body.contains("/pull/") || msg.body.contains("/issue/") {
                 for link in crate::content::links(&msg.body, "") {
-                    if link.url.path_segments().and_then(|mut p| p.nth(2)) != Some("pull") {
-                        continue;
-                    }
-                    let Some(Preview::GitHub(api)) = Preview::from_url(link.url) else {
-                        continue;
-                    };
-                    let key = api.as_str().to_ascii_lowercase();
-                    links.insert(key.clone());
-                    if msg.body[link.range.end..].trim().is_empty() {
-                        let (repo, number) = Preview::github_reference(&api);
-                        if let Some(pull) = Pull::parse(&msg.body[..link.range.start], repo, number)
-                        {
-                            event = Some((key, pull));
+                    let last = msg.body[link.range.end..].trim().is_empty();
+                    let text = &msg.body[..link.range.start];
+                    let is_pull =
+                        link.url.path_segments().and_then(|mut p| p.nth(2)) == Some("pull");
+                    match Preview::from_url(link.url) {
+                        Some(Preview::GitHub(api)) if is_pull => {
+                            let key = api.as_str().to_ascii_lowercase();
+                            links.insert(key.clone());
+                            if last {
+                                let (repo, number) = Preview::github_reference(&api);
+                                event = Update::parse(text, repo, number).map(|pr| (key, pr));
+                            }
                         }
+                        Some(Preview::Linear { workspace, issue }) if last => {
+                            event = Update::linear(text, workspace, issue)
+                                .map(|item| (item.url(), item));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -211,12 +262,18 @@ impl Summary {
 
     pub fn outcomes(&self) -> String {
         let mut parts = Vec::new();
+        let issues = self
+            .rows
+            .values()
+            .flatten()
+            .filter(|p| matches!(p.source, Source::Linear { .. }))
+            .count();
         for action in ["merged", "opened", "closed", "reopened", "updated"] {
             let count = self
                 .rows
                 .values()
                 .flatten()
-                .filter(|p| p.action == action)
+                .filter(|p| matches!(p.source, Source::GitHub { .. }) && p.action == action)
                 .count();
             if count > 0 {
                 parts.push(format!("{count} {action}"));
@@ -230,6 +287,12 @@ impl Summary {
             .count();
         if reviews > 0 {
             parts.push(format!("{reviews} for review"));
+        }
+        if issues > 0 {
+            parts.push(format!(
+                "{issues} issue{}",
+                if issues == 1 { "" } else { "s" }
+            ));
         }
         let other = self.rows.values().filter(|row| row.is_none()).count();
         if other > 0 && !parts.is_empty() {
@@ -254,6 +317,40 @@ mod tests {
             body: text.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn linear_rows_require_matching_keys_and_keep_workspaces_separate() {
+        let summary = Summary::new(&[
+            post(
+                1,
+                "○ UX-42 opened: Title https://linear.app/demo/issue/ux-42/title",
+            ),
+            post(
+                2,
+                "UX-42 updated: New: title\nhttps://linear.app/demo/issue/UX-42/new-title",
+            ),
+            post(
+                3,
+                "UX-42 opened: Different https://linear.app/other/issue/UX-42",
+            ),
+            post(
+                4,
+                "UX-42 closed: Wrong key https://linear.app/demo/issue/UX-99",
+            ),
+            post(
+                5,
+                "UX-42 opened: Lookalike https://linear.app.example/demo/issue/UX-42",
+            ),
+        ]);
+        assert_eq!(summary.linked, 0);
+        assert_eq!(summary.outcomes(), "2 issues · 2 other");
+        assert!(!summary.rows.contains_key(&1));
+        let issue = summary.rows[&2].as_ref().unwrap();
+        assert_eq!(issue.events, [2, 1]);
+        assert_eq!(issue.title, "New: title");
+        assert_eq!(issue.url(), "https://linear.app/demo/issue/UX-42");
+        assert!(summary.rows[&4].is_none() && summary.rows[&5].is_none());
     }
 
     #[test]
