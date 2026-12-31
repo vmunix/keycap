@@ -2083,6 +2083,7 @@ mod tests {
             assert!(number.right() <= link.bounds().right());
             assert!(number.right() < long.find("pr-title").bounds().left());
             let row = w.within(("message", 3usize));
+            assert!(row.find("pr-title").label().unwrap().contains("×2 updates"));
             assert!(
                 row.find("pr-title")
                     .label()
