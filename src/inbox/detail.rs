@@ -436,12 +436,14 @@ impl Inbox {
                                 .ghost()
                                 .compact()
                                 .xsmall()
-                                .justify_start()
-                                .icon(if self.detail.settings_open { IconName::ChevronDown } else { IconName::ChevronRight })
-                                .child(super::panel_label("Settings", cx))
+                                .px_0()
+                                .child(super::panel_label("Settings", cx)
+                                    .id("detail-settings-label").test_support())
                                 .when(custom && !self.detail.settings_open, |button| {
                                     button.child(status_chip("CUSTOM", None, cx).id("detail-custom").test_support())
                                 })
+                                .child(div().flex_1())
+                                .child(Icon::new(if self.detail.settings_open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall())
                                 .accessibility_label(if custom { "Custom conversation settings" } else { "Conversation settings" })
                                 .tooltip("Repository and link previews for this chat")
                                 .aria_expanded(self.detail.settings_open)
@@ -547,7 +549,7 @@ impl Inbox {
                             .child(super::panel_label(
                                 &format!("Members · {}", participants.len()),
                                 cx,
-                            ))
+                            ).id("detail-members-label").test_support())
                             .when(loading_members && participants.is_empty(), |el| {
                                 el.child(
                                     div().text_xs().text_color(muted).child("Loading members…"),
@@ -791,6 +793,8 @@ mod tests {
 
             assert!(window.try_find("channel-repo").is_none());
             assert_eq!(window.find("detail-settings").expanded(), Some(false));
+            let left = window.find("detail-members-label").bounds().left();
+            assert_eq!(window.find("detail-settings-label").bounds().left(), left);
             let pin = window.find("detail-pin").bounds();
             let quiet = window.find("detail-quiet").bounds();
             assert_eq!(pin.top(), quiet.top());
@@ -798,6 +802,7 @@ mod tests {
             assert!(window.find(("detail-member", 0usize)).bounds().size.height <= px(28.));
             window.click("detail-settings", cx);
             assert_eq!(window.find("detail-settings").expanded(), Some(true));
+            assert_eq!(window.find("detail-settings-label").bounds().left(), left);
 
             // Invalid repo shows an error without persisting.
             entity.update(cx, |inbox, cx| {
@@ -832,6 +837,7 @@ mod tests {
 
             window.click("detail-settings", cx);
             assert!(window.find("detail-custom").visible());
+            assert_eq!(window.find("detail-settings-label").bounds().left(), left);
             window.click("detail-settings", cx);
             // Toggle per-channel GitHub/Linear overrides on and back to default (pruning map).
             let default = window.find("channel-github-default");
