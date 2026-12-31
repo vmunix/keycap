@@ -1460,7 +1460,18 @@ impl Inbox {
                 middle
                     .child(hint("J/K", "MOVE"))
                     .child(hint("SPACE", "COLLAPSE"))
-                    .child(hint("⏎", "POSTS"))
+                    .child(hint(
+                        "⏎",
+                        if cursor.is_some_and(|(chat, i)| {
+                            self.timeline
+                                .dependency_group(chat.messages[i].id)
+                                .is_some()
+                        }) {
+                            "DEPS"
+                        } else {
+                            "POSTS"
+                        },
+                    ))
             }
             None if cursor.is_some_and(|(chat, i)| self.collapsed_run(chat.messages[i].id)) => {
                 middle
