@@ -260,7 +260,7 @@ impl Summary {
         self.rows.values().flatten().any(|pr| pr.requested_from(me))
     }
 
-    pub fn outcomes(&self) -> String {
+    pub fn outcomes(&self) -> Vec<String> {
         let mut parts = Vec::new();
         let issues = self
             .rows
@@ -298,7 +298,7 @@ impl Summary {
         if other > 0 && !parts.is_empty() {
             parts.push(format!("{other} other"));
         }
-        parts.join(" · ")
+        parts
     }
 }
 
@@ -344,7 +344,7 @@ mod tests {
             ),
         ]);
         assert_eq!(summary.linked, 0);
-        assert_eq!(summary.outcomes(), "2 issues · 2 other");
+        assert_eq!(summary.outcomes().join(" · "), "2 issues · 2 other");
         assert!(!summary.rows.contains_key(&1));
         let issue = summary.rows[&2].as_ref().unwrap();
         assert_eq!(issue.events, [2, 1]);
@@ -376,7 +376,7 @@ mod tests {
         ]);
         assert_eq!(result.linked, 3);
         assert_eq!(
-            result.outcomes(),
+            result.outcomes().join(" · "),
             "1 merged · 1 opened · 1 closed · 1 other"
         );
         assert!(!result.rows.contains_key(&1));
@@ -401,7 +401,7 @@ mod tests {
             ),
         ];
         let summary = Summary::new(&messages);
-        assert_eq!(summary.outcomes(), "1 for review");
+        assert_eq!(summary.outcomes().join(" · "), "1 for review");
         assert!(summary.requests_review("jo"));
         assert!(summary.requests_review("SAM"));
         assert!(!summary.requests_review("kai"));
@@ -416,7 +416,7 @@ mod tests {
             "✓ app#4 merged by mo: Cache\nhttps://github.com/team/app/pull/4",
         ));
         let summary = Summary::new(&messages);
-        assert_eq!(summary.outcomes(), "1 merged");
+        assert_eq!(summary.outcomes().join(" · "), "1 merged");
         assert!(!summary.requests_review("jo"));
         messages.push(post(
             5,
