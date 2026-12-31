@@ -196,8 +196,9 @@ impl Inbox {
 
     pub(super) fn pr_row(&self, msg: &Message, narrow: bool, cx: &Context<Self>) -> Div {
         let id = msg.id;
+        let event = self.timeline.pr_rows[&id].as_ref();
         let Some((kind, group)) = self.timeline.automation_group(id) else {
-            return self.pr_entry(msg, narrow, cx);
+            return self.pr_entry(msg, event, narrow, cx);
         };
         let open = id == group[0];
         let action = if open { "Collapse" } else { "Expand" };
@@ -234,13 +235,18 @@ impl Inbox {
                     .child(div().min_w_0().truncate().child(label))
                     .on_click(cx.listener(move |s, _, _, cx| s.toggle_automation(id, cx))),
             )
-            .when(open, |row| row.child(self.pr_entry(msg, narrow, cx)))
+            .when(open, |row| row.child(self.pr_entry(msg, event, narrow, cx)))
     }
 
-    fn pr_entry(&self, msg: &Message, narrow: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn pr_entry(
+        &self,
+        msg: &Message,
+        event: Option<&pulls::Update>,
+        narrow: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let id = msg.id;
         let theme = cx.theme();
-        let event = self.timeline.pr_rows[&id].as_ref();
         let quiet = event.and_then(pulls::Update::automation).is_some();
         let personal = event.is_some_and(|pr| {
             self.username
@@ -315,7 +321,7 @@ impl Inbox {
             let title = crate::actions::attention_preview(&msg.body);
             (title.clone(), title)
         };
-        let hint = format!("{hint}\nShow original post");
+        let hint = format!("{hint}\nPosted by {} · Show original post", msg.author);
         div()
             .flex()
             .min_w_0()
@@ -347,16 +353,23 @@ impl Inbox {
                             .build(w, cx)
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.change_bot_view(id, true, cx);
+                        s.change_bot_view(id, s.collapsed_run(id), cx);
                     })),
             )
             .when(personal, |row| {
-                row.child(
-                    status_chip("@YOU", Some(theme.warning), cx)
-                        .when(narrow, |chip| chip.self_start())
-                        .id("review-you")
-                        .test_support(),
-                )
+                if self.collapsed_run(id) {
+                    row.child(
+                        status_chip("@YOU", Some(theme.warning), cx)
+                            .when(narrow, |chip| chip.self_start())
+                            .id("review-you")
+                            .test_support(),
+                    )
+                } else {
+                    row.child(
+                        self.personal_review_button(id, id, cx)
+                            .when(narrow, |chip| chip.self_start()),
+                    )
+                }
             })
     }
 }

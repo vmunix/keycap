@@ -59,7 +59,7 @@ You can also save from message actions. Saved references stay on this device.
 
 Use **People only** in the Inspector or command palette to hide routine bot posts until you switch chats. Replies, mentions, review requests for you, reactions, attachments and saved posts stay visible. Automatic read receipts pause while the filter is on.
 
-Turn on **Compact bots** in the conversation inspector to group consecutive updates from the same bot. Click a group or press Space to see the latest update per recognized GitHub PR or Linear issue. Click a title for the original post or choose **Posts** for the full group. Groups stop at unread and day boundaries. Click **@YOU** to jump to the first review request for you. Expand **DEPS** for Dependabot and Renovate PRs or **AUTO** for consecutive `Auto-update … to <revision>` PRs.
+Turn on **Compact bots** in the conversation inspector to group consecutive updates from the same bot. A single recognized update shows its status, reference and title. Click a group or press Space to see the latest update per recognized GitHub PR or Linear issue. Click a title for the original post or choose **Posts** for the full group. Groups stop at unread and day boundaries. Click **@YOU** to jump to the first review request for you. Expand **DEPS** for Dependabot and Renovate PRs or **AUTO** for consecutive `Auto-update … to <revision>` PRs.
 
 ## Contributing
 
