@@ -631,6 +631,38 @@ impl Inbox {
         }
     }
 
+    fn jump_to_review(&mut self, id: u32, target: u32, cx: &mut Context<Self>) {
+        let Some(chat) = self.active_chat(cx) else {
+            return;
+        };
+        let Ok(index) = chat.messages.binary_search_by_key(&target, |m| m.id) else {
+            return;
+        };
+        let Some(run) = self.timeline.bot_runs.get(&id) else {
+            self.change_bot_view(id, true, cx);
+            return;
+        };
+        if !run.contains(&index) {
+            return;
+        }
+        if !self.timeline.listing_prs(chat, id) {
+            self.toggle_bot_row(id, cx);
+        }
+        self.cancel_seek(cx);
+        // Keep the compact list open. A normal message jump reveals the raw post.
+        self.timeline.cursor = Some(target);
+        if matches!(self.status, Status::Preview) {
+            self.preview_scroll.scroll_to_item(index);
+        } else {
+            self.history.pause_following_tail();
+            self.history.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
+    }
+
     fn toggle_bot_row(&mut self, id: u32, cx: &mut Context<Self>) {
         self.change_bot_view(id, false, cx);
     }
@@ -1293,7 +1325,7 @@ impl Inbox {
             let mut badges = Vec::new();
             let mut outcomes = Vec::new();
             let me = self.username.as_deref().unwrap_or_default();
-            let personal;
+            let review;
             if let Some(run) = run {
                 let mut badge = |name: &'static str, text: String, color| {
                     label.push_str(&text);
@@ -1311,7 +1343,7 @@ impl Inbox {
                     Some(theme.info),
                 );
                 let digest = pulls::Summary::new(&chat.messages[run.clone()]);
-                personal = digest.requests_review(me);
+                review = digest.review_target(me);
                 let count = digest.linked;
                 outcomes = digest.outcomes();
                 if count > 0 {
@@ -1322,9 +1354,9 @@ impl Inbox {
                     );
                 }
             } else {
-                personal = review_for(msg, me);
+                review = review_for(msg, me).then_some(id);
             }
-            if personal {
+            if review.is_some() {
                 label.push_str("@YOU · ");
             }
             let has_updates = !outcomes.is_empty();
@@ -1399,12 +1431,15 @@ impl Inbox {
                         .truncate()
                         .child(msg.author.clone()),
                 )
-                .children(badges)
-                .when(personal, |row| {
+                .when(!badges.is_empty(), |row| {
                     row.child(
-                        status_chip("@YOU", Some(theme.warning), cx)
-                            .id("bot-personal")
-                            .test_support(),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .min_w_0()
+                            .children(badges),
                     )
                 })
                 .child(
@@ -1427,6 +1462,27 @@ impl Inbox {
                         .items_center()
                         .gap_1()
                         .child(header)
+                        .when_some(review, |row, target| {
+                            row.child(
+                                status_chip("@YOU", Some(theme.warning), cx)
+                                    .id("bot-personal")
+                                    .test_support()
+                                    .role(Role::Button)
+                                    .aria_label("Jump to your review request")
+                                    .py_1()
+                                    .cursor_pointer()
+                                    .hover(|el| el.bg(theme.warning.opacity(0.16)))
+                                    .tooltip(|w, cx| {
+                                        component::tooltip::Tooltip::new(
+                                            "Jump to your review request",
+                                        )
+                                        .build(w, cx)
+                                    })
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.jump_to_review(id, target, cx)
+                                    })),
+                            )
+                        })
                         .when(listed, |row| {
                             row.child(
                                 Button::new("show-bot-posts")
@@ -1990,6 +2046,49 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn review_jump_reveals_an_offscreen_row_in_a_long_group(cx: &mut TestAppContext) {
+        cx.update(init);
+        let handle = cx.open_window(size(px(980.), px(520.)), |w, cx| {
+            let view = cx.new(|cx| {
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.selected = Some("api".into());
+                s.backend = Some(crate::backend::Backend("unused".into()));
+                s.username = Some("jo".into());
+                s.settings.mark_read = false;
+                s.settings.update_channel("api", |c| c.compact_bots = true);
+                s.chats[0].messages.clear();
+                s.reset_history(cx);
+                let mut rows = page(1..=60);
+                for m in &mut rows.messages {
+                    let n = m.id;
+                    let action = if n == 32 || n == 51 {
+                        "review requested from jo"
+                    } else {
+                        "opened"
+                    };
+                    m.meta.bot = true;
+                    m.meta.text = true;
+                    m.body = format!(
+                        "app#{n} {action} by kai: Check this\nhttps://github.com/team/app/pull/{n}"
+                    );
+                }
+                s.accept_history(rows, cx);
+                s
+            });
+            Root::new(view, w, cx)
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("bot-personal", cx);
+            w.render_frame(cx);
+            let row = w.within(("message", 32usize));
+            assert!(row.find("cursor-rail").visible());
+            assert!(row.find("review-you").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn a_personal_review_stays_visible_when_combined_or_filtered(cx: &mut TestAppContext) {
         cx.update(init);
         let mut entity = None;
@@ -2017,9 +2116,27 @@ mod tests {
             w.render_frame(cx);
             assert!(w.find("bot-rollup").label().unwrap().contains("@YOU"));
             assert!(
-                w.find("bot-personal").bounds().right() <= w.find("bot-rollup").bounds().right()
+                w.find("bot-rollup").bounds().right() <= w.find("bot-personal").bounds().left()
             );
-            w.click("bot-rollup", cx);
+            entity.as_ref().unwrap().update(cx, |s, _| {
+                s.timeline.seek = Some(Goal::Through(1));
+                s.timeline.highlight = Some(1);
+            });
+            for _ in 0..2 {
+                w.click("bot-personal", cx);
+                assert!(entity.as_ref().unwrap().read(cx).timeline.seek.is_none());
+                assert!(
+                    entity
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .timeline
+                        .highlight
+                        .is_none()
+                );
+                assert_eq!(entity.as_ref().unwrap().read(cx).timeline.cursor, Some(2));
+                assert!(w.within(("message", 2usize)).find("cursor-rail").visible());
+            }
             assert!(
                 w.find("bot-personal").bounds().right() < w.find("show-bot-posts").bounds().left()
             );
@@ -2045,6 +2162,12 @@ mod tests {
             w.render_frame(cx);
             assert!(w.find(("message", 1usize)).visible());
             assert!(w.try_find(("message", 2usize)).is_none());
+            w.click("bot-personal", cx);
+            assert!(
+                w.within(("message", 1usize))
+                    .find("reaction-target")
+                    .visible()
+            );
         })
         .unwrap();
     }

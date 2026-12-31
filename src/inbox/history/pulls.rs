@@ -256,8 +256,12 @@ impl Summary {
             .dependency_group = std::mem::take(group);
     }
 
-    pub fn requests_review(&self, me: &str) -> bool {
-        self.rows.values().flatten().any(|pr| pr.requested_from(me))
+    pub fn review_target(&self, me: &str) -> Option<u32> {
+        self.rows
+            .iter()
+            .filter(|(_, row)| row.as_ref().is_some_and(|pr| pr.requested_from(me)))
+            .map(|(&id, _)| id)
+            .min()
     }
 
     pub fn outcomes(&self) -> Vec<String> {
@@ -304,7 +308,9 @@ impl Summary {
 
 pub(in crate::inbox) fn review_for(msg: &Message, me: &str) -> bool {
     msg.body.contains(" review requested from ")
-        && Summary::new(std::slice::from_ref(msg)).requests_review(me)
+        && Summary::new(std::slice::from_ref(msg))
+            .review_target(me)
+            .is_some()
 }
 
 #[cfg(test)]
@@ -402,29 +408,29 @@ mod tests {
         ];
         let summary = Summary::new(&messages);
         assert_eq!(summary.outcomes().join(" · "), "1 for review");
-        assert!(summary.requests_review("jo"));
-        assert!(summary.requests_review("SAM"));
-        assert!(!summary.requests_review("kai"));
+        assert_eq!(summary.review_target("jo"), Some(2));
+        assert!(summary.review_target("SAM").is_some());
+        assert!(summary.review_target("kai").is_none());
         assert_eq!(summary.rows[&2].as_ref().unwrap().events.len(), 2);
         messages.push(post(
             3,
             "app#4 updated by mo: Cache\nhttps://github.com/team/app/pull/4",
         ));
-        assert!(Summary::new(&messages).requests_review("jo"));
+        assert!(Summary::new(&messages).review_target("jo").is_some());
         messages.push(post(
             4,
             "✓ app#4 merged by mo: Cache\nhttps://github.com/team/app/pull/4",
         ));
         let summary = Summary::new(&messages);
         assert_eq!(summary.outcomes().join(" · "), "1 merged");
-        assert!(!summary.requests_review("jo"));
+        assert!(summary.review_target("jo").is_none());
         messages.push(post(
             5,
             "? app#4 review requested from sam by kai: Cache\nhttps://github.com/team/app/pull/4",
         ));
         let summary = Summary::new(&messages);
-        assert!(summary.requests_review("sam"));
-        assert!(!summary.requests_review("jo"));
+        assert_eq!(summary.review_target("sam"), Some(5));
+        assert!(summary.review_target("jo").is_none());
     }
 
     #[test]
