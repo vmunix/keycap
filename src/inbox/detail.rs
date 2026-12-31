@@ -21,6 +21,7 @@ pub(super) struct Detail {
     _members_pending: Option<Pending>,
     card: Option<member::Card>,
     card_focus: FocusHandle,
+    members_focus: FocusHandle,
 }
 
 impl Detail {
@@ -57,6 +58,7 @@ impl Detail {
             _members_pending: None,
             card: None,
             card_focus: cx.focus_handle(),
+            members_focus: cx.focus_handle(),
         }
     }
 }
@@ -541,6 +543,10 @@ impl Inbox {
                             .flex()
                             .flex_col()
                             .gap_1()
+                            .tab_group()
+                            .track_focus(&self.detail.members_focus)
+                            .tab_index(0)
+                            .tab_stop(false)
                             .child(super::panel_label(
                                 &format!("Members · {}", participants.len()),
                                 cx,
@@ -625,6 +631,8 @@ impl Inbox {
             .when(crate::rpc::members::is_username(&member.username), |row| {
                 let person = member.clone();
                 row.role(Role::Button)
+                    .tab_index(0)
+                    .focus_visible(move |s| s.bg(hover))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |s, _, w, cx| s.show_member(person.clone(), w, cx)))

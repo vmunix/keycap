@@ -58,6 +58,13 @@ Keycap uses its exact triple, name and visibility in a blocking `postLocal`
 call. Only a positive message ID confirms delivery. A lost reply leaves
 the draft in memory. Keycap never retries a post automatically.
 
+Opening a member card requests the profile from Keybase with `userCard`.
+**Message** opens an existing private chat. **Start DM** calls
+`newConversationLocal` after the profile loads and shows no user block.
+Keybase can create a chat or restore a hidden, blocked or reported
+conversation before you send anything. Closing the card cancels navigation
+but cannot undo a request the service has already processed.
+
 File sends use blocking `postFileAttachmentLocal` with the resolved
 conversation ID, name and visibility. Keycap passes the service a private
 snapshot path. It waits for a nonzero message ID before posting the next

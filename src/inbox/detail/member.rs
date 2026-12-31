@@ -128,7 +128,7 @@ impl Inbox {
         if !create || card.opening.is_some() || self.inbox_offline || !card.can_start_dm() {
             return;
         }
-        self.focus.focus(window, cx);
+        self.detail.card_focus.focus(window, cx);
         card.error = None;
         card.opening = Some(Pending::start(
             cx,
@@ -164,8 +164,8 @@ impl Inbox {
                 if self.chat(&id).is_none() {
                     self.insert_dm(chat, cx);
                 }
-                // An RPC must not redirect keystrokes after the user returns to a draft.
-                if self.focus.is_focused(window) {
+                // Do not redirect typing or navigation if focus has left this action.
+                if self.detail.card_focus.is_focused(window) {
                     self.select_dm(id, overlay, window, cx);
                 } else {
                     cx.notify();
@@ -326,7 +326,12 @@ mod tests {
         let view = entity.unwrap();
         cx.update_window(window.into(), |_, w, cx| {
             w.render_frame(cx);
-            w.click(("detail-member", 0usize), cx);
+            let members = view.read(cx).detail.members_focus.clone();
+            members.focus(w, cx);
+            w.focus_next(cx);
+            assert!(members.contains_focused(w, cx));
+            w.press("enter", cx);
+            w.render_frame(cx);
             assert!(w.find("member-card").visible());
             w.click("member-back", cx);
             assert!(w.try_find("member-card").is_none());
@@ -408,6 +413,7 @@ mod tests {
                 assert!(s.detail.card.as_ref().unwrap().opening.is_none());
             });
             w.click("member-start-dm", cx);
+            assert!(view.read(cx).detail.card_focus.is_focused(w));
             assert!(
                 view.read(cx)
                     .detail
