@@ -1441,15 +1441,11 @@ impl Inbox {
                     .child(hint("SPACE", "COLLAPSE"))
                     .child(hint(
                         "⏎",
-                        if cursor.is_some_and(|(chat, i)| {
-                            self.timeline
-                                .dependency_group(chat.messages[i].id)
-                                .is_some()
-                        }) {
-                            "DEPS"
-                        } else {
-                            "POSTS"
-                        },
+                        cursor
+                            .and_then(|(chat, i)| {
+                                self.timeline.automation_group(chat.messages[i].id)
+                            })
+                            .map_or("POSTS", |(kind, _)| kind.tag()),
                     ))
             }
             None if cursor.is_some_and(|(chat, i)| self.collapsed_run(chat.messages[i].id)) => {

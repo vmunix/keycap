@@ -3,6 +3,21 @@
 use crate::{chat::Message, media::Preview};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::inbox) enum Automation {
+    Dependencies,
+    AutoUpdate,
+}
+
+impl Automation {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Dependencies => "DEPS",
+            Self::AutoUpdate => "AUTO",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Source {
     GitHub { repo: String, number: String },
@@ -16,9 +31,9 @@ pub(super) struct Update {
     pub title: String,
     pub actor: String,
     pub events: Vec<u32>,
-    automated: bool,
+    dependency_bot: bool,
     pub reviewers: Vec<String>,
-    pub dependency_group: Vec<u32>,
+    pub automation_group: Vec<u32>,
 }
 
 impl Update {
@@ -34,8 +49,25 @@ impl Update {
         }
     }
 
-    pub fn dependency(&self) -> bool {
-        self.reviewers.is_empty() && self.automated
+    pub fn automation(&self) -> Option<Automation> {
+        if !self.reviewers.is_empty() || !matches!(self.source, Source::GitHub { .. }) {
+            return None;
+        }
+        if self.dependency_bot {
+            return Some(Automation::Dependencies);
+        }
+        // Match the complete generated title, including the revision.
+        let (component, revision) = self
+            .title
+            .strip_prefix("Auto-update ")?
+            .split_once(" to ")?;
+        (!component.is_empty()
+            && component
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+            && (7..=40).contains(&revision.len())
+            && revision.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(Automation::AutoUpdate)
     }
 
     pub fn requested_from(&self, me: &str) -> bool {
@@ -81,9 +113,9 @@ impl Update {
             title: crate::actions::attention_preview(title),
             actor: String::new(),
             events: Vec::new(),
-            automated: false,
+            dependency_bot: false,
             reviewers: Vec::new(),
-            dependency_group: Vec::new(),
+            automation_group: Vec::new(),
         })
     }
 
@@ -134,11 +166,11 @@ impl Update {
             title: crate::actions::attention_preview(title),
             actor: actor.to_owned(),
             events: Vec::new(),
-            automated: ["dependabot[bot]", "renovate[bot]"]
+            dependency_bot: ["dependabot[bot]", "renovate[bot]"]
                 .iter()
                 .any(|bot| actor.eq_ignore_ascii_case(bot)),
             reviewers,
-            dependency_group: Vec::new(),
+            automation_group: Vec::new(),
         })
     }
 }
@@ -192,7 +224,7 @@ impl Summary {
                     if let Some(Some(row)) = result.rows.get_mut(id) {
                         row.events.push(msg.id);
                         if pull.action == "opened" {
-                            row.automated = pull.automated;
+                            row.dependency_bot = pull.dependency_bot;
                         }
                         if pull.action == "review" && !resolved.contains(&key) {
                             for name in pull.reviewers {
@@ -217,13 +249,20 @@ impl Summary {
 
     // Group adjacent rows after resolving repeated events for the same PR.
     // Keep the last slot when folded so the read marker stays on the tail.
-    pub fn group_dependencies(&mut self, messages: &[Message], expanded: &HashSet<u32>) {
+    pub fn group_automation(&mut self, messages: &[Message], expanded: &HashSet<u32>) {
         let mut group = Vec::new();
+        let mut previous = None;
         for msg in messages {
-            match self.rows.get(&msg.id) {
-                None => continue,
-                Some(Some(pr)) if pr.dependency() => group.push(msg.id),
-                _ => self.finish_group(&mut group, expanded),
+            let Some(row) = self.rows.get(&msg.id) else {
+                continue;
+            };
+            let kind = row.as_ref().and_then(Update::automation);
+            if kind != previous {
+                self.finish_group(&mut group, expanded);
+                previous = kind;
+            }
+            if kind.is_some() {
+                group.push(msg.id);
             }
         }
         self.finish_group(&mut group, expanded);
@@ -253,7 +292,7 @@ impl Summary {
             .unwrap()
             .as_mut()
             .unwrap()
-            .dependency_group = std::mem::take(group);
+            .automation_group = std::mem::take(group);
     }
 
     pub fn review_target(&self, me: &str) -> Option<u32> {
@@ -434,6 +473,43 @@ mod tests {
     }
 
     #[test]
+    fn group_only_adjacent_generated_titles_and_keep_reviews_visible() {
+        let messages = [
+            "opened by sam: Auto-update client to abc1234",
+            "merged by jo: Auto-update client-js to abc1234",
+            "merged by sam: Auto-update service to bcd2345",
+            "opened by dependabot[bot]: Update packages",
+            "opened by renovate[bot]: Update tooling",
+            "review requested from jo by sam: Auto-update client to abc1234",
+            "opened by sam: Auto-update docs to improve clarity",
+            "opened by sam: Auto-update client to abc1234 with fixes",
+            "opened by sam: Auto-update client to abc1234",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let n = i as u32 + 1;
+            post(
+                n,
+                &format!("app#{n} {text}\nhttps://github.com/demo/app/pull/{n}"),
+            )
+        })
+        .collect::<Vec<_>>();
+        let mut summary = Summary::new(&messages);
+        summary.group_automation(&messages, &Default::default());
+        assert_eq!(summary.rows.len(), 6);
+        assert_eq!(
+            summary.rows[&3].as_ref().unwrap().automation_group,
+            [1, 2, 3]
+        );
+        assert_eq!(summary.rows[&5].as_ref().unwrap().automation_group, [4, 5]);
+        assert_eq!(summary.review_target("jo"), Some(6));
+        for id in 6..=8 {
+            assert!(summary.rows[&id].as_ref().unwrap().automation().is_none());
+        }
+    }
+
+    #[test]
     fn updating_every_dependency_preserves_an_open_group() {
         let messages = [
             post(
@@ -454,8 +530,8 @@ mod tests {
             ),
         ];
         let mut summary = Summary::new(&messages);
-        summary.group_dependencies(&messages, &[1, 2].into());
-        assert_eq!(summary.rows[&3].as_ref().unwrap().dependency_group, [3, 4]);
+        summary.group_automation(&messages, &[1, 2].into());
+        assert_eq!(summary.rows[&3].as_ref().unwrap().automation_group, [3, 4]);
         assert!(summary.rows.contains_key(&4));
     }
 
