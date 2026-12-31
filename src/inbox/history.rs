@@ -1291,7 +1291,7 @@ impl Inbox {
             let mut summary = crate::actions::attention_preview(&last.body);
             let mut label = String::new();
             let mut badges = Vec::new();
-            let mut has_updates = false;
+            let mut outcomes = Vec::new();
             let me = self.username.as_deref().unwrap_or_default();
             let personal;
             if let Some(run) = run {
@@ -1313,11 +1313,7 @@ impl Inbox {
                 let digest = pulls::Summary::new(&chat.messages[run.clone()]);
                 personal = digest.requests_review(me);
                 let count = digest.linked;
-                let outcomes = digest.outcomes();
-                if !outcomes.is_empty() {
-                    has_updates = true;
-                    summary = outcomes;
-                }
+                outcomes = digest.outcomes();
                 if count > 0 {
                     badge(
                         "bot-prs",
@@ -1329,9 +1325,19 @@ impl Inbox {
                 personal = review_for(msg, me);
             }
             if personal {
-                summary = format!("@YOU · {summary}");
+                label.push_str("@YOU · ");
             }
-            label.push_str(&summary);
+            let has_updates = !outcomes.is_empty();
+            if has_updates {
+                // The full breakdown stays in the tooltip and accessible label.
+                label.push_str(&outcomes.join(" · "));
+                summary = outcomes[..outcomes.len().min(2)].join(" · ");
+                if outcomes.len() > 2 {
+                    summary.push_str(" …");
+                }
+            } else {
+                label.push_str(&summary);
+            }
             let action = if listed {
                 "Collapse update list"
             } else if has_updates {
@@ -1357,6 +1363,7 @@ impl Inbox {
                 .flex()
                 .items_center()
                 .gap_1p5()
+                .when(rollup && icons_only, |row| row.flex_wrap())
                 .when(rollup, |row| {
                     row.border_1()
                         .border_color(theme.border)
@@ -1393,15 +1400,23 @@ impl Inbox {
                         .child(msg.author.clone()),
                 )
                 .children(badges)
+                .when(personal, |row| {
+                    row.child(
+                        status_chip("@YOU", Some(theme.warning), cx)
+                            .id("bot-personal")
+                            .test_support(),
+                    )
+                })
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
                         .truncate()
                         .when(rollup, |text| text.text_color(theme.muted_foreground))
-                        .when(personal, |text| {
-                            text.text_color(Self::readable_accent(theme.warning, theme.is_dark()))
-                        })
+                        .when(has_updates, |text| text.text_xs())
+                        .id("bot-summary")
+                        .test_support()
+                        .aria_label(summary.clone())
                         .child(summary),
                 );
             body.flex()
@@ -2001,7 +2016,13 @@ mod tests {
             gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(12.8));
             w.render_frame(cx);
             assert!(w.find("bot-rollup").label().unwrap().contains("@YOU"));
+            assert!(
+                w.find("bot-personal").bounds().right() <= w.find("bot-rollup").bounds().right()
+            );
             w.click("bot-rollup", cx);
+            assert!(
+                w.find("bot-personal").bounds().right() < w.find("show-bot-posts").bounds().left()
+            );
             let row = w.within(("message", 2usize));
             assert!(row.find("review-you").visible());
             let number = row.find("pr-number").bounds();
@@ -2012,6 +2033,14 @@ mod tests {
             );
             assert!(link.right() < row.find("pr-title").bounds().left());
             assert!(w.within(("message", 1usize)).try_find("pr-title").is_none());
+        })
+        .unwrap();
+        cx.simulate_window_resize(handle.into(), size(px(282.), px(520.)));
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(
+                w.find("bot-personal").bounds().right() < w.find("show-bot-posts").bounds().left()
+            );
             entity.unwrap().update(cx, |s, cx| s.toggle_people_only(cx));
             w.render_frame(cx);
             assert!(w.find(("message", 1usize)).visible());
@@ -2063,6 +2092,10 @@ mod tests {
                     .label()
                     .unwrap()
                     .contains("1 merged · 1 reopened · 1 issue · 1 other")
+            );
+            assert_eq!(
+                w.find("bot-summary").label(),
+                Some("1 merged · 1 reopened …")
             );
             w.click("bot-rollup", cx);
             assert!(w.find("show-bot-posts").visible());
@@ -2201,6 +2234,7 @@ mod tests {
             w.click("bot-rollup", cx);
             let posts = w.find("show-bot-posts").bounds();
             assert!(w.find("bot-prs").bounds().right() <= posts.left());
+            assert!(w.find("bot-personal").bounds().right() <= posts.left());
             let edge = w.find("detail-pane").bounds().left();
             assert!(posts.right() <= edge);
             let row = w.within(("message", 21usize));
@@ -2210,6 +2244,11 @@ mod tests {
             assert!(link.bottom() <= title.top());
             assert!(row.find("review-you").bounds().size.width < title.size.width / 2.);
             assert!(title.right() <= edge && link.right() <= edge);
+            gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(12.8));
+            w.render_frame(cx);
+            assert!(
+                w.find("bot-personal").bounds().right() <= w.find("show-bot-posts").bounds().left()
+            );
         })
         .unwrap();
     }
