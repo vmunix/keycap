@@ -26,7 +26,7 @@ pub(super) struct Timeline {
     hidden_bots: std::collections::HashSet<u32>,
     // Remember the choice across sidebar filtering and temporary run merges.
     listed_bots: std::collections::HashSet<u32>,
-    expanded_dependencies: std::collections::HashSet<u32>,
+    expanded_automation: std::collections::HashSet<u32>,
     pr_rows: HashMap<u32, Option<pulls::Update>>,
     bot_runs: HashMap<u32, std::ops::Range<usize>>,
     expanded_bots: std::collections::BTreeSet<u32>,
@@ -52,13 +52,14 @@ impl Timeline {
         self.start_fill();
         self.expanded_bots.clear();
         self.listed_bots.clear();
-        self.expanded_dependencies.clear();
+        self.expanded_automation.clear();
         self.pr_rows.clear();
     }
 
-    pub(super) fn dependency_group(&self, id: u32) -> Option<&[u32]> {
-        let group = &self.pr_rows.get(&id)?.as_ref()?.dependency_group;
-        (!group.is_empty()).then_some(group)
+    pub(super) fn automation_group(&self, id: u32) -> Option<(pulls::Automation, &[u32])> {
+        let row = self.pr_rows.get(&id)?.as_ref()?;
+        let group = &row.automation_group;
+        (!group.is_empty()).then_some((row.automation()?, group))
     }
 
     pub(super) fn listing_prs(&self, chat: &Conversation, id: u32) -> bool {
@@ -750,8 +751,8 @@ impl Inbox {
         let msg_id = msg.id;
         let chat_id = chat.id.clone();
         if self.collapsed_run(msg_id) {
-            if key == "enter" && self.timeline.dependency_group(msg_id).is_some() {
-                self.toggle_dependencies(msg_id, cx);
+            if key == "enter" && self.timeline.automation_group(msg_id).is_some() {
+                self.toggle_automation(msg_id, cx);
                 return true;
             }
             if matches!(key, "space" | "enter") {
@@ -1986,11 +1987,11 @@ mod tests {
                 s.settings.update_channel("api", |c| c.compact_bots = true);
                 s.chats[0].messages.clear();
                 s.reset_history(cx);
-                let mut rows = page(1..=6);
+                let mut rows = page(1..=8);
                 for m in &mut rows.messages {
                     let n = m.id;
                     let actor = match n {
-                        2 => "kai",
+                        2 | 7 | 8 => "kai",
                         3 => "review requested from jo by dependabot[bot]",
                         5 => "renovate[bot]",
                         _ => "dependabot[bot]",
@@ -2002,9 +2003,13 @@ mod tests {
                     };
                     m.meta.bot = true;
                     m.meta.text = true;
-                    m.body = format!(
-                        "app#{n} {event}: Bump tools\nhttps://github.com/team/app/pull/{n}"
-                    );
+                    let title = if n > 6 {
+                        "Auto-update api to abc1234"
+                    } else {
+                        "Bump tools"
+                    };
+                    m.body =
+                        format!("app#{n} {event}: {title}\nhttps://github.com/team/app/pull/{n}");
                 }
                 s.accept_history(rows, cx);
                 s
@@ -2021,10 +2026,12 @@ mod tests {
             }
             assert!(w.try_find(("message", 4usize)).is_none());
             assert_eq!(
-                w.find("dependency-group").label(),
+                w.within(("message", 6usize))
+                    .find("automation-group")
+                    .label(),
                 Some("Expand 3 dependency PRs")
             );
-            w.click("dependency-group", cx);
+            w.within(("message", 6usize)).click("automation-group", cx);
             for id in 4usize..=6 {
                 assert!(w.within(("message", id)).find("pr-title").visible());
             }
@@ -2035,6 +2042,14 @@ mod tests {
             });
             w.render_frame(cx);
             assert!(w.try_find(("message", 4usize)).is_none());
+            assert!(w.try_find(("message", 7usize)).is_none());
+            let auto = w.within(("message", 8usize));
+            assert_eq!(
+                auto.find("automation-group").label(),
+                Some("Expand 2 auto-update PRs")
+            );
+            w.within(("message", 8usize)).click("automation-group", cx);
+            assert!(w.within(("message", 7usize)).find("pr-title").visible());
             w.click("show-bot-posts", cx);
             assert!(
                 w.within(("message", 4usize))

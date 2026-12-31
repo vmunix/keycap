@@ -74,10 +74,8 @@ impl Inbox {
                         {
                             let mut summary = pulls::Summary::new(messages);
                             if summary.rows.values().any(Option::is_some) {
-                                summary.group_dependencies(
-                                    messages,
-                                    &self.timeline.expanded_dependencies,
-                                );
+                                summary
+                                    .group_automation(messages, &self.timeline.expanded_automation);
                                 pr_rows.extend(summary.rows);
                             }
                         }
@@ -150,8 +148,12 @@ fn pr_metadata(msg: &Message, cx: &App) -> Div {
 }
 
 impl Inbox {
-    pub(super) fn toggle_dependencies(&mut self, id: u32, cx: &mut Context<Self>) {
-        let Some(group) = self.timeline.dependency_group(id).map(<[_]>::to_vec) else {
+    pub(super) fn toggle_automation(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(group) = self
+            .timeline
+            .automation_group(id)
+            .map(|(_, ids)| ids.to_vec())
+        else {
             return;
         };
         let opening = id != group[0];
@@ -165,10 +167,10 @@ impl Inbox {
         }
         for key in group {
             if opening {
-                self.timeline.expanded_dependencies.insert(key);
+                self.timeline.expanded_automation.insert(key);
             } else if let Some(Some(pr)) = self.timeline.pr_rows.get(&key) {
                 for event in &pr.events {
-                    self.timeline.expanded_dependencies.remove(event);
+                    self.timeline.expanded_automation.remove(event);
                 }
             }
         }
@@ -194,19 +196,23 @@ impl Inbox {
 
     pub(super) fn pr_row(&self, msg: &Message, narrow: bool, cx: &Context<Self>) -> Div {
         let id = msg.id;
-        let Some(group) = self.timeline.dependency_group(id) else {
+        let Some((kind, group)) = self.timeline.automation_group(id) else {
             return self.pr_entry(msg, narrow, cx);
         };
         let open = id == group[0];
         let action = if open { "Collapse" } else { "Expand" };
-        let label = format!("{} dependency PRs", group.len());
+        let description = match kind {
+            pulls::Automation::Dependencies => "dependency PRs",
+            pulls::Automation::AutoUpdate => "auto-update PRs",
+        };
+        let label = format!("{} {description}", group.len());
         div()
             .flex()
             .flex_col()
             .min_w_0()
             .child(
                 pr_metadata(msg, cx)
-                    .id("dependency-group")
+                    .id("automation-group")
                     .test_support()
                     .role(Role::Button)
                     .aria_label(format!("{action} {label}"))
@@ -216,7 +222,7 @@ impl Inbox {
                     .border_color(cx.theme().border)
                     .cursor_pointer()
                     .hover(|row| row.bg(cx.theme().muted))
-                    .child(status_chip("DEPS", None, cx).w(px(68.)).text_center())
+                    .child(status_chip(kind.tag(), None, cx).w(px(68.)).text_center())
                     .child(
                         Icon::new(if open {
                             IconName::ChevronDown
@@ -226,7 +232,7 @@ impl Inbox {
                         .xsmall(),
                     )
                     .child(div().min_w_0().truncate().child(label))
-                    .on_click(cx.listener(move |s, _, _, cx| s.toggle_dependencies(id, cx))),
+                    .on_click(cx.listener(move |s, _, _, cx| s.toggle_automation(id, cx))),
             )
             .when(open, |row| row.child(self.pr_entry(msg, narrow, cx)))
     }
@@ -235,7 +241,7 @@ impl Inbox {
         let id = msg.id;
         let theme = cx.theme();
         let event = self.timeline.pr_rows[&id].as_ref();
-        let quiet = event.is_some_and(pulls::Update::dependency);
+        let quiet = event.and_then(pulls::Update::automation).is_some();
         let personal = event.is_some_and(|pr| {
             self.username
                 .as_deref()
