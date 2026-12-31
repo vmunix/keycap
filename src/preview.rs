@@ -29,6 +29,7 @@ pub fn sample_inbox() -> Vec<Conversation> {
 pub fn conversations() -> Vec<Conversation> {
     let mut chats = vec![
         Conversation {
+            private_chat: true,
             read: 100,
             latest: 5,
             muted: false,
@@ -73,6 +74,7 @@ pub fn conversations() -> Vec<Conversation> {
             ],
         },
         Conversation {
+            private_chat: true,
             read: 100,
             latest: 5,
             muted: false,
@@ -103,6 +105,7 @@ pub fn conversations() -> Vec<Conversation> {
             ],
         },
         Conversation {
+            private_chat: true,
             read: 100,
             latest: 5,
             muted: false,
@@ -133,6 +136,7 @@ pub fn conversations() -> Vec<Conversation> {
             ],
         },
         Conversation {
+            private_chat: true,
             read: 100,
             latest: 5,
             muted: false,

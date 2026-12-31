@@ -1,4 +1,5 @@
 //! Right-side conversation inspector with per-channel overrides and members.
+mod member;
 use super::*;
 use crate::{chat::ChatKind, worker::Pending};
 use gpui_kit::component::switch::Switch;
@@ -18,10 +19,15 @@ pub(super) struct Detail {
     members_loading: Option<String>,
     members_error: Option<&'static str>,
     _members_pending: Option<Pending>,
+    card: Option<member::Card>,
+    card_focus: FocusHandle,
+    members_focus: FocusHandle,
+    pane_focus: FocusHandle,
 }
 
 impl Detail {
     pub(super) fn reset_members(&mut self) {
+        self.card = None;
         self.members_loaded.clear();
         self.members_loading = None;
         self.members_error = None;
@@ -51,6 +57,10 @@ impl Detail {
             members_loading: None,
             members_error: None,
             _members_pending: None,
+            card: None,
+            card_focus: cx.focus_handle(),
+            members_focus: cx.focus_handle(),
+            pane_focus: cx.focus_handle(),
         }
     }
 }
@@ -65,32 +75,15 @@ impl Inbox {
             self.close_panel(window, cx);
             self.detail.open = true;
         } else if self.detail.open {
-            self.detail.open = false;
+            return self.close_details(window, cx);
         } else {
             if self.active_chat(cx).is_none() {
                 return;
             }
             self.detail.open = true;
         }
-        if self.detail.open {
-            self.detail.synced_chat = None;
-            self.detail.error = None;
-            self.sync_detail(window, cx);
-        } else {
-            self.detail.error = None;
-            self.detail.members_loading = None;
-            self.detail.members_error = None;
-            self.detail._members_pending = None;
-            if self
-                .detail
-                .repo_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            {
-                self.focus.focus(window, cx);
-            }
-        }
+        self.detail.synced_chat = None;
+        self.sync_detail(window, cx);
         self.history.remeasure();
         cx.notify();
     }
@@ -98,17 +91,12 @@ impl Inbox {
     pub(super) fn close_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail.open {
             self.detail.open = false;
+            self.detail.card = None;
             self.detail.error = None;
             self.detail.members_loading = None;
             self.detail.members_error = None;
             self.detail._members_pending = None;
-            if self
-                .detail
-                .repo_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            {
+            if self.detail.pane_focus.contains_focused(window, cx) {
                 self.focus.focus(window, cx);
             }
             self.history.remeasure();
@@ -138,6 +126,7 @@ impl Inbox {
             self.detail.synced_placeholder = placeholder.clone();
             if chat_changed {
                 self.detail.settings_open = false;
+                self.detail.card = None;
                 if self
                     .detail
                     .repo_input
@@ -316,9 +305,10 @@ impl Inbox {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        div()
+        let pane = div()
             .id("detail-pane")
             .test_support()
+            .track_focus(&self.detail.pane_focus)
             .when(overlay, |pane| {
                 pane.occlude()
                     .absolute()
@@ -355,7 +345,9 @@ impl Inbox {
                         )
                         .child(super::panel_label(kind_label, cx).min_w_0().truncate()),
                     )
-                    .when(overlay, |row| row.children(self.latest_button(chat, true, cx)))
+                    .when(overlay, |row| {
+                        row.children(self.latest_button(chat, true, cx))
+                    })
                     .child(
                         Button::new("close-details")
                             .xsmall()
@@ -365,8 +357,11 @@ impl Inbox {
                             .tooltip("Close Inspector")
                             .on_click(cx.listener(|s, _, w, cx| s.close_details(w, cx))),
                     ),
-            )
-            .child(
+            );
+        if let Some(card) = &self.detail.card {
+            return pane.child(self.member_card(card, overlay, cx));
+        }
+        pane.child(
                 div()
                     .id("detail-body")
                     .flex_1()
@@ -545,6 +540,10 @@ impl Inbox {
                             .flex()
                             .flex_col()
                             .gap_1()
+                            .tab_group()
+                            .track_focus(&self.detail.members_focus)
+                            .tab_index(0)
+                            .tab_stop(false)
                             .child(super::panel_label(
                                 &format!("Members · {}", participants.len()),
                                 cx,
@@ -623,8 +622,18 @@ impl Inbox {
         } else {
             format!("@{}", member.username)
         };
+        let hover = cx.theme().sidebar_accent;
         let row = div()
             .id(("detail-member", i))
+            .when(crate::rpc::members::is_username(&member.username), |row| {
+                let person = member.clone();
+                row.role(Role::Button)
+                    .tab_index(0)
+                    .focus_visible(move |s| s.bg(hover))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |s, _, w, cx| s.show_member(person.clone(), w, cx)))
+            })
             .test_support()
             .aria_label(member.username.clone())
             .py_0p5()

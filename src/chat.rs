@@ -110,6 +110,7 @@ pub struct Participant {
 }
 
 pub struct Conversation {
+    pub private_chat: bool,
     pub kind: ChatKind,
     pub activity: i64,
     pub read: u32,
@@ -124,6 +125,16 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    pub fn is_dm_between(&self, me: &str, peer: &str) -> bool {
+        self.private_chat
+            && self.kind == ChatKind::Direct
+            && !me.eq_ignore_ascii_case(peer)
+            && self.name.split_once(',').is_some_and(|(a, b)| {
+                a.eq_ignore_ascii_case(me) && b.eq_ignore_ascii_case(peer)
+                    || b.eq_ignore_ascii_case(me) && a.eq_ignore_ascii_case(peer)
+            })
+    }
+
     pub fn display_name(&self, username: Option<&str>) -> String {
         let (ChatKind::Direct, Some(me)) = (self.kind, username) else {
             return self.name.clone();

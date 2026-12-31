@@ -107,6 +107,7 @@ impl Inbox {
     // The account and inbox requests can finish in either order.
     fn set_username(&mut self, name: Option<String>) {
         if self.username != name {
+            self.detail.reset_members();
             self.updates.recent.clear();
             if self.username.is_some() {
                 self.navigation = Default::default();
@@ -295,6 +296,16 @@ impl Inbox {
 
     pub(super) fn connection_label(&self) -> &'static str {
         self.connection_state().detail
+    }
+
+    // A snapshot requested before newConversationLocal can omit the new DM
+    // and clear the selection. Replace it with a fresh snapshot if needed.
+    pub(super) fn insert_dm(&mut self, chat: crate::chat::Conversation, cx: &mut Context<Self>) {
+        self.chats.push(chat);
+        self.sort_chats();
+        if std::mem::take(&mut self.updates.list).active.is_some() {
+            self.load(false, cx);
+        }
     }
 
     pub(super) fn reload(&mut self, thread: bool, cx: &mut Context<Self>) {
@@ -924,6 +935,29 @@ mod tests {
             assert_eq!(window.find("thread").label(), Some("Notes to Self"));
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn new_member_dm_supersedes_an_older_inbox_snapshot(cx: &mut TestAppContext) {
+        cx.update(init);
+        cx.open_window(size(px(940.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let mut chats = preview::conversations();
+                let mut dm = chats.pop().unwrap();
+                dm.messages.clear();
+                let mut inbox = Inbox::new(chats, window, cx);
+                inbox.backend = Some(super::Backend("unused".into()));
+                inbox.reload(false, cx);
+                inbox.reload(false, cx);
+                assert!(inbox.updates.list.dirty);
+                inbox.insert_dm(dm, cx);
+                assert!(inbox.chat("dm-2").is_some());
+                assert!(inbox.updates.list.active.is_some());
+                assert!(!inbox.updates.list.dirty);
+                inbox
+            });
+            Root::new(view, window, cx)
+        });
     }
 
     #[gpui_kit::test]

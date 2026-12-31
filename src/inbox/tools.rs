@@ -317,6 +317,7 @@ impl Inbox {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_member(cx);
         self.picker = None;
         self.context_menu = None;
         if self.panel_is(panel) {
