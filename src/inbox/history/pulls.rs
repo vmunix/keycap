@@ -37,6 +37,13 @@ pub(super) struct Update {
 }
 
 impl Update {
+    pub fn single(msg: &Message) -> Option<Self> {
+        Summary::new(std::slice::from_ref(msg))
+            .rows
+            .remove(&msg.id)
+            .flatten()
+    }
+
     pub fn label_parts(&self) -> (&str, String) {
         match &self.source {
             Source::GitHub { repo, number } => {

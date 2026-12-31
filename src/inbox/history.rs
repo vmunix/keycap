@@ -632,6 +632,27 @@ impl Inbox {
         }
     }
 
+    fn personal_review_button(
+        &self,
+        id: u32,
+        target: u32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + Styled + use<> {
+        let theme = cx.theme();
+        status_chip("@YOU", Some(theme.warning), cx)
+            .id("bot-personal")
+            .test_support()
+            .role(Role::Button)
+            .aria_label("Jump to your review request")
+            .py_1()
+            .cursor_pointer()
+            .hover(|el| el.bg(theme.warning.opacity(0.16)))
+            .tooltip(|w, cx| {
+                component::tooltip::Tooltip::new("Jump to your review request").build(w, cx)
+            })
+            .on_click(cx.listener(move |s, _, _, cx| s.jump_to_review(id, target, cx)))
+    }
+
     fn jump_to_review(&mut self, id: u32, target: u32, cx: &mut Context<Self>) {
         let Some(chat) = self.active_chat(cx) else {
             return;
@@ -1318,6 +1339,18 @@ impl Inbox {
             gutter = div().into_any_element();
             body.child(self.pr_row(msg, icons_only, cx))
                 .into_any_element()
+        } else if folded
+            && !rollup
+            && let Some(update) = pulls::Update::single(msg)
+        {
+            gutter = div().into_any_element();
+            body.child(
+                self.pr_entry(msg, Some(&update), icons_only, cx)
+                    .id("compact-post")
+                    .when(self.has_composer(), react)
+                    .test_support(),
+            )
+            .into_any_element()
         } else if folded {
             let id = msg.id;
             let last = run.map_or(msg, |r| &chat.messages[r.end - 1]);
@@ -1325,7 +1358,7 @@ impl Inbox {
             let mut badges = Vec::new();
             let mut outcomes = Vec::new();
             let me = self.username.as_deref().unwrap_or_default();
-            let review;
+            let mut review = None;
             if let Some(run) = run {
                 let mut badge = |name: &'static str, text: String, color| {
                     label.push_str(&text);
@@ -1353,8 +1386,6 @@ impl Inbox {
                         None,
                     );
                 }
-            } else {
-                review = review_for(msg, me).then_some(id);
             }
             if review.is_some() {
                 label.push_str("@YOU · ");
@@ -1478,25 +1509,7 @@ impl Inbox {
                         .gap_1()
                         .child(header)
                         .when_some(review, |row, target| {
-                            row.child(
-                                status_chip("@YOU", Some(theme.warning), cx)
-                                    .id("bot-personal")
-                                    .test_support()
-                                    .role(Role::Button)
-                                    .aria_label("Jump to your review request")
-                                    .py_1()
-                                    .cursor_pointer()
-                                    .hover(|el| el.bg(theme.warning.opacity(0.16)))
-                                    .tooltip(|w, cx| {
-                                        component::tooltip::Tooltip::new(
-                                            "Jump to your review request",
-                                        )
-                                        .build(w, cx)
-                                    })
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.jump_to_review(id, target, cx)
-                                    })),
-                            )
+                            row.child(self.personal_review_button(id, target, cx))
                         })
                         .when(listed, |row| {
                             row.child(
@@ -2547,6 +2560,88 @@ mod tests {
             });
             Root::new(v, w, cx)
         });
+    }
+
+    #[gpui_kit::test]
+    fn single_updates_use_list_columns_and_open_the_original(cx: &mut TestAppContext) {
+        cx.update(init);
+        let mut entity = None;
+        let handle = cx.open_window(size(px(1180.), px(700.)), |w, cx| {
+            let view = cx.new(|cx| {
+                let mut rows = page(1..=4);
+                let msgs = &mut rows.messages;
+                for (msg, (author, body)) in msgs.iter_mut().zip([
+                    (
+                        "relay",
+                        "✓ app#9 merged by jun: Fix the menu\nhttps://github.com/team/app/pull/9",
+                    ),
+                    (
+                        "tracker",
+                        "○ UX-9 opened: Track the fix https://linear.app/demo/issue/UX-9/menu",
+                    ),
+                    ("relay", "Unrecognized update"),
+                    (
+                        "jun",
+                        "✓ app#9 merged by jun: Fix the menu\nhttps://github.com/team/app/pull/9",
+                    ),
+                ]) {
+                    msg.meta.text = true;
+                    msg.meta.bot = author != "jun";
+                    msg.author = author.into();
+                    msg.body = body.into();
+                }
+                let mut s = Inbox::new(preview::conversations(), w, cx);
+                s.selected = Some("api".into());
+                s.backend = Some(crate::backend::Backend("unused".into()));
+                s.settings.mark_read = false;
+                s.reset_history(cx);
+                s.accept_history(rows, cx);
+                s.find_hit = Some(4);
+                s.settings.update_channel("api", |c| c.compact_bots = true);
+                s
+            });
+            entity = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("bot-rollup").is_none());
+            let git = w.within(("message", 1usize));
+            assert!(
+                git.find("open-pull")
+                    .label()
+                    .unwrap()
+                    .ends_with("/app/pull/9")
+            );
+            let title = git.find("pr-title");
+            assert!(title.label().unwrap().contains("Fix the menu"));
+            assert!(title.label().unwrap().contains("Posted by relay"));
+            let left = title.bounds().left();
+            let linear = w.within(("message", 2usize));
+            assert_eq!(linear.find("pr-title").bounds().left(), left);
+            assert!(
+                linear
+                    .find("open-pull")
+                    .label()
+                    .unwrap()
+                    .ends_with("/issue/UX-9")
+            );
+            assert!(w.within(("message", 3usize)).find("bot-summary").visible());
+            assert!(
+                w.within(("message", 4usize))
+                    .try_find("compact-post")
+                    .is_none()
+            );
+            w.within(("message", 1usize)).right_click("pr-title", cx);
+            assert!(w.find("emoji-picker").visible());
+            w.press("escape", cx);
+            w.within(("message", 1usize)).click("pr-title", cx);
+            assert_eq!(entity.as_ref().unwrap().read(cx).find_hit, Some(4));
+            assert!(w.find("collapse-bot").visible());
+            w.click("collapse-bot", cx);
+            assert!(w.within(("message", 1usize)).find("pr-title").visible());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
