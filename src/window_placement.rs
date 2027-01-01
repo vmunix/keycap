@@ -19,7 +19,8 @@ pub fn save(window: &Window, cx: &App) {
             .display(cx)
             .and_then(|d| d.uuid().ok())
             .map(|id| id.to_string()),
-        // GPUI supplies the pre-fullscreen frame. Reopen it as a normal window.
+        // Reopen fullscreen windows normally. GPUI reports the restore frame
+        // on macOS and Wayland, but only the current frame on X11.
         bounds: state.get_bounds(),
         maximized: matches!(state, WindowBounds::Maximized(_)),
     };
