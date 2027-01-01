@@ -11,6 +11,7 @@ mod rpc;
 mod settings;
 mod themes;
 mod timing;
+mod window_placement;
 mod worker;
 
 use gpui_kit::*;
@@ -182,7 +183,6 @@ fn run() -> Result<(), &'static str> {
             #[cfg(all(target_os = "macos", not(keycap_bundled)))]
             set_dock_icon();
             cx.set_app_identity(APP_ID, "Keycap");
-            let bounds = Bounds::centered(None, size(px(940.), px(620.)), cx);
             let options = WindowOptions {
                 app_id: Some(APP_ID.into()),
                 #[cfg(target_os = "macos")]
@@ -193,9 +193,7 @@ fn run() -> Result<(), &'static str> {
                 }),
                 #[cfg(target_os = "macos")]
                 app_owns_titlebar_drag: true,
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(720.), px(440.))),
-                ..Default::default()
+                ..window_placement::options(live, cx)
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Keycap");
@@ -271,9 +269,21 @@ fn run() -> Result<(), &'static str> {
                 })
                 .detach();
                 let handle = inbox.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    handle.update(cx, Inbox::can_close).unwrap_or(true)
+                window.on_window_should_close(cx, move |window, cx| {
+                    let close = handle.update(cx, Inbox::can_close).unwrap_or(true);
+                    if live && close {
+                        window_placement::save(window, cx);
+                    }
+                    close
                 });
+                if live {
+                    // Quit can leave the window open. A native close already saved it.
+                    cx.on_app_quit(move |cx| {
+                        let _ = main.update(cx, |_, window, cx| window_placement::save(window, cx));
+                        async {}
+                    })
+                    .detach();
+                }
                 let handle = inbox.downgrade();
                 cx.on_action(move |_: &Quit, cx| {
                     if handle.update(cx, Inbox::can_close).unwrap_or(true) {

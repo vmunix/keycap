@@ -1,4 +1,5 @@
-//! Preferences, reading position and attention references only. Messages and drafts stay in memory.
+//! Preferences, window placement, reading position and attention references.
+//! Messages and drafts stay in memory.
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
